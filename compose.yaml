@@ -95,7 +95,7 @@ services:
   exness-feed:
     <<: *python
     command: [python, -m, bot.exness_worker]
-    environment:
+    environment: &exness-environment
       <<: *python-environment
       APP_PASSWORD: ${APP_PASSWORD:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
@@ -118,6 +118,18 @@ services:
       EXNESS_DEMO_ORDERS_ENABLED: ${EXNESS_DEMO_EXECUTION_ENABLED:-false}
     volumes:
       - ./research-output:/app/research-output
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  runner:
+    <<: *python
+    command: [python, -m, bot.runner_worker]
+    environment:
+      <<: *exness-environment
+      RUNNER_FUTURES_SYMBOLS: ${RUNNER_FUTURES_SYMBOLS:-}
+      RUNNER_FUTURES_SIZE: ${RUNNER_FUTURES_SIZE:-}
+      RUNNER_EXNESS_SYMBOLS: ${RUNNER_EXNESS_SYMBOLS:-}
+      RUNNER_EXNESS_SIZE: ${RUNNER_EXNESS_SIZE:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

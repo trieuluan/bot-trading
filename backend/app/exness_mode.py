@@ -11,16 +11,18 @@ def live_mode():
 
 
 def execution_configured():
-    flag = "EXNESS_LIVE_EXECUTION_ENABLED" if live_mode() else "EXNESS_DEMO_EXECUTION_ENABLED"
-    return os.getenv(flag, "").lower() == "true"
+    """Management plane (reconcile, SL/TP, protective exits). Live has no env switch: it always manages."""
+    return live_mode() or os.getenv("EXNESS_DEMO_EXECUTION_ENABLED", "").lower() == "true"
 
 
 def opening_configured():
-    if not execution_configured():
+    """New entries: DB runtime switch (fail closed), plus auth and risk limits for Live."""
+    from .runtime_controls import entries_open, exness_environment
+    if not execution_configured() or not entries_open(exness_environment()):
         return False
     if not live_mode():
         return True
-    if os.getenv("EXNESS_LIVE_OPEN_ORDERS") != "true" or not os.getenv("APP_PASSWORD", "").strip():
+    if not os.getenv("APP_PASSWORD", "").strip():
         return False
     try:
         live_risk_limits()

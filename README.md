@@ -730,8 +730,6 @@ EXNESS_LIVE_PRIVATE_KEY=
 EXNESS_LIVE_API_BASE_URL=
 EXNESS_LIVE_SYMBOL=XAUUSD
 EXNESS_LIVE_SYMBOLS=XAUUSD
-EXNESS_LIVE_EXECUTION_ENABLED=false
-EXNESS_LIVE_OPEN_ORDERS=false
 EXNESS_LIVE_RISK_PER_SETUP_PCT=
 EXNESS_LIVE_MAX_TOTAL_RISK_PCT=
 EXNESS_LIVE_MAX_DAILY_DRAWDOWN_PCT=
@@ -772,9 +770,8 @@ khoản khác, chỉ cấu hình trường này cho tài khoản Standard tươn
    ```
 
 3. Để bắt đầu giao dịch, bảo đảm `APP_PASSWORD` đã được đặt trong `.env`,
-   điền ba giá trị phần trăm rủi ro, đặt
-   `EXNESS_LIVE_EXECUTION_ENABLED=true` và `EXNESS_LIVE_OPEN_ORDERS=true`, rồi
-   chạy lại lệnh Compose. Các giá trị là phần trăm equity, ví dụ `0.25` là
+   điền ba giá trị phần trăm rủi ro, chạy lại lệnh Compose, rồi bật `forex_live`
+   trên web (hoặc `POST /api/controls/forex_live/start`, 2 bước, gõ lại tên môi trường). Các giá trị là phần trăm equity, ví dụ `0.25` là
    `0.25%`. Tài khoản live có ledger tín hiệu và lịch sử giao dịch theo ID riêng.
    Chỉ luồng virtual entry HTF V4 được phép mở lệnh live.
 
@@ -783,9 +780,8 @@ ngưỡng, mở lệnh mới bị khóa hết ngày kể cả sau khi restart. T
 ngân sách SL của các setup đang hoạt động hoặc đang gửi, chưa gồm trượt giá
 hay phí. Bot chặn mở lệnh nếu broker còn vị thế hoặc lệnh chờ ngoài luồng quản lý.
 
-Để tạm dừng, dùng UI hoặc đổi `EXNESS_LIVE_OPEN_ORDERS=false` và recreate. Giữ
-`EXNESS_LIVE_EXECUTION_ENABLED=true` để tiếp tục đối soát, cập nhật SL và thoát
-vị thế. Khi chuyển về demo, kiểm tra live đã hết vị thế và lệnh chờ rồi mới
+Để tạm dừng, `POST /api/controls/forex_live/stop`: chỉ ngừng mở mới, vẫn đối soát,
+cập nhật SL và thoát vị thế (không tự đóng). Khi chuyển về demo, kiểm tra live đã hết vị thế và lệnh chờ rồi mới
 recreate bằng `compose.yaml` mặc định.
 
 ### Exness Demo: lệnh trên sàn
@@ -863,3 +859,19 @@ Tài khoản phải được API xác nhận `is_demo=true`, USD, XAUUSD; không
 API trạng thái: `GET /api/workspaces/exness_forex/execution` (có `offset`, `limit`).
 `PATCH` cùng URL với `{"enabled": false}` chỉ dừng mở mới, không hủy SL/TP.
 Giữ API bind localhost; không đưa các endpoint điều khiển lên Internet khi chưa có xác thực.
+
+
+## Runtime controls (DB)
+
+Bảng `runtime_controls` (`futures_paper`, `forex_demo`, `forex_live`) là công tắc mở lệnh mới duy nhất;
+migration 0032 đặt TẤT CẢ = tắt, deploy không tự bật gì. Đã bỏ `EXNESS_LIVE_EXECUTION_ENABLED` và
+`EXNESS_LIVE_OPEN_ORDERS` (xóa khỏi `.env.live`/compose; giữ key, account, risk %). `EXNESS_DEMO_EXECUTION_ENABLED`
+vẫn là cờ quản lý Demo (đối soát/SL). API: `GET /api/controls`, `POST /api/controls/{env}/start|stop`
+(gọi lần 1 lấy `confirmation_token`; lần 2 gửi token + `idempotency_key`; Live start thêm
+`confirm_environment: "forex_live"`). Không đọc được DB = tắt. HALT/latch lỗ ngày luôn thắng công tắc.
+
+Migration 0029 seed HALT=true: sau deploy đầu tiên phải rearm thủ công (`POST /api/risk/rearm`) trước lệnh đầu.
+
+Service `runner` (`python -m bot.runner_worker`): đặt `RUNNER_FUTURES_SYMBOLS`/`RUNNER_FUTURES_SIZE` và/hoặc
+`RUNNER_EXNESS_SYMBOLS`/`RUNNER_EXNESS_SIZE` trong `.env` (rỗng = service thoát). Demo chỉ mở sau C6 thật
+(executor xác minh tài khoản demo trong 5 phút + `stop_management_available`). Chưa deploy; cần owner duyệt.

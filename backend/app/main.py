@@ -52,6 +52,7 @@ from .paper import router as paper_router
 from .research import check_cooldown, market_failure, research_lock
 from .research import router as research_router
 from .risk_halt import router as risk_halt_router
+from .runtime_controls import router as controls_router
 from .settings import validate_mode
 from .status_api import router as status_api_router
 from .unified_orders import router as unified_orders_router
@@ -79,6 +80,7 @@ async def lifespan(app):
 app = FastAPI(title="Signal Desk API", version="0.2.0", lifespan=lifespan)
 app.include_router(research_router)
 app.include_router(risk_halt_router)
+app.include_router(controls_router)
 app.include_router(paper_router)
 app.include_router(execution_router)
 app.include_router(learning_router)

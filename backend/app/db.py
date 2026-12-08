@@ -125,6 +125,40 @@ class RiskHaltChallenge(Base):
     state_version: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class RuntimeControl(Base):
+    """Per-environment entry switch. Missing/unreadable row means entries are off (fail closed)."""
+    __tablename__ = "runtime_controls"
+    environment: Mapped[str] = mapped_column(String(20), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    mode: Mapped[str] = mapped_column(String(12), nullable=False)  # open | manage_only
+    changed_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(200))
+
+class RuntimeControlAudit(Base):
+    """Append-only (DB triggers reject UPDATE/DELETE)."""
+    __tablename__ = "runtime_control_audit"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    environment: Mapped[str] = mapped_column(String(20), nullable=False)
+    action: Mapped[str] = mapped_column(String(5), nullable=False)
+    principal: Mapped[str] = mapped_column(String(64), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    was_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    now_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    halted: Mapped[bool | None] = mapped_column(Boolean)
+    reason: Mapped[str | None] = mapped_column(String(200))
+
+class RuntimeControlChallenge(Base):
+    __tablename__ = "runtime_control_challenges"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    environment: Mapped[str] = mapped_column(String(20), nullable=False)
+    action: Mapped[str] = mapped_column(String(5), nullable=False)
+    principal: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
 class Workspace(Base):
     __tablename__ = "workspaces"
     id: Mapped[str] = mapped_column(String(30), primary_key=True)

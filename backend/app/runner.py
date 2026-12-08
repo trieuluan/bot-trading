@@ -31,6 +31,11 @@ POS = RunnerPosition.__table__
 EV = RunnerEvaluation.__table__
 ACTIVE = ("pending", "open", "closing")
 
+def entry_environment(venue):
+    """Runtime switch governing a runner venue (mexc = futures paper, anything else = Exness demo/live)."""
+    from .runtime_controls import exness_environment
+    return "futures_paper" if venue == "mexc" else exness_environment()
+
 @contextmanager
 def _locked(account):
     """Account-serialized transaction; same lock as risk_admission.admit."""
@@ -221,7 +226,7 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
 
     def write(conn, _candidate):
         with OrmSession(bind=conn) as s:
-            require_entries_allowed(s)  # HALT latch checked under the account lock
+            require_entries_allowed(s, entry_environment(ev["venue"]))  # HALT, then DB switch, under the account lock
         try:
             conn.execute(insert(POS).values(
                 id=pid, venue=ev["venue"], account=ev["account"], symbol=ev["symbol"], strategy=ev["strategy"],

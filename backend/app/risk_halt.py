@@ -15,11 +15,17 @@ router = APIRouter(prefix="/api/risk", tags=["risk"])
 ADAPTERS = {name: "unverified" for name in ("mexc_paper", "exness_demo", "forex_shadow")}
 
 
-def require_entries_allowed(session):
-    """Lock the singleton until the entry transaction ends; missing state fails closed."""
+def require_entries_allowed(session, environment=None):
+    """Lock the singleton until the entry transaction ends; missing state fails closed.
+
+    With `environment`, the DB runtime switch must also be on. HALT is checked first and always wins.
+    """
     state = session.execute(select(RiskHaltState).where(RiskHaltState.id == 1).with_for_update()).scalar_one_or_none()
     if state is None or state.halted:
         raise RuntimeError("Risk HALT active or unavailable")
+    if environment:
+        from .runtime_controls import require_entry_switch
+        require_entry_switch(session, environment)
 
 
 def latch_halt(session, reason):

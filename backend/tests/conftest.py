@@ -92,6 +92,10 @@ def database(monkeypatch):
             session.add(RiskHaltState(id=1, halted=False, reason=None, updated_at=utcnow(), version=0))
         else:
             halt.halted, halt.reason, halt.version = False, None, 0
+        # Migration seeds every switch OFF; the suite starts with entries open (new tests turn them off).
+        from backend.app.db import RuntimeControl
+        for control in session.query(RuntimeControl).all():
+            control.enabled, control.mode = True, "open"
         from backend.app.db import Workspace
         session.query(Workspace).filter(Workspace.id == "coverage").delete()  # leaked by test_status_api
         session.get(FuturesLearningState, 1).payload = {}

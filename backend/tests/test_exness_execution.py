@@ -137,7 +137,6 @@ def test_demo_history_is_read_only_account_scoped_and_paginated(monkeypatch):
 def live_config(monkeypatch):
     for name, value in {
         "EXNESS_ENVIRONMENT": "real", "EXNESS_ACCOUNT_ID": "100", "EXNESS_PREVIOUS_DEMO_ACCOUNT_ID": "200",
-        "EXNESS_LIVE_EXECUTION_ENABLED": "true", "EXNESS_LIVE_OPEN_ORDERS": "true",
         "EXNESS_LIVE_RISK_PER_SETUP_PCT": "0.25", "EXNESS_LIVE_MAX_TOTAL_RISK_PCT": "0.5",
         "EXNESS_LIVE_MAX_DAILY_DRAWDOWN_PCT": "1", "APP_PASSWORD": "test-only",
     }.items():
@@ -153,7 +152,9 @@ def test_live_client_rejects_demo_and_can_close_when_opening_is_off(live_config,
 
     api = dummy_api(account_id="100", is_demo=False)
     client = ee.execution_client(api)
-    monkeypatch.setenv("EXNESS_LIVE_OPEN_ORDERS", "false")
+    from backend.app.db import RuntimeControl, Session
+    with Session.begin() as s:
+        s.get(RuntimeControl, "forex_live").mode = "manage_only"
     with pytest.raises(ExnessError, match="armed strategy"):
         client.mutate("POST", "open", body={"instrument": "XAUUSD"}, build=lambda *_: {}, on_submit=lambda *_: None)
     api.client.request.assert_not_called()
@@ -507,7 +508,9 @@ def test_virtual_missing_h1_bucket_cancels(monkeypatch, tmp_path):
 def test_refuses_real_account(monkeypatch):
     monkeypatch.setenv("EXNESS_ENVIRONMENT", "real")
     api = dummy_api(is_demo=False)
-    assert ee.execution_tick(api, now=NOW) == "disabled"
+    # No env flag any more: Live always manages, but a non-matching account is refused and nothing is sent.
+    assert ee.execution_tick(api, now=NOW) == "paused"
+    assert not [c for c in api.client.request.call_args_list if c.args[0] in ("POST", "DELETE", "PATCH")]
 
 def test_demo_env_never_overrides_broker_real_account():
     api = dummy_api(is_demo=False)

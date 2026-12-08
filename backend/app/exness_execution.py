@@ -1146,8 +1146,9 @@ def submit_leg(client, row, index, data, condition, now, *, is_subsequent=False)
                 state = session.get(ExnessExecutionState, api.account_id)
                 validate_live_entry_risk(session, state, current, symbol, row.signal_time, max(now, time.time()))
         from .risk_halt import require_entries_allowed
+        from .runtime_controls import exness_environment
         with Session.begin() as halt_session:
-            require_entries_allowed(halt_session)
+            require_entries_allowed(halt_session, exness_environment())
             ack = client.mutate("POST", key, body=data["body"], quote_source=lambda: live_quote(symbol),
                                 build=build, on_submit=on_submit)
         if signal.get("entry_intent_id"):  # timing evidence for SUBMIT_WINDOW tuning
