@@ -11,7 +11,8 @@ import json
 import math
 
 # ponytail: Add reviewed internal modules here; external plugin paths are unsupported.
-MODULES = ("app.strategies.blocks",)
+MODULES = ("app.strategies.blocks", "app.strategies.donchian_ts_momentum",
+           "app.strategies.ema_pullback", "app.strategies.bb_squeeze_breakout")
 
 
 def discover():
