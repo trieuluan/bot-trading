@@ -8,10 +8,12 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
     create_engine,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -49,6 +51,70 @@ class RiskHaltState(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     __table_args__ = (CheckConstraint("id = 1", name="risk_halt_singleton"),)
 
+
+class RunnerEvaluation(Base):
+    """Outbox row: unique per closed candle so each is evaluated exactly once."""
+    __tablename__ = "runner_evaluations"
+    __table_args__ = (UniqueConstraint("venue", "account", "symbol", "strategy_version", "timeframe", "candle_close",
+                                       name="uq_runner_evaluation"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(30))
+    account: Mapped[str] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(30))
+    strategy: Mapped[str] = mapped_column(String(100))
+    strategy_version: Mapped[str] = mapped_column(String(50))
+    timeframe: Mapped[int] = mapped_column(Integer)
+    candle_close: Mapped[int] = mapped_column(BigInteger)
+    idempotency_key: Mapped[str] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(String(10))  # working | done
+    phase: Mapped[str] = mapped_column(String(12), default="start")
+    lease_until: Mapped[int] = mapped_column(BigInteger, default=0)
+    position_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+class RunnerPosition(Base):
+    """Pending reservation and open position share one row; one active row per account/symbol."""
+    __tablename__ = "runner_positions"
+    __table_args__ = (Index("uq_runner_active_pair", "account", "symbol", unique=True,
+                            postgresql_where=text("status IN ('pending','open','closing')"),
+                            sqlite_where=text("status IN ('pending','open','closing')")),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(30))
+    account: Mapped[str] = mapped_column(String(64), index=True)
+    symbol: Mapped[str] = mapped_column(String(30))
+    strategy: Mapped[str] = mapped_column(String(100))
+    side: Mapped[str] = mapped_column(String(5))
+    status: Mapped[str] = mapped_column(String(10))  # pending|open|closing|closed|cancelled
+    size: Mapped[float] = mapped_column(Float)
+    entry: Mapped[float] = mapped_column(Float)
+    stop: Mapped[float] = mapped_column(Float)
+    target: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk: Mapped[float] = mapped_column(Float)
+    notional: Mapped[float] = mapped_column(Float)
+    stop_on_broker: Mapped[bool] = mapped_column(Boolean, default=False)
+    order_id: Mapped[str] = mapped_column(String(64))
+    broker_order_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    opened_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    closed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+class EquitySnapshot(Base):
+    """UTC-midnight equity with provenance; the daily-loss baseline source."""
+    __tablename__ = "equity_snapshots"
+    utc_day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    equity: Mapped[str] = mapped_column(String(100))
+    as_of: Mapped[int] = mapped_column(BigInteger)
+    source: Mapped[str] = mapped_column(String(100))
+
+class RunnerHeartbeat(Base):
+    __tablename__ = "runner_heartbeats"
+    worker: Mapped[str] = mapped_column(String(64), primary_key=True)
+    beat_at: Mapped[int] = mapped_column(BigInteger)
+    last_candle_close: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    lag_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stop_capable: Mapped[bool] = mapped_column(Boolean)
+    issues: Mapped[list] = mapped_column(JSON)
 
 class RiskHaltChallenge(Base):
     __tablename__ = "risk_halt_challenges"

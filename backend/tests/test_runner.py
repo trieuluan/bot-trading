@@ -1,0 +1,185 @@
+import threading
+from datetime import datetime, timezone
+
+import pytest
+from sqlalchemy import select, text
+
+from backend.app import db, runner
+from backend.app.db import EvaluationTrace, RunnerEvaluation, RunnerPosition
+from backend.app.market import Candle
+
+H4 = 14400
+CLOSE = 21 * H4
+DAY = 86400 * 20000  # a UTC midnight
+SIZE = 0.001
+
+class Broker:
+    def __init__(self, fail_submit=0):
+        self.orders, self.submits, self.closes, self.fail = {}, 0, 0, fail_submit
+    def find_order(self, key):
+        return self.orders.get(key)
+    def submit(self, key, symbol, side, size, stop, target):
+        if self.fail:
+            self.fail -= 1
+            self.orders[key] = {"broker_order_id": "b1", "stop_attached": True}  # accepted, then response lost
+            raise TimeoutError
+        self.submits += 1
+        self.orders[key] = {"broker_order_id": "b1", "stop_attached": True}
+        return {"status": "accepted", **self.orders[key]}
+    def close(self, key, symbol, side, size):
+        self.closes += 1
+        return {"net_pnl": 5.0, "source": "test"}
+
+def candles(last=103):
+    return [Candle(i * H4, 100, max(100.5, last) if i == 20 else 100.5, 99.5, last if i == 20 else 100, 1) for i in range(21)]
+
+def go(broker, **kw):
+    args = dict(venue="mexc", account="a", symbol="BTC_USDT", strategy="donchian_ts_momentum", timeframe=H4,
+                candle_close=CLOSE, candles=candles(), mode="paper", broker=broker, size=SIZE, equity=10000,
+                equity_at=datetime.fromtimestamp(CLOSE, timezone.utc), now=CLOSE + 10)
+    args.update(kw)
+    return runner.process_close(**args)
+
+@pytest.fixture(autouse=True)
+def clean():
+    with db.Session.begin() as s:
+        for t in ("runner_evaluations", "runner_positions", "equity_snapshots", "runner_heartbeats", "evaluation_traces"):
+            s.execute(text(f"DELETE FROM {t}"))
+        s.execute(text("UPDATE risk_halt_state SET halted = false, reason = NULL"))
+    yield
+
+def baseline(at=CLOSE):
+    d = datetime.fromtimestamp(at, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    assert runner.snapshot_opening_equity("10000", d, "broker_statement")
+    return d
+
+def test_duplicate_candle_and_trace_and_label():
+    baseline()
+    b = Broker()
+    assert go(b)["status"] == "opened"
+    assert go(b)["status"] == "duplicate" and b.submits == 1
+    with db.Session() as s:
+        pos = s.execute(select(RunnerPosition)).scalar_one()
+        trace = s.get(EvaluationTrace, pos.trace_id)
+        assert trace.order_id == pos.order_id and trace.label is None
+        pid = pos.id
+    runner.close_position(pid, "manual", b, CLOSE + 99)
+    with db.Session() as s:
+        assert s.get(EvaluationTrace, pos.trace_id).label["r_multiple"] > 0
+        assert s.get(RunnerPosition, pid).status == "closed"
+
+def test_race_two_workers_one_submit():
+    baseline()
+    b, out = Broker(), []
+    bar = threading.Barrier(2)
+    def run():
+        bar.wait()
+        out.append(go(b)["status"])
+    ts = [threading.Thread(target=run) for _ in range(2)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert b.submits == 1 and "opened" in out and set(out) <= {"opened", "busy", "duplicate"}
+
+def test_restart_reconciles_lost_response():
+    baseline()
+    b = Broker(fail_submit=1)
+    assert go(b)["status"] == "retry"  # pending reservation kept
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition.status)).scalar_one() == "pending"
+    assert go(b, now=CLOSE + 10)["status"] == "busy"  # lease still held
+    r = go(b, now=CLOSE + 100)  # lease expired: reconcile finds broker order, no second submit
+    assert r["status"] == "opened" and b.submits == 0
+
+def test_pending_expiry_cancels_and_blocks_pair_until_then():
+    baseline()
+    b = Broker(fail_submit=1)
+    b.orders.clear()
+    b.fail = 0
+    b.submit = lambda *a: (_ for _ in ()).throw(TimeoutError)
+    assert go(b)["status"] == "retry"
+    assert go(b, candle_close=CLOSE, now=CLOSE + 100)["status"] == "retry"
+    with db.Session() as s:  # reservation still counts as exposure
+        assert s.execute(select(RunnerPosition.status)).scalar_one() == "pending"
+    runner.recover("a", b, now=CLOSE + H4 + 1)
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition.status)).scalar_one() == "cancelled"
+
+def test_one_position_per_pair():
+    baseline()
+    b = Broker()
+    assert go(b)["status"] == "opened"
+    r = go(b, candle_close=CLOSE + H4, candles=candles(106)[:-1] + [Candle(20 * H4, 100, 107, 99.5, 106, 1)],
+           now=CLOSE + H4 + 10)
+    assert r["status"] in ("blocked", "no_signal", "unavailable") and b.submits == 1
+
+def test_channel_exit_ignores_halt():
+    baseline()
+    b = Broker()
+    assert go(b)["status"] == "opened"
+    with db.Session.begin() as s:
+        s.execute(text("UPDATE risk_halt_state SET halted = true"))
+    nxt = candles() + [Candle(21 * H4, 103, 103, 96.5, 97, 1)]  # closes under 10-bar low
+    r = go(b, candle_close=CLOSE + H4, candles=nxt, now=CLOSE + H4 + 5)
+    assert r["status"] == "exit" and b.closes == 1
+    with db.Session() as s:
+        pos = s.execute(select(RunnerPosition)).scalar_one()
+        assert pos.status == "closed" and pos.net_pnl == 5.0
+        assert s.get(EvaluationTrace, pos.trace_id).label["r_multiple"] > 0
+
+def test_halt_blocks_new_entry_only():
+    baseline()
+    with db.Session.begin() as s:
+        s.execute(text("UPDATE risk_halt_state SET halted = true"))
+    b = Broker()
+    r = go(b)
+    assert r["status"] == "blocked" and b.submits == 0
+
+def test_stop_exit_by_quote_and_stale_quote_ignored():
+    baseline()
+    b = Broker()
+    go(b)
+    with db.Session.begin() as s:
+        s.execute(text("UPDATE runner_positions SET stop_on_broker = false"))
+        stop = s.execute(select(RunnerPosition.stop)).scalar_one()
+    t = CLOSE + 50
+    assert runner.on_quote(account="a", symbol="BTC_USDT", bid=stop - 1, ask=stop, quote_at=t - 100, broker=b, now=t)[0]["status"] == "stale_quote"
+    assert b.closes == 0
+    assert runner.on_quote(account="a", symbol="BTC_USDT", bid=stop + 1, ask=stop + 2, quote_at=t, broker=b, now=t) == []
+    assert runner.on_quote(account="a", symbol="BTC_USDT", bid=stop - 1, ask=stop, quote_at=t, broker=b, now=t)[0]["status"] == "closed"
+
+def test_health_blocks_entry_and_heartbeat():
+    baseline()
+    now = CLOSE + 10
+    issues = runner.heartbeat("w", now=now, timeframe=H4, last_candle_close=None, quote_at=now - 99, stop_capable=False)
+    assert set(issues) == {"candle_lag", "stale_quote", "stop_unmanaged"}
+    b = Broker()
+    assert go(b, health_issues=issues)["status"] == "blocked" and b.submits == 0
+    assert runner.check_health(now=now, timeframe=H4, last_candle_close=CLOSE, quote_at=now, stop_capable=True) == []
+
+def test_missing_candle_and_shadow_and_demo_c6():
+    baseline()
+    b = Broker()
+    assert go(b, candles=candles()[:-1])["status"] == "unavailable"
+    assert go(b, mode="shadow", symbol="ETH_USDT")["status"] == "shadow"
+    r = go(b, mode="demo", symbol="SOL_USDT")
+    assert r["status"] == "blocked" and r["reason"] == "C6 not passed"
+    assert b.submits == 0
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition)).first() is None
+        assert {t.mode for t in s.execute(select(EvaluationTrace)).scalars()} == {"paper", "shadow", "demo"}
+
+def test_daily_loss_needs_midnight_snapshot_and_latches():
+    b = Broker()
+    assert go(b, symbol="ETH_USDT")["status"] == "blocked"  # no provenance snapshot
+    d = datetime.fromtimestamp(CLOSE, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    assert not runner.snapshot_opening_equity("10000", d.replace(hour=1), "x")  # not midnight
+    baseline()
+    assert go(b, equity=9400, symbol="SOL_USDT")["status"] == "blocked"
+    with db.Session() as s:
+        assert s.execute(text("SELECT halted FROM risk_halt_state")).scalar()
+
+def test_admission_rejects_over_risk():
+    baseline()
+    r = go(Broker(), size=100)  # risk far above 0.5% of equity
+    assert r["status"] == "blocked" and "risk" in r["reason"]
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition)).first() is None

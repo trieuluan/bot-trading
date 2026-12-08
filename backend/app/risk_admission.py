@@ -93,6 +93,9 @@ def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
             raise AdmissionRejected("BTC-beta direction limit")
 
 
+def account_lock_key(account):
+    return int.from_bytes(hashlib.sha256(account.encode()).digest()[:8], "big", signed=True)
+
 def admit(engine, account, candidate, read_snapshot, write_reservation, *,
           portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0):
     """Lock account, read (equity, exposures, candles, as_of, timeframe), then reserve.
@@ -107,8 +110,7 @@ def admit(engine, account, candidate, read_snapshot, write_reservation, *,
         if connection.dialect.name == "sqlite":
             connection.exec_driver_sql("BEGIN IMMEDIATE")
         elif connection.dialect.name == "postgresql":
-            key = int.from_bytes(hashlib.sha256(account.encode()).digest()[:8], "big", signed=True)
-            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": account_lock_key(account)})
         else:
             raise AdmissionRejected("unsupported database locking")
         try:
