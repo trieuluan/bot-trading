@@ -1,11 +1,22 @@
 <!doctype html>
-<html lang="vi">
+<html lang="vi" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#153b32" />
-    <title>Signal Desk · Trading workspace</title>
+    <meta name="theme-color" content="#090c12" />
+    <title>Signal Desk · Unified Futures &amp; Forex Terminal</title>
     <meta name="description" content="Không gian quản lý bot và phân tích price action đa sàn." />
+    <script>
+      try {
+        var t = localStorage.getItem('sd_theme');
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.dataset.theme = t;
+        }
+        if (localStorage.getItem('sd_sidebar_collapsed') === 'true') {
+          document.documentElement.dataset.sidebar = 'collapsed';
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

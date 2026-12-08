@@ -1,0 +1,223 @@
+import { useEffect, useState, type ReactNode } from 'react';
+import type { EnvFilter, ShellPageId, UnifiedPair } from '../../lib/shell-config';
+import { CommandPaletteModal } from './CommandPaletteModal';
+import { GlobalTopbar } from './GlobalTopbar';
+import { HaltConfirmModal } from './HaltConfirmModal';
+import { MobileBottomNav } from './MobileBottomNav';
+import { UnifiedSidebar } from './UnifiedSidebar';
+
+interface AppShellProps {
+  page: ShellPageId;
+  symbol: string;
+  envFilter: EnvFilter;
+  apiConnected: boolean;
+  paperLabel?: string;
+  demoLabel?: string;
+  onNavigate: (page: ShellPageId) => void;
+  onSelectPair: (pair: UnifiedPair) => void;
+  onChangeEnvFilter: (env: EnvFilter) => void;
+  haltModalOpen?: boolean;
+  onHaltModalOpenChange?: (open: boolean) => void;
+  haltedAll?: boolean;
+  onHaltedChange?: (halted: boolean) => void;
+  children: ReactNode;
+}
+
+const PAGE_SHORTCUTS: Record<string, ShellPageId> = {
+  '1': 'overview',
+  '2': 'chart',
+  '3': 'brain',
+  '4': 'orders',
+  '5': 'analytics',
+  '6': 'strategies',
+  '7': 'risk',
+  '8': 'data',
+  '9': 'system',
+  u: 'states',
+  '0': 'login',
+};
+
+export function AppShell({
+  page,
+  symbol,
+  envFilter,
+  apiConnected,
+  paperLabel,
+  demoLabel,
+  onNavigate,
+  onSelectPair,
+  onChangeEnvFilter,
+  haltModalOpen: controlledHaltOpen,
+  onHaltModalOpenChange,
+  haltedAll: controlledHalted,
+  onHaltedChange,
+  children,
+}: AppShellProps) {
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sd_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      const saved = localStorage.getItem('sd_theme');
+      return saved === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [internalHaltOpen, setInternalHaltOpen] = useState(false);
+  const [internalHalted, setInternalHalted] = useState(false);
+
+  const haltOpen = controlledHaltOpen ?? internalHaltOpen;
+  const setHaltOpen = onHaltModalOpenChange ?? setInternalHaltOpen;
+  const haltedAll = controlledHalted ?? internalHalted;
+  const setHaltedAll = onHaltedChange ?? setInternalHalted;
+
+  useEffect(() => {
+    document.documentElement.dataset.sidebar = collapsed ? 'collapsed' : 'open';
+    try {
+      localStorage.setItem('sd_sidebar_collapsed', collapsed ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }, [collapsed]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem('sd_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/risk/status')
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as { halted_all?: boolean; halted?: boolean };
+        if (!cancelled) {
+          setHaltedAll(Boolean(data.halted_all ?? data.halted));
+        }
+      })
+      .catch(() => {
+        // C3 not deployed yet: keep haltedAll false (never show false HALT badge)
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setHaltedAll]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setCmdkOpen(false);
+        setHaltOpen(false);
+        setMobileMenuOpen(false);
+        return;
+      }
+
+      if (cmdkOpen || haltOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 't' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+        return;
+      }
+
+      const nextPage = PAGE_SHORTCUTS[key];
+      if (nextPage && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        onNavigate(nextPage);
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cmdkOpen, haltOpen, onNavigate, setHaltOpen]);
+
+  function handleNavigate(nextPage: ShellPageId) {
+    setMobileMenuOpen(false);
+    onNavigate(nextPage);
+  }
+
+  return (
+    <div className="flex min-h-dvh bg-canvas text-text-primary">
+      <UnifiedSidebar
+        page={page}
+        collapsed={collapsed}
+        mobileMenuOpen={mobileMenuOpen}
+        haltedAll={haltedAll}
+        paperLabel={paperLabel}
+        demoLabel={demoLabel}
+        onToggleCollapse={() => setCollapsed((prev) => !prev)}
+        onCloseMobileMenu={() => setMobileMenuOpen(false)}
+        onNavigate={handleNavigate}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col pb-[calc(var(--mobile-nav-h)+12px)] md:pb-0">
+        <GlobalTopbar
+          symbol={symbol}
+          envFilter={envFilter}
+          theme={theme}
+          haltedAll={haltedAll}
+          apiConnected={apiConnected}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onOpenCmdk={() => setCmdkOpen(true)}
+          onChangeEnvFilter={onChangeEnvFilter}
+          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          onOpenHaltModal={() => setHaltOpen(true)}
+        />
+
+        <main
+          id="main-content"
+          className="mx-auto flex w-full max-w-[1600px] min-w-0 flex-1 flex-col gap-4 p-3 sm:p-4 lg:p-5"
+        >
+          {children}
+        </main>
+      </div>
+
+      <MobileBottomNav page={page} onNavigate={handleNavigate} />
+
+      <CommandPaletteModal
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        onSelectPair={(pair) => {
+          setCmdkOpen(false);
+          onSelectPair(pair);
+        }}
+      />
+
+      <HaltConfirmModal
+        open={haltOpen}
+        haltedAll={haltedAll}
+        onClose={() => setHaltOpen(false)}
+        onHalted={() => setHaltedAll(true)}
+      />
+    </div>
+  );
+}

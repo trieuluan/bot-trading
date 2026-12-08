@@ -1,0 +1,135 @@
+import { Menu, Moon, OctagonAlert, Search, Sun } from 'lucide-react';
+import { findPair, type EnvFilter } from '../../lib/shell-config';
+
+interface GlobalTopbarProps {
+  symbol: string;
+  envFilter: EnvFilter;
+  theme: 'dark' | 'light';
+  haltedAll: boolean;
+  apiConnected: boolean;
+  onOpenMobileMenu: () => void;
+  onOpenCmdk: () => void;
+  onChangeEnvFilter: (env: EnvFilter) => void;
+  onToggleTheme: () => void;
+  onOpenHaltModal: () => void;
+}
+
+const ENV_FILTER_OPTIONS: { id: EnvFilter; label: string }[] = [
+  { id: 'all', label: 'Tất cả' },
+  { id: 'paper', label: 'PAPER' },
+  { id: 'demo', label: 'DEMO' },
+  { id: 'shadow', label: 'SHADOW' },
+];
+
+export function GlobalTopbar({
+  symbol,
+  envFilter,
+  theme,
+  haltedAll,
+  apiConnected,
+  onOpenMobileMenu,
+  onOpenCmdk,
+  onChangeEnvFilter,
+  onToggleTheme,
+  onOpenHaltModal,
+}: GlobalTopbarProps) {
+  const pair = findPair(symbol);
+
+  return (
+    <header className="sticky top-0 z-30 flex min-h-[var(--topbar-h)] items-center justify-between gap-2 border-b border-border-base bg-surface-1 px-3 py-1.5 lg:px-5">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <button
+          type="button"
+          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary md:hidden"
+          aria-label="Mở menu"
+          onClick={onOpenMobileMenu}
+        >
+          <Menu size={18} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenCmdk}
+          aria-label="Tìm nhanh cặp Futures hoặc Forex"
+          className="inline-flex h-[44px] min-w-0 max-w-[310px] flex-1 items-center gap-2 rounded-md border border-border-base bg-surface-2 px-2.5 text-left text-[13px] text-text-muted transition-colors hover:border-border-active hover:text-text-primary sm:h-9 sm:min-w-[200px] sm:px-3"
+        >
+          <Search size={15} className="shrink-0" aria-hidden="true" />
+          <span className="flex-1 truncate">
+            {pair.display} · Tìm 21 cặp…
+          </span>
+          <kbd className="hidden rounded border border-border-base bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary sm:inline-block">
+            ⌘K
+          </kbd>
+        </button>
+
+        <div
+          className="hidden items-center gap-0.5 rounded-md border border-border-base bg-surface-2 p-0.5 lg:inline-flex"
+          role="group"
+          aria-label="Lọc môi trường toàn cục"
+        >
+          {ENV_FILTER_OPTIONS.map((opt) => {
+            const active = envFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onChangeEnvFilter(opt.id)}
+                className={`h-7 rounded px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  active
+                    ? 'border border-border-active bg-surface-3 text-text-primary'
+                    : 'border border-transparent text-text-muted hover:text-text-primary'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <div
+          className="hidden h-9 items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-secondary sm:inline-flex"
+          title={apiConnected ? 'API kết nối · Khung đánh giá H4/D1 UTC' : 'Chưa kết nối API · Khung đánh giá H4/D1 UTC'}
+        >
+          <span
+            className={`size-2 shrink-0 rounded-full ${apiConnected ? 'bg-bull' : 'bg-[var(--warn)]'}`}
+            aria-hidden="true"
+          />
+          <span className="hidden font-mono whitespace-nowrap lg:inline">
+            {apiConnected ? 'API OK' : 'Chờ API'} · H4 UTC
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label="Chuyển Dark / Light Mode"
+          title={`Đổi chế độ ${theme === 'dark' ? 'Sáng' : 'Tối'} (Phím T)`}
+          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary transition-colors hover:bg-surface-3 hover:text-text-primary sm:size-9 sm:min-h-0 sm:min-w-0"
+        >
+          {theme === 'dark' ? (
+            <Sun size={16} aria-hidden="true" />
+          ) : (
+            <Moon size={16} aria-hidden="true" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenHaltModal}
+          aria-label={haltedAll ? 'Hệ thống đang HALTED' : 'Dừng khẩn cấp toàn hệ thống'}
+          className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-md border px-3 text-xs font-bold whitespace-nowrap transition-colors sm:h-9 sm:min-h-0 ${
+            haltedAll
+              ? 'border-[var(--accent-danger)] bg-[var(--accent-danger)] text-white'
+              : 'border-bear-border bg-bear-bg text-[var(--bear-text)] hover:border-[var(--accent-danger)] hover:bg-[var(--accent-danger)] hover:text-white'
+          }`}
+        >
+          <OctagonAlert size={14} aria-hidden="true" />
+          <span>{haltedAll ? 'HALTED' : 'HALT'}</span>
+        </button>
+      </div>
+    </header>
+  );
+}
