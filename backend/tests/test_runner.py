@@ -183,3 +183,13 @@ def test_admission_rejects_over_risk():
     assert r["status"] == "blocked" and "risk" in r["reason"]
     with db.Session() as s:
         assert s.execute(select(RunnerPosition)).first() is None
+
+def test_history_gap_scan_blocks_and_records():
+    baseline()
+    c = candles()
+    del c[5]  # hole in the middle; last candle still aligned
+    assert runner.find_gaps(c, H4, CLOSE) == [5 * H4]
+    assert runner.find_gaps(candles(), H4, CLOSE) == []
+    b = Broker()
+    r = go(b, candles=c)
+    assert r["status"] == "unavailable" and "gaps=[%d]" % (5 * H4) in r["reason"] and b.submits == 0

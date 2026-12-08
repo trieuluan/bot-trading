@@ -124,6 +124,15 @@ def _daily_loss_blocker(equity, equity_at, now):
         return "daily loss or HALT blocks entries"
     return None
 
+def find_gaps(candles, timeframe, candle_close):
+    """Open times missing from the whole window up to `candle_close`; -1 marks misaligned/duplicate rows."""
+    times = [c.time for c in candles]
+    have = set(times)
+    gaps = [t for t in range(times[0], candle_close, timeframe) if t not in have] if times else []
+    if len(have) != len(times) or any(t % timeframe for t in times) or times != sorted(times):
+        gaps.append(-1)
+    return gaps
+
 def check_health(*, now, timeframe, last_candle_close, quote_at, stop_capable, max_lag=120, max_quote_age=30):
     """Blocking issues for new entries; exits and stop management continue regardless."""
     issues = []
@@ -161,9 +170,10 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     with _locked(account) as conn:
         held = _active(conn, account, symbol) if mode != "shadow" else None
     position = held["side"] if held and held["status"] == "open" else "flat"
-    if not candles or candles[-1].time + timeframe != candle_close:
+    gaps = find_gaps(candles, timeframe, candle_close) if candles else []
+    if not candles or candles[-1].time + timeframe != candle_close or gaps:
         evaluation = {"state": "unavailable", "checklist": []}
-        blocked = "missing_candle"
+        blocked = "missing_candle" + (f" gaps={gaps[:5]}" if gaps else "")
     else:
         ctx = {"as_of": candle_close, "interval": timeframe, "position": position, "size": size,
                "config": config or {"version": 1, "strategy": strategy}}
