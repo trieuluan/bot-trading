@@ -98,6 +98,8 @@ class EntryConsumers:
                             continue
                         started = time.monotonic()
                         with Session.begin() as session:
+                            from .risk_halt import require_entries_allowed
+                            require_entries_allowed(session)
                             triggered = consume_quote(session, self.account, symbol, event.get("quote"), now)
                             lock_wait = session.info.get("entry_lock_wait", 0)
                         consume = time.monotonic() - started

@@ -1,7 +1,7 @@
 """As-of MEXC data adapter. No exchange order endpoint is exposed."""
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
-from .market_adapter import Capability, CandleSnapshot, ExecutionResult, MarketCosts, MarketSpecs
+from .market_adapter import CandleSnapshot, Capability, ExecutionResult, MarketCosts, MarketSpecs
 from .mexc import MarketDataError, validate_candles
 
 
@@ -83,4 +83,10 @@ class MexcMarketAdapter:
         return contracts if specs.min_size <= contracts <= specs.max_size else None
 
     def execute(self, order, environment):
-        return ExecutionResult("shadow" if environment == "shadow" else "unavailable", reason="execution not connected")
+        if environment != "shadow":
+            from .db import Session
+            from .risk_halt import require_entries_allowed
+            with Session.begin() as session:
+                require_entries_allowed(session)
+                return ExecutionResult("unavailable", reason="execution not connected")
+        return ExecutionResult("shadow", reason="execution not connected")

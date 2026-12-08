@@ -15,6 +15,7 @@ from backend.app.db import (
     MarketState,
     PaperTrade,
     PaperWallet,
+    RiskHaltState,
     Session,
 )
 from backend.app.feed import save_candles
@@ -25,8 +26,29 @@ from backend.app.paper import sync_paper_quote
 client = TestClient(app)
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_halt_blocks_position_and_pending_entry(missing):
+    from backend.app.auto_paper import place_pending
+    from backend.app.paper import create_position
+
+    with Session.begin() as session:
+        state = session.get(RiskHaltState, 1)
+        if missing:
+            session.delete(state)
+            session.flush()
+        else:
+            state.halted = True
+        with pytest.raises(RuntimeError, match="Risk HALT"):
+            create_position(session, None, "long", 1, 1, 2)
+        with pytest.raises(RuntimeError, match="Risk HALT"):
+            place_pending(session, None, None, 0, 0, None, None, None, None)
+        session.rollback()
+
+
 @pytest.fixture
 def ready(monkeypatch):
+    with Session.begin() as session:
+        session.get(RiskHaltState, 1).halted = False
     clock = [int(time.time()) // 900 * 900 + 5]
     monkeypatch.setattr(time, "time", lambda: clock[0])
 

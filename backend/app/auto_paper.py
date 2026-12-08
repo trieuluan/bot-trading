@@ -199,6 +199,8 @@ def size_order(session, wallet, state, now, side, entry, stop):
 
 def place_pending(session, state, wallet, candle_time, now, setup, strat_name, learning, decision):
     """Queue a limit/retest entry for the closed bar; fills happen in sync_pending_orders."""
+    from .risk_halt import require_entries_allowed
+    require_entries_allowed(session)
     genome = learning["candidates"][strat_name]["genome"]
     is_native = bool(genome.get("signal_frame"))
     if is_native and not genome.get("entry_confirmation"):

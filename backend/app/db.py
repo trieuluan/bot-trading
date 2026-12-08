@@ -40,6 +40,25 @@ class EvaluationTrace(Base):
     label: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
+class RiskHaltState(Base):
+    __tablename__ = "risk_halt_state"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    halted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(500))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    __table_args__ = (CheckConstraint("id = 1", name="risk_halt_singleton"),)
+
+
+class RiskHaltChallenge(Base):
+    __tablename__ = "risk_halt_challenges"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    action: Mapped[str] = mapped_column(String(10), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    state_version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class Workspace(Base):
     __tablename__ = "workspaces"
     id: Mapped[str] = mapped_column(String(30), primary_key=True)

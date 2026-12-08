@@ -1144,8 +1144,11 @@ def submit_leg(client, row, index, data, condition, now, *, is_subsequent=False)
             with Session() as session:
                 state = session.get(ExnessExecutionState, api.account_id)
                 validate_live_entry_risk(session, state, current, symbol, row.signal_time, max(now, time.time()))
-        ack = client.mutate("POST", key, body=data["body"], quote_source=lambda: live_quote(symbol),
-                            build=build, on_submit=on_submit)
+        from .risk_halt import require_entries_allowed
+        with Session.begin() as halt_session:
+            require_entries_allowed(halt_session)
+            ack = client.mutate("POST", key, body=data["body"], quote_source=lambda: live_quote(symbol),
+                                build=build, on_submit=on_submit)
         if signal.get("entry_intent_id"):  # timing evidence for SUBMIT_WINDOW tuning
             logging.info("Entry submit timing %s leg=%s snapshot=%.1fs total=%.1fs", symbol, index, snapshot_seconds, time.time() - started)
         persist_symbol_leg(api.account_id, symbol, row.signal_time, index, {"status": "submitted", "ack": ack})

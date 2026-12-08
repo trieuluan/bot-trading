@@ -21,6 +21,9 @@ from backend.tests.test_paper_recovery import recovery as recovery_fixture
 
 @pytest.fixture
 def recovery(monkeypatch):
+    from backend.app.db import RiskHaltState, Session
+    with Session.begin() as session:
+        session.get(RiskHaltState, 1).halted = False
     return recovery_fixture.__wrapped__(monkeypatch)
 
 def bars(close):

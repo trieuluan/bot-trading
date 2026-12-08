@@ -841,6 +841,8 @@ def create_position(
 
     Caller holds the wallet lock. No network or independent commit is allowed here.
     """
+    from .risk_halt import require_entries_allowed
+    require_entries_allowed(session)
     if exit_policy not in EXIT_POLICIES:
         raise HTTPException(422, "Invalid futures exit policy")
     if signal_frame is not None and (

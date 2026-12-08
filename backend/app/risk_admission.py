@@ -1,0 +1,124 @@
+"""Atomic admission contract for the new portfolio runner.
+
+The reader and writer must use the supplied connection and cover every open and
+pending exposure in the same account. Values are in the account currency, after
+costs, conversion and rounding; unavailable values must be passed as None.
+"""
+
+import hashlib
+import math
+from dataclasses import dataclass
+
+from sqlalchemy import text
+
+
+@dataclass(frozen=True)
+class Exposure:
+    symbol: str
+    side: str
+    risk: float | None
+    notional: float | None
+
+
+class AdmissionRejected(ValueError):
+    pass
+
+
+def btc_beta(symbol, candles, as_of, timeframe):
+    """Classify from 90 days of contiguous, closed H4/D1 prices; unknown is beta.
+
+    candles maps symbols to (close timestamp in seconds, close price) sequences.
+    No price after as_of participates. Incomplete or degenerate data is unknown.
+    """
+    if symbol == "BTC_USDT":
+        return True
+    if timeframe not in (14400, 86400) or not isinstance(as_of, int):
+        return True
+    count = 90 * 86400 // timeframe + 1
+    end = as_of // timeframe * timeframe
+    def returns(name):
+        rows = [(t, p) for t, p in candles.get(name, ()) if end - (count - 1) * timeframe <= t <= end]
+        if len(rows) != count:
+            return None
+        rows.sort()
+        if any(t != end - (count - 1 - i) * timeframe or not isinstance(p, (int, float))
+               or not math.isfinite(p) or p <= 0 for i, (t, p) in enumerate(rows)):
+            return None
+        return [rows[i][1] / rows[i - 1][1] - 1 for i in range(1, count)]
+    try:
+        a, b = returns("BTC_USDT"), returns(symbol)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return True
+    if a is None or b is None:
+        return True
+    ma, mb = sum(a) / len(a), sum(b) / len(b)
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((x - mb) ** 2 for x in b)
+    if va <= 0 or vb <= 0:
+        return True
+    try:
+        correlation = sum((x - ma) * (y - mb) for x, y in zip(a, b)) / math.sqrt(va * vb)
+    except (OverflowError, ZeroDivisionError):
+        return True
+    return not math.isfinite(correlation) or correlation >= 0.7
+
+
+def _positive(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
+                    portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0):
+    """Reject invalid/incomplete snapshots and limits; exposure includes pending orders."""
+    if (not _positive(equity) or not _positive(portfolio_limit) or portfolio_limit > 0.04
+            or not _positive(order_limit) or order_limit > 0.005
+            or beta_limit not in (1, 2, 3) or not _positive(notional_limit) or notional_limit > 3):
+        raise AdmissionRejected("invalid limits or equity")
+    rows = [*exposures, candidate]
+    for row in rows:
+        if (not isinstance(row.symbol, str) or not row.symbol.strip() or row.side not in ("long", "short")
+                or not _positive(row.risk) or not _positive(row.notional)):
+            raise AdmissionRejected("missing or invalid exposure")
+    if any(row.symbol == candidate.symbol for row in exposures):
+        raise AdmissionRejected("pair already occupied")
+    if candidate.risk > equity * order_limit:
+        raise AdmissionRejected("order risk limit")
+    if sum(row.risk for row in rows) > equity * portfolio_limit:
+        raise AdmissionRejected("portfolio risk limit")
+    if sum(row.notional for row in rows) > equity * notional_limit:
+        raise AdmissionRejected("gross notional limit")
+    if btc_beta(candidate.symbol, candles, as_of, timeframe):
+        count = sum(row.side == candidate.side and btc_beta(row.symbol, candles, as_of, timeframe) for row in rows)
+        if count > beta_limit:
+            raise AdmissionRejected("BTC-beta direction limit")
+
+
+def admit(engine, account, candidate, read_snapshot, write_reservation, *,
+          portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0):
+    """Lock account, read (equity, exposures, candles, as_of, timeframe), then reserve.
+
+    Both callbacks receive the same connection. The writer must persist the
+    candidate before returning; exceptions roll the entire transaction back.
+    All account exposure writers must take this same lock.
+    """
+    if not isinstance(account, str) or not account.strip():
+        raise AdmissionRejected("invalid account")
+    with engine.connect() as connection:
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        elif connection.dialect.name == "postgresql":
+            key = int.from_bytes(hashlib.sha256(account.encode()).digest()[:8], "big", signed=True)
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+        else:
+            raise AdmissionRejected("unsupported database locking")
+        try:
+            equity, exposures, candles, as_of, timeframe = read_snapshot(connection)
+            check_admission(equity, exposures, candidate, candles, as_of, timeframe,
+                            portfolio_limit=portfolio_limit, order_limit=order_limit,
+                            beta_limit=beta_limit, notional_limit=notional_limit)
+            result = write_reservation(connection, candidate)
+            connection.commit()
+            return result
+        except BaseException:
+            connection.rollback()
+            raise
