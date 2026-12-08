@@ -1,0 +1,578 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Inbox,
+  Lock,
+  RefreshCw,
+  Search,
+  XCircle,
+} from 'lucide-react';
+import { OrderReplayDrawer } from '../components/orders/OrderReplayDrawer';
+import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
+import { fetchUnifiedOrders } from '../lib/c7-api';
+import {
+  DEMO_UNIFIED_ORDERS,
+  filterUnifiedOrders,
+  formatOrderTimestamp,
+  formatPriceValue,
+  formatUsdSigned,
+  isReadOnlyLiveOrder,
+  normalizeOrderStatusGroup,
+  summarizeFilteredOrders,
+  type OrdersFilterState,
+} from '../lib/f4-data';
+import type { EnvFilter } from '../lib/shell-config';
+import type { UnifiedOrderRow } from '../types/brain';
+
+interface OrdersPageProps {
+  envFilter: EnvFilter;
+}
+
+const PAGE_SIZE = 25;
+
+function StatusPill({ status }: { status: string | null }) {
+  const group = normalizeOrderStatusGroup(status);
+  if (group === 'closed') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--bull-text)] whitespace-nowrap">
+        <CheckCircle2 size={11} aria-hidden="true" />
+        <span>{status ?? 'closed'}</span>
+      </span>
+    );
+  }
+  if (group === 'pending') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-warn-border bg-warn-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--warn-text)] whitespace-nowrap">
+        <Clock size={11} aria-hidden="true" />
+        <span>{status ?? 'pending'}</span>
+      </span>
+    );
+  }
+  if (group === 'open') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-info-border bg-info-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--info-text)] whitespace-nowrap">
+        <ArrowUpRight size={11} aria-hidden="true" />
+        <span>{status ?? 'open'}</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded border border-border-base bg-surface-2 px-2 py-0.5 text-[11px] font-semibold text-text-secondary whitespace-nowrap">
+      <XCircle size={11} aria-hidden="true" />
+      <span>{status ?? 'unknown'}</span>
+    </span>
+  );
+}
+
+function SideChip({ side }: { side: string | null }) {
+  if (!side) {
+    return <span className="font-mono text-xs text-text-muted">—</span>;
+  }
+  const isLong = side.toLowerCase() === 'long';
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-bold uppercase whitespace-nowrap ${
+        isLong
+          ? 'border-bull-border bg-bull-bg text-[var(--bull-text)]'
+          : 'border-bear-border bg-bear-bg text-[var(--bear-text)]'
+      }`}
+    >
+      {isLong ? (
+        <ArrowUpRight size={11} aria-hidden="true" />
+      ) : (
+        <ArrowDownRight size={11} aria-hidden="true" />
+      )}
+      <span>{side}</span>
+    </span>
+  );
+}
+
+function OrderEnvBadge({ env }: { env: string | null }) {
+  if (env === 'paper' || env === 'demo' || env === 'shadow') {
+    return <EnvironmentBadge env={env} />;
+  }
+  if (env === 'live') {
+    return <EnvironmentBadge env="stopped" label="LIVE · CHỈ ĐỌC" />;
+  }
+  return <EnvironmentBadge env="stopped" label={(env ?? 'N/A').toUpperCase()} />;
+}
+
+export function OrdersPage({ envFilter }: OrdersPageProps) {
+  const [demoMode, setDemoMode] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('demo') === '1';
+  });
+
+  const [filter, setFilter] = useState<OrdersFilterState>({
+    market: 'all',
+    environment: envFilter,
+    status: 'all',
+    query: '',
+  });
+  const [offset, setOffset] = useState(0);
+  const [items, setItems] = useState<UnifiedOrderRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(!demoMode);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedOrder, setSelectedOrder] = useState<UnifiedOrderRow | null>(null);
+
+  // Sync topbar environment filter when changed
+  useEffect(() => {
+    setFilter((prev) =>
+      prev.environment === 'live' && envFilter === 'all'
+        ? prev
+        : { ...prev, environment: envFilter },
+    );
+    setOffset(0);
+  }, [envFilter]);
+
+  const loadOrders = useCallback(async () => {
+    if (demoMode) {
+      const filtered = filterUnifiedOrders(DEMO_UNIFIED_ORDERS, filter);
+      setItems(filtered.slice(offset, offset + PAGE_SIZE));
+      setTotal(filtered.length);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchUnifiedOrders({
+        market: filter.market !== 'all' ? filter.market : undefined,
+        environment: filter.environment !== 'all' ? filter.environment : undefined,
+        status: filter.status !== 'all' ? filter.status : undefined,
+        offset,
+        limit: PAGE_SIZE,
+      });
+      setItems(Array.isArray(res.items) ? res.items : []);
+      setTotal(typeof res.total === 'number' ? res.total : 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không tải được sổ lệnh unified');
+      setItems([]);
+      setTotal(0);
+    } finally {
+      setLoading(false);
+    }
+  }, [demoMode, filter.market, filter.environment, filter.status, offset, filter]);
+
+  useEffect(() => {
+    loadOrders();
+  }, [loadOrders]);
+
+  const visibleRows = useMemo(() => {
+    if (demoMode) return items;
+    return filterUnifiedOrders(items, {
+      ...filter,
+      market: 'all',
+      environment: 'all',
+      status: 'all',
+    });
+  }, [demoMode, items, filter]);
+
+  const summary = useMemo(() => summarizeFilteredOrders(visibleRows), [visibleRows]);
+  const hasLiveRows = useMemo(
+    () => filter.environment === 'live' || visibleRows.some(isReadOnlyLiveOrder),
+    [filter.environment, visibleRows],
+  );
+
+  const pageStart = total === 0 ? 0 : offset + 1;
+  const pageEnd = Math.min(total, offset + PAGE_SIZE);
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-xl font-bold leading-tight text-text-primary">
+            Sổ Lệnh &amp; Lịch Sử Hợp Nhất
+          </h1>
+          <p className="mt-1 text-xs text-text-muted">
+            Toàn bộ lệnh chờ và lịch sử khớp trên MEXC Paper, Exness Demo, Forex Shadow và lịch sử Live chỉ đọc
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-md border border-border-base bg-surface-2 px-2.5 py-1 font-mono text-xs text-text-secondary">
+            {visibleRows.length} / {total} bản ghi
+          </span>
+          {demoMode ? (
+            <button
+              type="button"
+              onClick={() => setDemoMode(false)}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-warn-border bg-warn-bg px-2.5 text-xs font-semibold text-[var(--warn-text)]"
+            >
+              <span>Đang xem Dữ liệu minh họa · Chuyển API thật</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={loadOrders}
+              disabled={loading}
+              aria-label="Làm mới sổ lệnh"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-50"
+            >
+              <RefreshCw size={13} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+              <span>Làm mới</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Filter bar */}
+      <section
+        aria-label="Bộ lọc sổ lệnh"
+        className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border-base bg-surface-1 p-3"
+      >
+        <select
+          aria-label="Lọc theo thị trường"
+          value={filter.market}
+          onChange={(e) => {
+            setFilter((prev) => ({
+              ...prev,
+              market: e.target.value as OrdersFilterState['market'],
+            }));
+            setOffset(0);
+          }}
+          className="min-h-[36px] rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary"
+        >
+          <option value="all">Mọi thị trường</option>
+          <option value="futures">MEXC Futures</option>
+          <option value="forex">Exness Forex</option>
+        </select>
+
+        <select
+          aria-label="Lọc theo môi trường"
+          value={filter.environment}
+          onChange={(e) => {
+            setFilter((prev) => ({
+              ...prev,
+              environment: e.target.value as OrdersFilterState['environment'],
+            }));
+            setOffset(0);
+          }}
+          className="min-h-[36px] rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary"
+        >
+          <option value="all">Mọi môi trường</option>
+          <option value="paper">PAPER</option>
+          <option value="demo">DEMO</option>
+          <option value="shadow">SHADOW</option>
+          <option value="live">LIVE (Chỉ đọc)</option>
+        </select>
+
+        <select
+          aria-label="Lọc theo trạng thái"
+          value={filter.status}
+          onChange={(e) => {
+            setFilter((prev) => ({
+              ...prev,
+              status: e.target.value as OrdersFilterState['status'],
+            }));
+            setOffset(0);
+          }}
+          className="min-h-[36px] rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary"
+        >
+          <option value="all">Mọi trạng thái</option>
+          <option value="open">Đang mở</option>
+          <option value="pending">Đang chờ khớp</option>
+          <option value="closed">Đã đóng</option>
+        </select>
+
+        <div className="relative min-w-[180px] flex-1">
+          <Search
+            size={14}
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-text-muted"
+          />
+          <input
+            type="search"
+            aria-label="Tìm cặp, mã hoặc chiến lược"
+            placeholder="Tìm cặp hoặc chiến lược..."
+            value={filter.query}
+            onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
+            className="min-h-[36px] w-full rounded-md border border-border-base bg-surface-2 pr-3 pl-8 text-xs text-text-primary placeholder:text-text-muted"
+          />
+        </div>
+
+        <div className="ml-auto font-mono text-xs text-text-secondary tabular-nums">
+          Net lọc:{' '}
+          <strong
+            className={
+              summary.totalNet === null
+                ? 'text-text-muted'
+                : summary.totalNet >= 0
+                  ? 'text-[var(--bull-text)]'
+                  : 'text-[var(--bear-text)]'
+            }
+          >
+            {summary.totalNet !== null ? formatUsdSigned(summary.totalNet, true) : 'unavailable'}
+          </strong>{' '}
+          · Phí:{' '}
+          <span>
+            {summary.totalFee !== null ? formatUsdSigned(summary.totalFee) : 'unavailable'}
+          </span>
+        </div>
+      </section>
+
+      {hasLiveRows && (
+        <div className="flex items-center gap-2 rounded-xl border border-bear-border/70 bg-bear-bg px-3.5 py-2.5 text-xs text-[var(--bear-text)]">
+          <Lock size={15} className="shrink-0" aria-hidden="true" />
+          <span>
+            <strong>Lịch sử Exness Live (Chỉ đọc):</strong> Dữ liệu tài khoản Live chỉ phục vụ kiểm toán và đối soát; không hỗ trợ đặt, sửa hoặc đóng lệnh Live.
+          </span>
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={16} className="shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Lỗi API Sổ lệnh:</strong> {error}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadOrders}
+              className="rounded border border-bear-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
+            >
+              Thử lại
+            </button>
+            <button
+              type="button"
+              onClick={() => setDemoMode(true)}
+              className="rounded border border-warn-border bg-warn-bg px-2.5 py-1 font-semibold text-[var(--warn-text)]"
+            >
+              Xem dữ liệu minh họa
+            </button>
+          </div>
+        </div>
+      )}
+
+      {loading ? (
+        <div
+          className="space-y-2 rounded-xl border border-border-base bg-surface-1 p-4"
+          role="status"
+          aria-label="Đang tải sổ lệnh unified"
+        >
+          <div className="h-8 w-full animate-pulse rounded bg-surface-3" />
+          <div className="h-10 w-full animate-pulse rounded bg-surface-3" />
+          <div className="h-10 w-full animate-pulse rounded bg-surface-3" />
+          <div className="h-10 w-3/4 animate-pulse rounded bg-surface-3" />
+        </div>
+      ) : !error && visibleRows.length === 0 ? (
+        <div className="flex items-start gap-3 rounded-xl border border-border-base bg-surface-1 p-5 text-xs text-text-secondary">
+          <Inbox size={18} className="mt-0.5 shrink-0 text-text-muted" aria-hidden="true" />
+          <div>
+            <strong className="block text-sm text-text-primary">
+              Chưa có lệnh phù hợp bộ lọc
+            </strong>
+            <p className="mt-1 text-text-muted">
+              Thử thay đổi bộ lọc thị trường, môi trường hoặc từ khóa tìm kiếm.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Desktop Table */}
+          <div className="hidden overflow-x-auto rounded-xl border border-border-base bg-surface-1 lg:block">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold uppercase tracking-wide text-text-muted">
+                  <th className="px-3 py-2.5">Mã</th>
+                  <th className="px-3 py-2.5">Cặp</th>
+                  <th className="px-3 py-2.5">Môi trường</th>
+                  <th className="px-3 py-2.5">Chiều</th>
+                  <th className="px-3 py-2.5">Chiến lược</th>
+                  <th className="px-3 py-2.5 text-right">Entry</th>
+                  <th className="px-3 py-2.5 text-right">Exit / Target</th>
+                  <th className="px-3 py-2.5 text-right">Phí + Fund</th>
+                  <th className="px-3 py-2.5 text-right">R</th>
+                  <th className="px-3 py-2.5 text-right">Net PnL</th>
+                  <th className="px-3 py-2.5">Trạng thái</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle">
+                {visibleRows.map((o) => {
+                  const feeTotal =
+                    o.fee !== null
+                      ? formatUsdSigned((o.fee ?? 0) + Math.abs(o.funding ?? 0))
+                      : 'unavailable';
+                  const rClass =
+                    typeof o.r_multiple === 'number'
+                      ? o.r_multiple > 0
+                        ? 'text-[var(--bull-text)]'
+                        : o.r_multiple < 0
+                          ? 'text-[var(--bear-text)]'
+                          : 'text-text-secondary'
+                      : 'text-text-muted';
+                  const pnlClass =
+                    typeof o.net_pnl === 'number'
+                      ? o.net_pnl > 0
+                        ? 'text-[var(--bull-text)]'
+                        : o.net_pnl < 0
+                          ? 'text-[var(--bear-text)]'
+                          : 'text-text-primary'
+                      : 'text-text-muted';
+
+                  return (
+                    <tr
+                      key={o.id}
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`Mở replay lệnh ${o.ticket ?? o.id} ${o.symbol ?? ''}`}
+                      onClick={() => setSelectedOrder(o)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedOrder(o);
+                        }
+                      }}
+                      className="cursor-pointer transition-colors hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-2 focus-visible:outline-bull"
+                    >
+                      <td className="px-3 py-2.5 font-mono font-semibold text-text-primary whitespace-nowrap">
+                        {o.ticket ?? o.id}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="font-mono font-bold text-text-primary">
+                          {o.symbol ?? '—'}
+                        </div>
+                        <div className="font-mono text-[10px] text-text-muted">
+                          {formatOrderTimestamp(o.opened_at)}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <OrderEnvBadge env={o.environment} />
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <SideChip side={o.side} />
+                      </td>
+                      <td className="max-w-[185px] px-3 py-2.5 font-mono text-[11px] text-text-secondary">
+                        {o.strategy ?? '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono text-text-primary tabular-nums">
+                        {formatPriceValue(o.entry)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono text-text-secondary tabular-nums">
+                        {o.exit !== null
+                          ? formatPriceValue(o.exit)
+                          : formatPriceValue(o.target)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono text-text-secondary tabular-nums">
+                        {feeTotal}
+                      </td>
+                      <td className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums ${rClass}`}>
+                        {typeof o.r_multiple === 'number'
+                          ? `${o.r_multiple > 0 ? '+' : ''}${o.r_multiple.toFixed(2)}R`
+                          : '—'}
+                      </td>
+                      <td className={`px-3 py-2.5 text-right font-mono font-bold tabular-nums ${pnlClass}`}>
+                        {formatUsdSigned(o.net_pnl, true)}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <StatusPill status={o.status} />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Tablet (2-col) & Mobile (1-col) Card Grid */}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:hidden">
+            {visibleRows.map((o) => (
+              <button
+                key={o.id}
+                type="button"
+                onClick={() => setSelectedOrder(o)}
+                className="flex min-h-[44px] flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-3.5 text-left transition-colors hover:border-border-active hover:bg-surface-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <strong className="font-mono text-xs font-bold text-text-primary">
+                    {o.ticket ?? o.id} · {o.symbol ?? '—'}
+                  </strong>
+                  <OrderEnvBadge env={o.environment} />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <SideChip side={o.side} />
+                    <StatusPill status={o.status} />
+                  </div>
+                  <strong
+                    className={`font-mono text-sm font-bold tabular-nums ${
+                      typeof o.net_pnl === 'number' && o.net_pnl > 0
+                        ? 'text-[var(--bull-text)]'
+                        : typeof o.net_pnl === 'number' && o.net_pnl < 0
+                          ? 'text-[var(--bear-text)]'
+                          : 'text-text-primary'
+                    }`}
+                  >
+                    {formatUsdSigned(o.net_pnl, true)}
+                  </strong>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
+                  <span className="truncate font-mono">{o.strategy ?? '—'}</span>
+                  <span className="shrink-0 font-mono tabular-nums">
+                    {typeof o.r_multiple === 'number'
+                      ? `${o.r_multiple > 0 ? '+' : ''}${o.r_multiple.toFixed(2)}R`
+                      : 'Pending'}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {/* Pagination */}
+          {total > PAGE_SIZE && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-border-base bg-surface-1 px-3.5 py-2.5 text-xs text-text-secondary">
+              <span className="font-mono tabular-nums">
+                Hiển thị {pageStart}–{pageEnd} / {total}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={offset === 0 || loading}
+                  onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_SIZE))}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-border-base bg-surface-2 px-2.5 font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-40"
+                >
+                  <ChevronLeft size={14} aria-hidden="true" />
+                  <span>Trước</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={offset + PAGE_SIZE >= total || loading}
+                  onClick={() => setOffset((prev) => prev + PAGE_SIZE)}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-border-base bg-surface-2 px-2.5 font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-40"
+                >
+                  <span>Sau</span>
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {selectedOrder && (
+        <OrderReplayDrawer
+          order={selectedOrder}
+          demoMode={demoMode}
+          onClose={() => setSelectedOrder(null)}
+        />
+      )}
+    </div>
+  );
+}

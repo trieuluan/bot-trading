@@ -92,6 +92,7 @@ export interface PairBrainOverview {
 export interface UnifiedOrderRow {
   id: string;
   source: string;
+  provenance?: Record<string, string>;
   ticket: string | null;
   symbol: string | null;
   market: 'futures' | 'forex' | string | null;
@@ -114,15 +115,97 @@ export interface UnifiedOrderRow {
   reason: string | null;
 }
 
+export interface PortfolioEquityPoint {
+  time: number | null;
+  equity: number;
+}
+
 export interface PortfolioAccountSummary {
   environment: EnvMode | 'live';
   account: string;
   currency: string | null;
+  cost_basis?: string;
   balance: number | null;
   equity: number | null;
   closed_trades: number;
+  low_sample?: boolean;
+  independent_sample_count?: number | null;
+  expectancy_r?: number | null;
+  r_sample_count?: number;
   realized_pnl: number | null;
+  fee_drag?: number | null;
+  fee_sample_count?: number;
+  equity_curve?: PortfolioEquityPoint[] | null;
   max_drawdown: number | null;
+  provenance?: Record<string, string>;
+}
+
+export interface AnalyticsSummaryResponse {
+  environment: string;
+  accounts: PortfolioAccountSummary[];
+  low_sample_threshold: number;
+  aggregation: string;
+}
+
+export type ValidationGateStatus = 'pass' | 'fail' | 'insufficient' | 'unavailable';
+
+export interface ValidationGateRow {
+  id: string;
+  title: string;
+  observed: string;
+  expected: string;
+  status: ValidationGateStatus;
+  statusLabel: string;
+  progressPct?: number;
+}
+
+export interface ValidationFoldRow {
+  fold: string;
+  trainRange: string;
+  testRange: string;
+  purgeEmbargo: string;
+  trades: number;
+  returnPct: number;
+  maxDdPct: number;
+  sharpe: number;
+}
+
+export interface ValidationStressRow {
+  level: string;
+  slippage: string;
+  returnPct: number | null;
+  sharpe: number | null;
+  status: 'ok' | 'warn' | 'unavailable';
+}
+
+export interface ValidationEquityPoint {
+  label: string;
+  equity: number;
+  drawdownPct: number;
+}
+
+export interface ValidationBacktestReport {
+  isIllustrative: boolean;
+  holdoutStatus: string;
+  universe: string;
+  costProfile: string;
+  totalTrials: number;
+  summary: {
+    equityStart: number;
+    equityEnd: number;
+    returnPct: number;
+    maxDrawdownPct: number;
+    sharpeOos: number;
+    totalTrades: number;
+    dsr: number;
+    pboPct: number;
+    turnoverAnnual: string;
+    avgExposurePct: number;
+  };
+  gates: ValidationGateRow[];
+  equityCurve: ValidationEquityPoint[];
+  folds: ValidationFoldRow[];
+  stressTests: ValidationStressRow[];
 }
 
 export interface UnavailableField {

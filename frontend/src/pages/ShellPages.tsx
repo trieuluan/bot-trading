@@ -29,6 +29,8 @@ import {
 import { ChartWorkspacePage } from './ChartWorkspacePage';
 import { BotBrainPage } from './BotBrainPage';
 import { DataCoveragePage } from './DataCoveragePage';
+import { OrdersPage } from './OrdersPage';
+import { AnalyticsPage } from './AnalyticsPage';
 import { RiskPage } from './RiskPage';
 import { StrategyRegistryPage } from './StrategyRegistryPage';
 import { SystemPage } from './SystemPage';
@@ -158,6 +160,14 @@ export function ShellPageContent({
         onSelectPair={onSelectPair}
       />
     );
+  }
+
+  if (page === 'orders') {
+    return <OrdersPage envFilter={envFilter} />;
+  }
+
+  if (page === 'analytics') {
+    return <AnalyticsPage envFilter={envFilter} onNavigate={onNavigate} />;
   }
 
   if (page === 'login') {

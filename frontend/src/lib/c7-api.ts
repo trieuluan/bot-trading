@@ -1,6 +1,7 @@
 import type { UnifiedPair } from './shell-config';
 import type { Candle } from '../types/trading';
 import type {
+  AnalyticsSummaryResponse,
   BrainTimeframe,
   PortfolioAccountSummary,
   UnavailableField,
@@ -163,14 +164,24 @@ export async function fetchWorkspaceCandles(
 
 export async function fetchUnifiedOrders(params: {
   symbol?: string;
+  market?: string;
   environment?: string;
+  side?: string;
+  status?: string;
+  strategy?: string;
+  offset?: number;
   limit?: number;
-}): Promise<{ items: UnifiedOrderRow[]; total: number }> {
+}): Promise<{ items: UnifiedOrderRow[]; total: number; offset: number; limit: number }> {
   const query = new URLSearchParams();
   if (params.symbol) query.set('symbol', params.symbol);
+  if (params.market && params.market !== 'all') query.set('market', params.market);
   if (params.environment && params.environment !== 'all') {
     query.set('environment', params.environment);
   }
+  if (params.side && params.side !== 'all') query.set('side', params.side);
+  if (params.status && params.status !== 'all') query.set('status', params.status);
+  if (params.strategy) query.set('strategy', params.strategy);
+  if (typeof params.offset === 'number') query.set('offset', String(params.offset));
   query.set('limit', String(params.limit ?? 25));
 
   const res = await fetch(`/api/orders/unified?${query}`, {
@@ -178,6 +189,38 @@ export async function fetchUnifiedOrders(params: {
   });
   if (!res.ok) {
     throw new Error(`Không tải được sổ lệnh unified (${res.status})`);
+  }
+  return res.json();
+}
+
+export interface OrderReplayCandlesResponse {
+  candles: Candle[];
+  source: string;
+  timeframe: string;
+}
+
+export async function fetchUnifiedOrderCandles(
+  orderId: string,
+): Promise<OrderReplayCandlesResponse> {
+  const res = await fetch(
+    `/api/orders/unified/${encodeURIComponent(orderId)}/candles`,
+    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+  );
+  if (!res.ok) {
+    throw new Error(`Không tải được nến replay cho lệnh (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchAnalyticsSummary(
+  environment = 'all',
+): Promise<AnalyticsSummaryResponse> {
+  const res = await fetch(
+    `/api/analytics/summary?environment=${encodeURIComponent(environment)}`,
+    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+  );
+  if (!res.ok) {
+    throw new Error(`Không tải được tóm tắt hiệu suất (${res.status})`);
   }
   return res.json();
 }
