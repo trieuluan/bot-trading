@@ -99,10 +99,9 @@ def main():
     args = parser.parse_args()
     if args.start < 0 or args.start >= args.end or args.end > int(time.time()):
         parser.error('require 0 <= start < end <= now')
-    root = os.environ.get('HIVEKANBAN_ARTIFACTS_DIR')
-    if not root:
-        parser.error('HIVEKANBAN_ARTIFACTS_DIR is required')
-    path = Path(root).resolve() / 'mexc-public.sqlite'
+    root = Path(os.environ.get('RESEARCH_DATA_DIR') or Path(__file__).resolve().parents[1] / 'research_data')
+    root.mkdir(parents=True, exist_ok=True)
+    path = root.resolve() / 'mexc-public.sqlite'
     if path.is_symlink():
         parser.error('database must not be a symlink')
     with sqlite3.connect(path) as db:

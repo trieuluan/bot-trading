@@ -12,6 +12,7 @@ dist/
 *.tsbuildinfo
 .ruff_cache/
 research-output/
+research_data/
 
 .codemap/
 .claude/worktrees/

@@ -1,11 +1,13 @@
 from datetime import datetime, timezone
+import os
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from app.market import Candle
-from app.research_candles import resample, store
+from app.research_candles import data_dir, resample, store
 
 
 def make(start, count):
@@ -13,6 +15,10 @@ def make(start, count):
 
 
 class ResearchCandlesTest(unittest.TestCase):
+    def test_data_dir_env_override(self):
+        with unittest.mock.patch.dict(os.environ, {'RESEARCH_DATA_DIR': '/tmp/rd-x'}):
+            self.assertEqual(data_dir(), Path('/tmp/rd-x'))
+
     def test_aggregate_gap_closed_and_duplicates(self):
         bars = make(0, 96)
         self.assertEqual(resample(bars, 86400, as_of=86400), [Candle(0, 10, 107, 9, 106, 192)])

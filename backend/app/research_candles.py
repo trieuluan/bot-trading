@@ -1,10 +1,15 @@
 """Strict UTC M15 resampling into a local, versioned research-only SQLite store."""
 import math
+import os
 import sqlite3
 from pathlib import Path
 
 from .market import Candle
 from .strategy import aggregate
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get('RESEARCH_DATA_DIR') or Path(__file__).resolve().parents[2] / 'research_data')
 
 
 def resample(candles: list[Candle], seconds: int, *, as_of: int) -> list[Candle]:
