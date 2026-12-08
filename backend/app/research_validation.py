@@ -758,6 +758,7 @@ class GateSpec:
     min_independent_events: int = 100
     mean_r_min: float = 0.0
     forward_days: int = 90
+    early_live_days: int = 30
     holdout_runs: int = 1
     universe: str = ""
     data_version: str = ""
@@ -782,6 +783,8 @@ class GateSpec:
             raise ValueError("mean_r_min locked at >= 0 (gate is mean R > 0)")
         if isinstance(self.forward_days, bool) or self.forward_days < 90:
             raise ValueError("forward_days locked at >= 90 consecutive days")
+        if isinstance(self.early_live_days, bool) or not 30 <= self.early_live_days <= self.forward_days:
+            raise ValueError("early_live_days locked in [30, forward_days]")
         if self.holdout_runs != 1:
             raise ValueError("holdout_runs locked at exactly 1")
 
@@ -917,12 +920,18 @@ def evaluate_gate(*, spec, locked_hash, results):
     else:
         criteria["forward_days"] = _metric("insufficient", days, f">= {spec.forward_days} consecutive days")
 
-    overall = "pass" if all(c["status"] == "pass" for c in criteria.values()) else "not_pass"
+    # Early-live: every criterion except the 90d window must pass, plus >= early_live_days forward.
+    core_ok = all(c["status"] == "pass" for n, c in criteria.items() if n != "forward_days")
+    full_pass = core_ok and criteria["forward_days"]["status"] == "pass"
+    early_live_eligible = core_ok and days is not None and days >= spec.early_live_days
+    overall = "pass" if full_pass else "not_pass"
     reasons = [f"{name}: {c['status']}" for name, c in criteria.items() if c["status"] != "pass"]
     return {
         "spec_hash": locked_hash,
         "criteria": criteria,
         "overall": overall,
+        "early_live_eligible": early_live_eligible,
+        "full_pass": full_pass,
         "reasons": reasons,
         "execution_authorized": LIVE_ENABLED_BY_GATE,
     }

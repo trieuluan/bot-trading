@@ -387,3 +387,33 @@ def test_trial_log_roundtrip_and_append_only(tmp_path):
     assert restored.locked_hash == log.locked_hash
     with pytest.raises(ValueError):
         restored.add(Trial("t1", "h1"))
+
+
+def _good(days):
+    return {
+        "dsr": {"status": "ok", "dsr": 0.93},
+        "pbo": {"status": "ok", "pbo": 0.11},
+        "mean_r": {"value": 0.22, "costs_provenance": True},
+        "independent_events": {"count": 128},
+        "phases": {n: {"status": "ok", "max_dd_pct": 10.0} for n in ("walk_forward", "holdout", "forward")},
+        "holdout_runs": 1,
+        "forward_days": days,
+    }
+
+
+def test_early_live_milestones():
+    spec = GateSpec()
+    locked = spec_hash(spec)
+    v = lambda r: evaluate_gate(spec=spec, locked_hash=locked, results=r)
+    a = v(_good(29))
+    assert not a["early_live_eligible"] and not a["full_pass"] and a["overall"] == "not_pass"
+    b = v(_good(30))
+    assert b["early_live_eligible"] and not b["full_pass"] and b["overall"] == "not_pass"
+    c = v(_good(90))
+    assert c["early_live_eligible"] and c["full_pass"] and c["overall"] == "pass"
+    for x in (a, b, c):
+        assert x["execution_authorized"] is False
+    weak = dict(_good(60), dsr={"status": "ok", "dsr": 0.7})
+    w = v(weak)
+    assert not w["early_live_eligible"] and not w["full_pass"]
+    assert not v(dict(_good(60), independent_events={"count": 99}))["early_live_eligible"]
