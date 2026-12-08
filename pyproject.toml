@@ -1,6 +1,6 @@
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
-pythonpath = ["."]
+pythonpath = [".", "backend"]
 
 [tool.ruff]
 line-length = 100

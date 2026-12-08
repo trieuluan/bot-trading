@@ -279,3 +279,25 @@ def summary(session, account, symbol):
     return [{**row.snapshot, "id": row.id, "strategy": row.strategy, "setup_id": row.setup_id,
              "side": row.side, "status": row.status, "available_at": row.available_at,
              "expires_at": row.expires_at, "limit_price": row.limit_price, "stop_price": row.stop_price} for row in rows]
+
+
+def audit(account, symbol=None, since=None, until=None):
+    """Per-account intent audit. Denominator = terminal intents (not waiting/triggered/submitting)."""
+    from collections import Counter
+
+    from .db import Session
+    query = select(ExnessEntryIntent).where(ExnessEntryIntent.account == account)
+    if symbol:
+        query = query.where(ExnessEntryIntent.symbol == symbol)
+    if since is not None:
+        query = query.where(ExnessEntryIntent.available_at >= since)
+    if until is not None:
+        query = query.where(ExnessEntryIntent.available_at < until)
+    with Session() as session:
+        rows = session.scalars(query).all()
+    terminal = [row for row in rows if row.status not in ("waiting", "triggered", "submitting")]
+    cancelled = [row for row in terminal if row.status == "cancelled"]
+    reasons = Counter(row.snapshot.get("reason_code") or row.snapshot.get("reason") or "unknown" for row in cancelled)
+    return {"account": account, "total": len(rows), "terminal": len(terminal), "cancelled": len(cancelled),
+            "cancel_rate": round(len(cancelled) / len(terminal), 4) if terminal else None,
+            "by_status": dict(Counter(row.status for row in rows)), "cancel_reasons": dict(reasons.most_common())}

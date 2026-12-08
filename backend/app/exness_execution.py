@@ -44,6 +44,7 @@ from .exness_management import (
 from .exness_mode import execution_configured, live_mode, live_risk_limits, opening_configured
 from .exness_observation import audit_frames, load_frames
 from .exness_sessions import session_closed_ahead
+from .forex_entry_intents import audit as intent_audit
 from .forex_exits import DEFAULTS as ADAPTIVE_EXITS
 from .forex_htf_v2 import validate_execution_signal
 from .forex_learning import cached_summary as learning_summary
@@ -883,7 +884,7 @@ def _symbol_execution_tick(api, broker, now, symbol, *, entry_intent_id=None):
         from .db import ExnessEntryIntent
         unresolved = unresolved or session.scalar(select(ExnessEntryIntent.id).where(
             ExnessEntryIntent.account == api.account_id, ExnessEntryIntent.status == "uncertain").limit(1)) is not None
-        reason = "symbol_disabled" if symbol not in configured_symbols() else "costs_unverified" if not costs_ready else "paused" if not state.enabled or not opening_configured() else "reconciling" if unresolved else (
+        reason = "symbol_disabled" if symbol not in configured_symbols() else "stop_management_unavailable" if not client.can_modify else "costs_unverified" if not costs_ready else "paused" if not state.enabled or not opening_configured() else "reconciling" if unresolved else (
             "position_active" if not capacity_available(broker, api.account_id, symbol, 0 if entry_intent_id else 1,
                                                         entry_intent_id=entry_intent_id) else
             "session_close_near" if near_close else
@@ -1326,6 +1327,7 @@ def execution_summary(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1,
         "symbol": symbol, "max_concurrent": max_positions(), "max_concurrent_per_symbol": max_positions_per_symbol(),
         "planned_risk_ceiling_usd": risk,
         "stop_management_available": meta.get("stop_management_available", False),
+        "intent_audit": intent_audit(account, symbol),
         "error": meta.get("error"),
         "error_msg": meta.get("error_msg") if meta.get("error") else None,
         "error_at": meta.get("error_at") if meta.get("error") else None,

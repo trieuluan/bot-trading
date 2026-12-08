@@ -61,6 +61,12 @@ class ExnessDemoClient:
         self.api = api
         self.last_submission = None
 
+    @property
+    def can_modify(self):
+        # Read from the per-api prepared cache so the flag is valid before prepare() on a fresh client.
+        account = getattr(self.api, "_prepared_account", None)
+        return bool(account and account[1])
+
     def verify_demo(self):
         if os.getenv("EXNESS_ENVIRONMENT") != "demo":
             raise ExnessError("Demo XAUUSD configuration required")
@@ -107,7 +113,6 @@ class ExnessDemoClient:
                 for rate in rates])
             account = (time.monotonic(), "modifyOrder" in operations, identity)
             self.api._prepared_account = account
-        self.can_modify = account[1]
         cache = getattr(self.api, "_prepared_symbols", {})
         cached = cache.get(symbol)
         if cached and cached[3] == identity and 0 <= time.monotonic() - cached[0] < PREPARE_TTL:
@@ -126,7 +131,7 @@ class ExnessDemoClient:
         digits = condition.get("point_digits")
         if isinstance(digits, bool) or not isinstance(digits, int) or not 0 <= digits <= 10:
             raise ExnessError("Invalid price precision")
-        cache[symbol] = (time.monotonic(), deepcopy(condition), self.can_modify, identity)
+        cache[symbol] = (time.monotonic(), deepcopy(condition), account[1], identity)
         self.api._prepared_symbols = cache
         if require_flat:
             self._require_flat()

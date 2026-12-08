@@ -84,6 +84,16 @@ def database(monkeypatch):
             BacktestRun,
         ):
             session.query(model).delete()
+        # Migration seeds HALT=true (fail closed); tests start rearmed and restore a singleton row deleted by risk tests.
+        from backend.app.db import RiskHaltChallenge, RiskHaltState, utcnow
+        session.query(RiskHaltChallenge).delete()
+        halt = session.get(RiskHaltState, 1)
+        if halt is None:
+            session.add(RiskHaltState(id=1, halted=False, reason=None, updated_at=utcnow(), version=0))
+        else:
+            halt.halted, halt.reason, halt.version = False, None, 0
+        from backend.app.db import Workspace
+        session.query(Workspace).filter(Workspace.id == "coverage").delete()  # leaked by test_status_api
         session.get(FuturesLearningState, 1).payload = {}
         observer = session.get(MtfObservationState, 1)
         observer.started_at = observer.last_candle = observer.snapshot = None

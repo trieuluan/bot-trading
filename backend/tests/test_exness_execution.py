@@ -41,7 +41,7 @@ def dummy_api(positions=(), orders=(), is_demo=True, account_id="31000117657", e
         limits=lambda: {"limits": {"rest": {
             "global_account_rate": {"limit": 100, "window_seconds": 1},
             "methods": [{"api_operation_id": op, "rate_limit": {"limit": 100, "window_seconds": 1}}
-                        for op in ("openPosition", "closePosition", "getTradingStateSnapshot", "getAccountDetails")]
+                        for op in ("openPosition", "closePosition", "getTradingStateSnapshot", "getAccountDetails", "modifyOrder")]
         }}},
         get=route(positions, orders, equity),
         client=SimpleNamespace(request=MagicMock(return_value=SimpleNamespace(status_code=202, json=lambda: {"operation_id": "op-1"})))
