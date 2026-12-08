@@ -199,12 +199,66 @@ export async function fetchPortfolioOverview(
   return res.json();
 }
 
-export async function fetchRiskStatus(): Promise<Record<string, UnavailableField>> {
+export interface RiskStatusResponse {
+  daily_loss?: UnavailableField;
+  btc_beta_cluster?: UnavailableField;
+  gross_notional?: UnavailableField;
+  halt_latch?: UnavailableField;
+  halted_all?: boolean;
+  halted?: boolean;
+  [key: string]: UnavailableField | boolean | undefined;
+}
+
+export interface DemoHealthResponse {
+  stop_management_available: UnavailableField;
+  intent_cancellation_rate: UnavailableField;
+  entry_authorized: boolean;
+  entry_authorization_reason: string;
+}
+
+export interface RiskChallengeResponse {
+  confirmation_required: boolean;
+  confirmation_token?: string;
+  expires_in_seconds?: number;
+  halted: boolean;
+  adapters?: Record<string, string>;
+}
+
+export async function fetchRiskStatus(): Promise<RiskStatusResponse> {
   const res = await fetch('/api/risk/status', {
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`Không tải được trạng thái rủi ro (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchDemoHealth(): Promise<DemoHealthResponse> {
+  const res = await fetch('/api/system/demo-health', {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được sức khỏe Exness Demo (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function postRiskAction(
+  action: 'halt' | 'rearm',
+  payload: { confirmation_token?: string; reconciled?: boolean } = {},
+): Promise<RiskChallengeResponse> {
+  const endpoint = action === 'halt' ? '/api/risk/halt-all' : '/api/risk/rearm';
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { detail?: string } | null;
+    const detail = body?.detail ? `: ${body.detail}` : '';
+    throw new Error(`HTTP ${res.status}${detail}`);
   }
   return res.json();
 }

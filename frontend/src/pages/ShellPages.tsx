@@ -21,6 +21,8 @@ import {
 } from '../lib/shell-config';
 import { ChartWorkspacePage } from './ChartWorkspacePage';
 import { BotBrainPage } from './BotBrainPage';
+import { RiskPage } from './RiskPage';
+import { StrategyRegistryPage } from './StrategyRegistryPage';
 
 interface ShellPageProps {
   page: ShellPageId;
@@ -217,87 +219,22 @@ export function ShellPageContent({
     );
   }
 
+  if (page === 'strategies') {
+    return (
+      <StrategyRegistryPage
+        haltedAll={haltedAll}
+        onNavigate={onNavigate}
+      />
+    );
+  }
+
   if (page === 'risk') {
     return (
-      <>
-        <PageHeader title={meta.title} subtitle={meta.subtitle} />
-
-        {/* Global Kill Switch Banner */}
-        <section
-          aria-label="Công tắc Dừng Khẩn Cấp"
-          className={`flex flex-col justify-between gap-3 rounded-xl border p-4 sm:flex-row sm:items-center ${
-            haltedAll
-              ? 'border-bear-border bg-bear-bg text-[var(--bear-text)]'
-              : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
-          }`}
-        >
-          <div className="flex min-w-0 items-start gap-3">
-            <OctagonAlert size={20} className="mt-0.5 shrink-0" aria-hidden="true" />
-            <div className="min-w-0 text-xs leading-relaxed">
-              <strong className="block text-sm">
-                {haltedAll
-                  ? 'HALT ALL ĐANG KÍCH HOẠT'
-                  : 'Công tắc Dừng Khẩn Cấp (Global Kill Switch)'}
-              </strong>
-              <span className="mt-0.5 block">
-                Dừng ngay việc mở lệnh mới trên MEXC Paper, Exness Demo và Shadow. Các vị thế đang mở vẫn giữ SL/TP bảo vệ.
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={onOpenHaltModal}
-            className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-md border border-[var(--accent-danger)] bg-[var(--accent-danger)] px-4 text-xs font-bold text-white transition-colors hover:bg-[var(--accent-danger-hover)]"
-          >
-            <OctagonAlert size={15} aria-hidden="true" />
-            <span>{haltedAll ? 'XEM TRẠNG THÁI HALT' : 'HALT ALL NGAY'}</span>
-          </button>
-        </section>
-
-        {/* Risk Policy Cards */}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
-              <EnvironmentBadge env="stopped" label="ĐÃ DỪNG" />
-            </div>
-            <p className="text-xs leading-relaxed text-text-muted">
-              Tài khoản thật bị khóa đặt lệnh hoàn toàn. Không có nút bật Live trên giao diện.
-            </p>
-            <div className="mt-auto inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-surface-2 px-2.5 py-2 text-xs font-semibold text-text-muted">
-              <Lock size={13} aria-hidden="true" />
-              <span>Đã dừng · Chỉ đọc lịch sử</span>
-            </div>
-          </article>
-
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-text-primary">Trần rủi ro danh mục</h2>
-              <EnvironmentBadge env="paper" label="4.0% TRẦN" />
-            </div>
-            <p className="text-xs leading-relaxed text-text-muted">
-              Mặc định 0.5% equity mỗi lệnh; tổng rủi ro vị thế mở + lệnh chờ + lệnh mới tối đa 4.0% theo account/currency.
-            </p>
-            <div className="mt-auto font-mono text-xs text-text-secondary">
-              Mặc định: 0.5%/lệnh · Trần: 4.0%
-            </div>
-          </article>
-
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-text-primary">Cơ chế HALT 2 bước</h2>
-              <span className="inline-flex items-center gap-1 rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
-                <ShieldAlert size={11} aria-hidden="true" />
-                <span>Backend C3</span>
-              </span>
-            </div>
-            <p className="text-xs leading-relaxed text-text-muted">
-              Xác nhận 2 bước (checkbox + gõ HALT ALL) gửi tới POST /api/risk/halt-all. Không giả lập thành công khi API chưa sẵn sàng.
-            </p>
-          </article>
-        </div>
-      </>
+      <RiskPage
+        haltedAll={haltedAll}
+        envFilter={envFilter}
+        onOpenHaltModal={onOpenHaltModal}
+      />
     );
   }
 

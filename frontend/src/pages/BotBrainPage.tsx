@@ -50,7 +50,14 @@ export function BotBrainPage({
     fetchRiskStatus()
       .then((res) => {
         if (!cancelled) {
-          const allUnavail = Object.values(res).every((v) => v?.status === 'unavailable');
+          const fieldValues = Object.values(res).filter(
+            (v) => typeof v === 'object' && v !== null,
+          );
+          const allUnavail =
+            fieldValues.length === 0 ||
+            fieldValues.every(
+              (v) => typeof v === 'object' && v !== null && v.status === 'unavailable',
+            );
           setRiskAvailable(!allUnavail);
         }
       })

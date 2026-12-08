@@ -103,9 +103,15 @@ export function AppShell({
     fetch('/api/risk/status')
       .then(async (res) => {
         if (!res.ok) return;
-        const data = (await res.json()) as { halted_all?: boolean; halted?: boolean };
+        const data = (await res.json()) as {
+          halted_all?: boolean;
+          halted?: boolean;
+          halt_latch?: { value?: unknown };
+        };
         if (!cancelled) {
-          setHaltedAll(Boolean(data.halted_all ?? data.halted));
+          const latchHalted =
+            typeof data.halt_latch?.value === 'boolean' ? data.halt_latch.value : false;
+          setHaltedAll(Boolean(data.halted_all ?? data.halted ?? latchHalted));
         }
       })
       .catch(() => {
@@ -216,7 +222,7 @@ export function AppShell({
         open={haltOpen}
         haltedAll={haltedAll}
         onClose={() => setHaltOpen(false)}
-        onHalted={() => setHaltedAll(true)}
+        onHalted={(nextHalted) => setHaltedAll(nextHalted)}
       />
     </div>
   );
