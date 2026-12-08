@@ -19,6 +19,8 @@ import {
   type ShellPageId,
   type UnifiedPair,
 } from '../lib/shell-config';
+import { ChartWorkspacePage } from './ChartWorkspacePage';
+import { BotBrainPage } from './BotBrainPage';
 
 interface ShellPageProps {
   page: ShellPageId;
@@ -90,6 +92,28 @@ export function ShellPageContent({
 }: ShellPageProps) {
   const pair = findPair(symbol);
   const meta = PAGE_TITLES[page];
+
+  if (page === 'chart') {
+    return (
+      <ChartWorkspacePage
+        symbol={symbol}
+        haltedAll={haltedAll}
+        apiConnected={apiConnected}
+        onSelectPair={onSelectPair}
+        onNavigateBrainOverview={() => onNavigate('brain')}
+      />
+    );
+  }
+
+  if (page === 'brain') {
+    return (
+      <BotBrainPage
+        envFilter={envFilter}
+        apiConnected={apiConnected}
+        onSelectPair={onSelectPair}
+      />
+    );
+  }
 
   if (page === 'login') {
     return (
@@ -438,7 +462,7 @@ export function ShellPageContent({
   return (
     <>
       <PageHeader
-        title={`${meta.title}${page === 'chart' || page === 'brain' ? ` · ${pair.display}` : ''}`}
+        title={meta.title}
         subtitle={meta.subtitle}
         actions={<EnvironmentBadge env={pair.env} label={pair.envLabel} />}
       />

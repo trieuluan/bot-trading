@@ -1,0 +1,325 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CandlestickSeries,
+  ColorType,
+  LineSeries,
+  LineStyle,
+  createChart,
+  createSeriesMarkers,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type SeriesMarker,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import type { Candle } from '../../types/trading';
+import type { UnifiedPair } from '../../lib/shell-config';
+import type { StrategyEvaluation } from '../../types/brain';
+import { formatPairPrice } from '../../lib/brain-data';
+
+export interface ChartOverlayToggles {
+  entryZone: boolean;
+  slTp: boolean;
+  ema50200: boolean;
+  botSignals: boolean;
+}
+
+interface WorkspaceChartCanvasProps {
+  pair: UnifiedPair;
+  candles: Candle[];
+  evaluation: StrategyEvaluation;
+  overlays: ChartOverlayToggles;
+  heightClass?: string;
+}
+
+function computeEma(candles: Candle[], period: number): { time: UTCTimestamp; value: number }[] {
+  if (candles.length === 0) return [];
+  const k = 2 / (period + 1);
+  let ema = candles[0].close;
+  const result: { time: UTCTimestamp; value: number }[] = [];
+  for (const c of candles) {
+    ema = c.close * k + ema * (1 - k);
+    result.push({ time: c.time as UTCTimestamp, value: ema });
+  }
+  return result;
+}
+
+function readThemePalette() {
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  return isLight
+    ? {
+        bg: '#ffffff',
+        text: '#475569',
+        grid: '#eef2f7',
+        border: '#cbd5e1',
+        up: '#059669',
+        down: '#e11d48',
+        ema50: '#0284c7',
+        ema200: '#7c3aed',
+        entry: '#d97706',
+        sl: '#e11d48',
+        tp: '#059669',
+      }
+    : {
+        bg: '#090c12',
+        text: '#94a3b8',
+        grid: '#141b27',
+        border: '#212c3f',
+        up: '#10b981',
+        down: '#f43f5e',
+        ema50: '#38bdf8',
+        ema200: '#a78bfa',
+        entry: '#fbbf24',
+        sl: '#fb7185',
+        tp: '#34d399',
+      };
+}
+
+export function WorkspaceChartCanvas({
+  pair,
+  candles,
+  evaluation,
+  overlays,
+  heightClass = 'h-[340px] sm:h-[380px] lg:h-[400px]',
+}: WorkspaceChartCanvasProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const ema50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const ema200SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const [themeTick, setThemeTick] = useState(0);
+
+  useEffect(() => {
+    const observer = new MutationObserver(() => {
+      setThemeTick((t) => t + 1);
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  const ema50Data = useMemo(() => computeEma(candles, 50), [candles]);
+  const ema200Data = useMemo(() => computeEma(candles, 200), [candles]);
+
+  // Initialize chart instance
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const palette = readThemePalette();
+
+    const chart = createChart(el, {
+      autoSize: true,
+      layout: {
+        background: { type: ColorType.Solid, color: palette.bg },
+        textColor: palette.text,
+        attributionLogo: false,
+      },
+      grid: {
+        vertLines: { color: palette.grid },
+        horzLines: { color: palette.grid },
+      },
+      crosshair: {
+        vertLine: { color: palette.border },
+        horzLine: { color: palette.border },
+      },
+      timeScale: {
+        timeVisible: true,
+        secondsVisible: false,
+        borderColor: palette.border,
+        rightOffset: 6,
+      },
+      rightPriceScale: {
+        borderColor: palette.border,
+        scaleMargins: { top: 0.14, bottom: 0.14 },
+      },
+    });
+
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: palette.up,
+      downColor: palette.down,
+      wickUpColor: palette.up,
+      wickDownColor: palette.down,
+      borderVisible: false,
+      priceFormat: {
+        type: 'price',
+        precision: pair.decimals,
+        minMove: Number((1 / Math.pow(10, pair.decimals)).toFixed(pair.decimals)),
+      },
+    });
+
+    const ema50Series = chart.addSeries(LineSeries, {
+      color: palette.ema50,
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    const ema200Series = chart.addSeries(LineSeries, {
+      color: palette.ema200,
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    const markers = createSeriesMarkers(candleSeries, []);
+
+    chartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    ema50SeriesRef.current = ema50Series;
+    ema200SeriesRef.current = ema200Series;
+    markersRef.current = markers;
+
+    return () => {
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      ema50SeriesRef.current = null;
+      ema200SeriesRef.current = null;
+      markersRef.current = null;
+      priceLinesRef.current = [];
+    };
+  }, [pair.decimals, pair.symbol]);
+
+  // Sync theme colors without tearing down chart
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const ema50Series = ema50SeriesRef.current;
+    const ema200Series = ema200SeriesRef.current;
+    if (!chart || !candleSeries || !ema50Series || !ema200Series) return;
+    const palette = readThemePalette();
+    chart.applyOptions({
+      layout: {
+        background: { type: ColorType.Solid, color: palette.bg },
+        textColor: palette.text,
+      },
+      grid: {
+        vertLines: { color: palette.grid },
+        horzLines: { color: palette.grid },
+      },
+      timeScale: { borderColor: palette.border },
+      rightPriceScale: { borderColor: palette.border },
+    });
+    candleSeries.applyOptions({
+      upColor: palette.up,
+      downColor: palette.down,
+      wickUpColor: palette.up,
+      wickDownColor: palette.down,
+    });
+    ema50Series.applyOptions({ color: palette.ema50 });
+    ema200Series.applyOptions({ color: palette.ema200 });
+  }, [themeTick]);
+
+  // Sync candles, EMA overlays, price lines (Entry/SL/TP/Channel), and bot signal markers
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const ema50Series = ema50SeriesRef.current;
+    const ema200Series = ema200SeriesRef.current;
+    const markers = markersRef.current;
+    if (!chart || !candleSeries || !ema50Series || !ema200Series || !markers) return;
+
+    const palette = readThemePalette();
+
+    const formattedCandles = candles.map((c) => ({
+      time: c.time as UTCTimestamp,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+    }));
+    candleSeries.setData(formattedCandles);
+
+    ema50Series.setData(overlays.ema50200 ? ema50Data : []);
+    ema200Series.setData(overlays.ema50200 ? ema200Data : []);
+
+    // Clear previous price lines
+    for (const line of priceLinesRef.current) {
+      candleSeries.removePriceLine(line);
+    }
+    priceLinesRef.current = [];
+
+    if (overlays.entryZone && evaluation.entry !== null) {
+      priceLinesRef.current.push(
+        candleSeries.createPriceLine({
+          price: evaluation.entry,
+          color: palette.entry,
+          lineWidth: 2,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `ENTRY ${formatPairPrice(evaluation.entry, pair.decimals)}`,
+        }),
+      );
+    }
+
+    if (overlays.slTp && evaluation.stop !== null) {
+      priceLinesRef.current.push(
+        candleSeries.createPriceLine({
+          price: evaluation.stop,
+          color: palette.sl,
+          lineWidth: 2,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `SL ${formatPairPrice(evaluation.stop, pair.decimals)} (2 ATR)`,
+        }),
+      );
+    }
+
+    if (overlays.slTp && evaluation.target !== null) {
+      priceLinesRef.current.push(
+        candleSeries.createPriceLine({
+          price: evaluation.target,
+          color: palette.tp,
+          lineWidth: 2,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `TP ${formatPairPrice(evaluation.target, pair.decimals)} (2R)`,
+        }),
+      );
+    } else if (overlays.slTp && evaluation.exitChannelLevel !== null) {
+      priceLinesRef.current.push(
+        candleSeries.createPriceLine({
+          price: evaluation.exitChannelLevel,
+          color: palette.tp,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: evaluation.exitChannelLabel ?? 'THOÁT THEO KÊNH 10 NẾN (TP: null)',
+        }),
+      );
+    }
+
+    if (overlays.botSignals && evaluation.state === 'ready' && candles.length > 0 && evaluation.side) {
+      const last = candles[candles.length - 1];
+      const signalMarker: SeriesMarker<Time> = {
+        time: last.time as UTCTimestamp,
+        position: evaluation.side === 'long' ? 'belowBar' : 'aboveBar',
+        color: evaluation.side === 'long' ? palette.up : palette.down,
+        shape: evaluation.side === 'long' ? 'arrowUp' : 'arrowDown',
+        text: evaluation.side === 'long' ? 'LONG' : 'SHORT',
+      };
+      markers.setMarkers([signalMarker]);
+    } else {
+      markers.setMarkers([]);
+    }
+
+    if (formattedCandles.length > 0) {
+      chart.timeScale().fitContent();
+    }
+  }, [candles, ema50Data, ema200Data, evaluation, overlays, pair.decimals]);
+
+  return (
+    <div
+      ref={containerRef}
+      className={`w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas ${heightClass}`}
+      aria-label={`Biểu đồ nến ${pair.display}`}
+    />
+  );
+}
