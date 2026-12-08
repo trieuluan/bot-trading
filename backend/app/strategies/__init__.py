@@ -12,7 +12,8 @@ import math
 
 # ponytail: Add reviewed internal modules here; external plugin paths are unsupported.
 MODULES = ("app.strategies.blocks", "app.strategies.donchian_ts_momentum",
-           "app.strategies.ema_pullback", "app.strategies.bb_squeeze_breakout")
+           "app.strategies.ema_pullback", "app.strategies.bb_squeeze_breakout",
+           "app.strategies.rsi2_mean_reversion")
 
 
 def discover():
