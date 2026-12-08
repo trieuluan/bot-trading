@@ -18,7 +18,14 @@ def load_candles(
     session, limit: int | None = None, since: int | None = None, until: int | None = None
 ) -> list[Candle]:
     query = (
-        select(MarketCandle)
+        select(
+            MarketCandle.time,
+            MarketCandle.open,
+            MarketCandle.high,
+            MarketCandle.low,
+            MarketCandle.close,
+            MarketCandle.volume,
+        )
         .where(
             MarketCandle.source == SOURCE,
             MarketCandle.symbol == market_symbol(),
@@ -32,8 +39,8 @@ def load_candles(
         query = query.where(MarketCandle.time < until)
     if limit:
         query = query.limit(limit)
-    rows = list(session.scalars(query))
-    return [Candle(r.time, r.open, r.high, r.low, r.close, r.volume) for r in reversed(rows)]
+    # Raw columns: skip ORM entity construction (CPU-bound under the GIL).
+    return [Candle(*row) for row in reversed(session.execute(query).all())]
 
 
 def save_candles(session, candles: list[Candle]):
