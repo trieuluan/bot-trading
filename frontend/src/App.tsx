@@ -114,6 +114,16 @@ export default function App() {
     }
   }, []);
 
+  // Stable identity: AppShell's /api/risk/status effect depends on this callback.
+  // An inline arrow re-fires that effect every render → infinite fetch/re-render loop.
+  const handleHaltedChange = useCallback(
+    (nextHalted: boolean) => {
+      setHaltedAll(nextHalted);
+      void loadControls();
+    },
+    [loadControls],
+  );
+
   useEffect(() => {
     let cancelled = false;
     fetch('/api/workspaces')
@@ -159,10 +169,7 @@ export default function App() {
       haltModalOpen={haltModalOpen}
       onHaltModalOpenChange={setHaltModalOpen}
       haltedAll={haltedAll}
-      onHaltedChange={(nextHalted) => {
-        setHaltedAll(nextHalted);
-        void loadControls();
-      }}
+      onHaltedChange={handleHaltedChange}
       onNavigate={(page) => setShellRoute({ page })}
       onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
       onChangeEnvFilter={(env) => setShellRoute({ env })}
