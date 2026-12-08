@@ -1,0 +1,86 @@
+from fastapi.testclient import TestClient
+
+from backend.app.db import EvaluationTrace, ExnessDeal, ForexPaperTrade, MarketCandle, PaperTrade, Session, WorkspaceCandle
+from backend.app.main import app
+client = TestClient(app)
+
+
+def seed():
+    with Session.begin() as session:
+        session.add_all([
+            PaperTrade(id=1, symbol="BTC_USDT", side="long", entry_time=90000, entry=100, quantity=2,
+                       contracts=2, stop=90, target=120, entry_fee=1, exit_fee=0, funding_cost=0),
+            PaperTrade(id=2, symbol="ETH_USDT", side="short", entry_time=90000, entry=100, quantity=1,
+                       contracts=1, stop=110, target=80, entry_fee=1, exit_fee=2, funding_cost=0,
+                       exit_time=91800, exit=90, net_pnl=7),
+            ForexPaperTrade(workspace_id="exness_forex", channel="trend", confirm_time=90000,
+                            snapshot={"symbol": "XAUUSD", "status": "open", "entry_time": 90000, "entry": 2000}),
+        ])
+        for i in range(-24, 13):
+            session.add(MarketCandle(source="mexc_futures", symbol="BTC_USDT", timeframe="15m", time=90000 + i * 900,
+                                     open=100, high=101, low=99, close=100, volume=1))
+            session.add(WorkspaceCandle(workspace_id="exness_forex", symbol="XAUUSD", timeframe="15m", price_type="bid",
+                                        time=90000 + i * 900, open=100, high=101, low=99, close=100))
+
+
+def test_filter_pagination_provenance_and_candles():
+    seed()
+    first = client.get('/api/orders/unified', params={"limit": 1}).json()
+    second = client.get('/api/orders/unified', params={"limit": 1, "offset": 1}).json()
+    assert first["total"] == 3 and first["items"][0]["id"] != second["items"][0]["id"]
+    assert client.get('/api/orders/unified', params={"market": "forex", "environment": "shadow"}).json()["total"] == 1
+    row = client.get('/api/orders/unified', params={"symbol": "BTC_USDT"}).json()["items"][0]
+    assert row["exit"] is None and row["provenance"]["exit"] == "unavailable"
+    assert row["provenance"]["entry"] == "futures_paper"
+    candles = client.get('/api/orders/unified/' + row["id"] + '/candles').json()
+    assert len(candles["candles"]) == 37 and candles["source"] == "mexc_futures"
+    shadow = client.get('/api/orders/unified', params={"market": "forex"}).json()["items"][0]
+    assert len(client.get('/api/orders/unified/' + shadow["id"] + '/candles').json()["candles"]) == 37
+    assert client.get('/api/orders/unified/missing/candles').status_code == 404
+    assert client.get('/api/orders/unified', params={"limit": 0}).status_code == 422
+
+
+def test_replay_long_trade_and_trace_label():
+    seed()
+    with Session.begin() as session:
+        trade = session.get(PaperTrade, 2)
+        trade.exit_time = 90000 + 30 * 900
+        for i in range(-24, 44):
+            session.add(MarketCandle(source="mexc_futures", symbol="ETH_USDT", timeframe="15m",
+                                     time=90000 + i * 900, open=100, high=101, low=99, close=100, volume=1))
+        session.add_all([
+            EvaluationTrace(id="closed", as_of=90000, market="futures", mode="paper", symbol="ETH_USDT",
+                            snapshot={}, order_id="futures_paper:2", label={"r_multiple": 1.5, "closed_at": trade.exit_time, "source": "paper"}),
+            EvaluationTrace(id="open", as_of=90000, market="futures", mode="paper", symbol="BTC_USDT",
+                            snapshot={}, order_id="futures_paper:1", label={"r_multiple": 2, "closed_at": 91800, "source": "paper"}),
+        ])
+    row = client.get('/api/orders/unified', params={"symbol": "ETH_USDT"}).json()['items'][0]
+    assert row['r_multiple'] == 1.5 and row['provenance']['r_multiple'] == 'evaluation_trace'
+    assert client.get('/api/orders/unified', params={"symbol": "BTC_USDT"}).json()['items'][0]['r_multiple'] is None
+    candles = client.get('/api/orders/unified/futures_paper:2/candles').json()['candles']
+    assert len(candles) == 67 and candles[-1]['time'] == 90000 + 42 * 900
+
+
+def test_auth_and_read_only(monkeypatch):
+    monkeypatch.setenv('APP_PASSWORD', 'secret')
+    assert client.get('/api/orders/unified').status_code == 401
+    assert client.get('/api/orders/unified/futures_paper:1/candles').status_code == 401
+    assert client.post('/api/auth/login', json={"password": "secret"}).status_code == 200
+    assert client.get('/api/orders/unified').status_code == 200
+    assert client.post('/api/orders/unified').status_code == 405
+    client.cookies.clear()
+
+
+def test_live_history_is_read_only(monkeypatch):
+    monkeypatch.setenv('EXNESS_ENVIRONMENT', 'real')
+    monkeypatch.setenv('EXNESS_ACCOUNT_ID', 'live-account')
+    with Session.begin() as session:
+        for number, kind, stamp in [(1, 'open', 90000), (2, 'close', 90900)]:
+            session.add(ExnessDeal(account='live-account', deal_id=str(number), position_id='42', event_time=stamp,
+                snapshot={"instrument": "XAUUSD", "type": kind, "event_time": stamp, "direction": "buy",
+                          "volume": "1", "price": "2000", "profit": {"amount": "5"}}))
+    rows = client.get('/api/orders/unified', params={"environment": "live"}).json()['items']
+    assert len(rows) == 1 and rows[0]['ticket'] == '42' and rows[0]['net_pnl'] is None
+    assert rows[0]['provenance']['net_pnl'] == 'unavailable'
+    with Session() as session:
+        assert len(session.query(ExnessDeal).all()) == 2

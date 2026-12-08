@@ -52,6 +52,9 @@ from .paper import router as paper_router
 from .research import check_cooldown, market_failure, research_lock
 from .research import router as research_router
 from .settings import validate_mode
+from .status_api import router as status_api_router
+from .unified_orders import router as unified_orders_router
+from .portfolio_analytics import router as portfolio_analytics_router
 
 
 @asynccontextmanager
@@ -84,6 +87,9 @@ app.include_router(observation_router)
 app.include_router(quotes_router)
 app.include_router(stream_router)
 app.include_router(forex_stream_router)
+app.include_router(status_api_router)
+app.include_router(unified_orders_router)
+app.include_router(portfolio_analytics_router)
 
 def authenticated(request):
     password = os.getenv("APP_PASSWORD", "")

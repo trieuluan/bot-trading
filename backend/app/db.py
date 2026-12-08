@@ -25,6 +25,21 @@ def utcnow():
 class Base(DeclarativeBase):
     pass
 
+class EvaluationTrace(Base):
+    __tablename__ = "evaluation_traces"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    as_of: Mapped[int] = mapped_column(BigInteger, index=True)
+    market: Mapped[str] = mapped_column(String(30))
+    mode: Mapped[str] = mapped_column(String(30))
+    symbol: Mapped[str] = mapped_column(String(30))
+    strategy: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    strategy_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    config_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    order_id: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
+    label: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
 class Workspace(Base):
     __tablename__ = "workspaces"
     id: Mapped[str] = mapped_column(String(30), primary_key=True)
