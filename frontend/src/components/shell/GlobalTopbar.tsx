@@ -1,4 +1,5 @@
 import { Menu, Moon, OctagonAlert, Search, Sun } from 'lucide-react';
+import type { RuntimeDisplayState } from '../../lib/c7-api';
 import { findPair, type EnvFilter } from '../../lib/shell-config';
 
 interface GlobalTopbarProps {
@@ -7,11 +8,14 @@ interface GlobalTopbarProps {
   theme: 'dark' | 'light';
   haltedAll: boolean;
   apiConnected: boolean;
+  liveLabel?: string;
+  liveState?: RuntimeDisplayState;
   onOpenMobileMenu: () => void;
   onOpenCmdk: () => void;
   onChangeEnvFilter: (env: EnvFilter) => void;
   onToggleTheme: () => void;
   onOpenHaltModal: () => void;
+  onOpenRiskPage?: () => void;
 }
 
 const ENV_FILTER_OPTIONS: { id: EnvFilter; label: string }[] = [
@@ -27,11 +31,14 @@ export function GlobalTopbar({
   theme,
   haltedAll,
   apiConnected,
+  liveLabel = 'Chờ API',
+  liveState = 'unavailable',
   onOpenMobileMenu,
   onOpenCmdk,
   onChangeEnvFilter,
   onToggleTheme,
   onOpenHaltModal,
+  onOpenRiskPage,
 }: GlobalTopbarProps) {
   const pair = findPair(symbol);
 
@@ -89,6 +96,31 @@ export function GlobalTopbar({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={onOpenRiskPage}
+          title="Trạng thái công tắc Forex Live (bấm để mở Rủi ro & Dừng)"
+          className={`hidden h-9 items-center gap-1.5 rounded-md border px-2.5 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors md:inline-flex ${
+            liveState === 'running' && !haltedAll
+              ? 'border-[var(--accent-danger)] bg-bear-bg text-[var(--bear-text)]'
+              : liveState === 'manage_only'
+                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3'
+          }`}
+        >
+          <span
+            className={`size-1.5 shrink-0 rounded-full ${
+              liveState === 'running' && !haltedAll
+                ? 'bg-[var(--accent-danger)]'
+                : liveState === 'manage_only'
+                  ? 'bg-[var(--warn)]'
+                  : 'bg-text-muted'
+            }`}
+            aria-hidden="true"
+          />
+          <span>Live: {liveLabel}</span>
+        </button>
+
         <div
           className="hidden h-9 items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-secondary sm:inline-flex"
           title={apiConnected ? 'API kết nối · Khung đánh giá H4/D1 UTC' : 'Chưa kết nối API · Khung đánh giá H4/D1 UTC'}

@@ -272,3 +272,131 @@ export async function fetchRunnerStatus(): Promise<Record<string, UnavailableFie
   }
   return res.json();
 }
+
+export type RuntimeEnvId = 'futures_paper' | 'forex_demo' | 'forex_live';
+export type RuntimeControlMode = 'open' | 'manage_only';
+
+export interface RuntimeControlItem {
+  environment: RuntimeEnvId;
+  enabled: boolean;
+  mode: RuntimeControlMode;
+  changed_by: string | null;
+  changed_at: string | null;
+  reason: string | null;
+}
+
+export interface RuntimeControlsResponse {
+  controls: RuntimeControlItem[];
+  halt: {
+    latched: boolean;
+    reason: string | null;
+  };
+}
+
+export interface ControlActionPayload {
+  confirmation_token?: string;
+  idempotency_key?: string;
+  confirm_environment?: string;
+  reason?: string;
+}
+
+export interface ControlActionResponse {
+  confirmation_required: boolean;
+  confirmation_token?: string;
+  expires_in_seconds?: number;
+  requires_typed_environment?: boolean;
+  replayed?: boolean;
+  environment?: RuntimeEnvId;
+  enabled?: boolean;
+  halted?: boolean;
+}
+
+export function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `ctrl-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export type RuntimeDisplayState = 'running' | 'manage_only' | 'stopped' | 'unavailable';
+
+export interface RuntimeControlDisplay {
+  state: RuntimeDisplayState;
+  label: string;
+  shortLabel: string;
+  isOpen: boolean;
+  haltedBlocked: boolean;
+}
+
+export function getRuntimeControlDisplay(
+  control: RuntimeControlItem | undefined,
+  halted: boolean,
+  error?: string | null,
+): RuntimeControlDisplay {
+  if (!control) {
+    return {
+      state: 'unavailable',
+      label: error ? 'Lỗi API' : 'Chờ API',
+      shortLabel: error ? 'Lỗi' : 'Chờ API',
+      isOpen: false,
+      haltedBlocked: halted,
+    };
+  }
+  const isOpen = Boolean(control.enabled && control.mode === 'open');
+  if (isOpen) {
+    return {
+      state: 'running',
+      label: halted ? 'Đang chạy · HALT chặn' : 'Đang chạy',
+      shortLabel: halted ? 'HALT chặn' : 'Đang chạy',
+      isOpen: true,
+      haltedBlocked: halted,
+    };
+  }
+  if (control.mode === 'manage_only') {
+    return {
+      state: 'manage_only',
+      label: 'Chỉ quản lý',
+      shortLabel: 'Chỉ quản lý',
+      isOpen: false,
+      haltedBlocked: halted,
+    };
+  }
+  return {
+    state: 'stopped',
+    label: 'Đã dừng',
+    shortLabel: 'Đã dừng',
+    isOpen: false,
+    haltedBlocked: halted,
+  };
+}
+
+export async function fetchRuntimeControls(): Promise<RuntimeControlsResponse> {
+  const res = await fetch('/api/controls', {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { detail?: string } | null;
+    const detail = body?.detail ? `: ${body.detail}` : '';
+    throw new Error(`HTTP ${res.status}${detail}`);
+  }
+  return res.json();
+}
+
+export async function postRuntimeControlAction(
+  environment: RuntimeEnvId,
+  action: 'start' | 'stop',
+  payload: ControlActionPayload = {},
+): Promise<ControlActionResponse> {
+  const res = await fetch(`/api/controls/${encodeURIComponent(environment)}/${action}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { detail?: string } | null;
+    const detail = body?.detail ? `: ${body.detail}` : '';
+    throw new Error(`HTTP ${res.status}${detail}`);
+  }
+  return res.json();
+}

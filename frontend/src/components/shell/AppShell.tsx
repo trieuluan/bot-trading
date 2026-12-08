@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import type { RuntimeDisplayState } from '../../lib/c7-api';
 import type { EnvFilter, ShellPageId, UnifiedPair } from '../../lib/shell-config';
 import { CommandPaletteModal } from './CommandPaletteModal';
 import { GlobalTopbar } from './GlobalTopbar';
@@ -13,6 +14,8 @@ interface AppShellProps {
   apiConnected: boolean;
   paperLabel?: string;
   demoLabel?: string;
+  liveLabel?: string;
+  liveState?: RuntimeDisplayState;
   onNavigate: (page: ShellPageId) => void;
   onSelectPair: (pair: UnifiedPair) => void;
   onChangeEnvFilter: (env: EnvFilter) => void;
@@ -44,6 +47,8 @@ export function AppShell({
   apiConnected,
   paperLabel,
   demoLabel,
+  liveLabel,
+  liveState,
   onNavigate,
   onSelectPair,
   onChangeEnvFilter,
@@ -180,6 +185,8 @@ export function AppShell({
         haltedAll={haltedAll}
         paperLabel={paperLabel}
         demoLabel={demoLabel}
+        liveLabel={liveLabel}
+        liveState={liveState}
         onToggleCollapse={() => setCollapsed((prev) => !prev)}
         onCloseMobileMenu={() => setMobileMenuOpen(false)}
         onNavigate={handleNavigate}
@@ -192,11 +199,14 @@ export function AppShell({
           theme={theme}
           haltedAll={haltedAll}
           apiConnected={apiConnected}
+          liveLabel={liveLabel}
+          liveState={liveState}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenCmdk={() => setCmdkOpen(true)}
           onChangeEnvFilter={onChangeEnvFilter}
           onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
           onOpenHaltModal={() => setHaltOpen(true)}
+          onOpenRiskPage={() => handleNavigate('risk')}
         />
 
         <main

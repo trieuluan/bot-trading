@@ -1,5 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AppShell } from './components/shell/AppShell';
+import {
+  fetchRuntimeControls,
+  getRuntimeControlDisplay,
+  type RuntimeControlItem,
+} from './lib/c7-api';
 import { useShellRoute } from './lib/shell-router';
 import { ShellPageContent } from './pages/ShellPages';
 import type { ObservationChartSnapshot } from './components/MtfObservationChart';
@@ -89,6 +94,25 @@ export default function App() {
   const [apiConnected, setApiConnected] = useState(false);
   const [haltModalOpen, setHaltModalOpen] = useState(false);
   const [haltedAll, setHaltedAll] = useState(false);
+  const [controls, setControls] = useState<RuntimeControlItem[]>([]);
+  const [controlsLoading, setControlsLoading] = useState(true);
+  const [controlsError, setControlsError] = useState<string | null>(null);
+
+  const loadControls = useCallback(async () => {
+    setControlsLoading(true);
+    try {
+      const data = await fetchRuntimeControls();
+      setControls(data.controls ?? []);
+      setControlsError(null);
+      if (typeof data.halt?.latched === 'boolean') {
+        setHaltedAll(data.halt.latched);
+      }
+    } catch (err) {
+      setControlsError(err instanceof Error ? err.message : 'Không tải được /api/controls');
+    } finally {
+      setControlsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -99,10 +123,28 @@ export default function App() {
       .catch(() => {
         if (!cancelled) setApiConnected(false);
       });
+    void loadControls();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loadControls]);
+
+  const controlMap = new Map(controls.map((c) => [c.environment, c]));
+  const paperDisplay = getRuntimeControlDisplay(
+    controlMap.get('futures_paper'),
+    haltedAll,
+    controlsError,
+  );
+  const demoDisplay = getRuntimeControlDisplay(
+    controlMap.get('forex_demo'),
+    haltedAll,
+    controlsError,
+  );
+  const liveDisplay = getRuntimeControlDisplay(
+    controlMap.get('forex_live'),
+    haltedAll,
+    controlsError,
+  );
 
   return (
     <AppShell
@@ -110,12 +152,17 @@ export default function App() {
       symbol={route.symbol}
       envFilter={route.env}
       apiConnected={apiConnected}
-      paperLabel={apiConnected ? 'Đã kết nối' : 'Chờ API'}
-      demoLabel={apiConnected ? 'Đã kết nối' : 'Chờ API'}
+      paperLabel={paperDisplay.shortLabel}
+      demoLabel={demoDisplay.shortLabel}
+      liveLabel={liveDisplay.shortLabel}
+      liveState={liveDisplay.state}
       haltModalOpen={haltModalOpen}
       onHaltModalOpenChange={setHaltModalOpen}
       haltedAll={haltedAll}
-      onHaltedChange={setHaltedAll}
+      onHaltedChange={(nextHalted) => {
+        setHaltedAll(nextHalted);
+        void loadControls();
+      }}
       onNavigate={(page) => setShellRoute({ page })}
       onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
       onChangeEnvFilter={(env) => setShellRoute({ env })}
@@ -126,6 +173,10 @@ export default function App() {
         envFilter={route.env}
         haltedAll={haltedAll}
         apiConnected={apiConnected}
+        controls={controls}
+        controlsLoading={controlsLoading}
+        controlsError={controlsError}
+        onRefreshControls={loadControls}
         onNavigate={(page) => setShellRoute({ page })}
         onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
         onOpenHaltModal={() => setHaltModalOpen(true)}

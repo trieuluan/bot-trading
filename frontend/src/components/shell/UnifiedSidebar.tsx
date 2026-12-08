@@ -15,6 +15,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import type { RuntimeDisplayState } from '../../lib/c7-api';
 import {
   SHELL_NAV_ENTRIES,
   type ShellPageId,
@@ -41,6 +42,8 @@ interface UnifiedSidebarProps {
   haltedAll: boolean;
   paperLabel?: string;
   demoLabel?: string;
+  liveLabel?: string;
+  liveState?: RuntimeDisplayState;
   onToggleCollapse: () => void;
   onCloseMobileMenu: () => void;
   onNavigate: (page: ShellPageId) => void;
@@ -53,6 +56,8 @@ export function UnifiedSidebar({
   haltedAll,
   paperLabel = 'Chờ API',
   demoLabel = 'Chờ API',
+  liveLabel = 'Chờ API',
+  liveState = 'unavailable',
   onToggleCollapse,
   onCloseMobileMenu,
   onNavigate,
@@ -170,7 +175,7 @@ export function UnifiedSidebar({
             })}
           </nav>
 
-          {/* Environment Summary Footer — Live strictly "Đã dừng" with NO enable button */}
+          {/* Environment Summary Footer — Live reflects real /api/controls state */}
           <div className="border-t border-border-subtle pt-3 md:hidden lg:block lg:in-[[data-sidebar=collapsed]]:hidden">
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1 text-[11px]">
@@ -185,10 +190,25 @@ export function UnifiedSidebar({
                   {demoLabel}
                 </strong>
               </div>
-              <div className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1 text-[11px]">
+              <button
+                type="button"
+                onClick={() => onNavigate('risk')}
+                title="Mở điều khiển môi trường tại Rủi ro & Dừng"
+                className="flex w-full items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1 text-left text-[11px] transition-colors hover:border-border-base hover:bg-surface-3"
+              >
                 <span className="text-text-muted">Forex Live</span>
-                <strong className="font-semibold text-text-muted">Đã dừng</strong>
-              </div>
+                <strong
+                  className={`font-mono font-semibold tabular-nums ${
+                    liveState === 'running'
+                      ? 'text-[var(--bear-text)]'
+                      : liveState === 'manage_only'
+                        ? 'text-[var(--warn-text)]'
+                        : 'text-text-muted'
+                  }`}
+                >
+                  {liveLabel}
+                </strong>
+              </button>
             </div>
           </div>
         </div>

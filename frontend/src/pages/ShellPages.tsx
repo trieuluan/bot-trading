@@ -12,6 +12,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
+import { getRuntimeControlDisplay, type RuntimeControlItem } from '../lib/c7-api';
 import {
   findPair,
   UNIFIED_PAIRS,
@@ -30,6 +31,10 @@ interface ShellPageProps {
   envFilter: EnvFilter;
   haltedAll: boolean;
   apiConnected: boolean;
+  controls: RuntimeControlItem[];
+  controlsLoading: boolean;
+  controlsError: string | null;
+  onRefreshControls: () => Promise<void> | void;
   onNavigate: (page: ShellPageId) => void;
   onSelectPair: (pair: UnifiedPair) => void;
   onOpenHaltModal: () => void;
@@ -38,7 +43,7 @@ interface ShellPageProps {
 const PAGE_TITLES: Record<ShellPageId, { title: string; subtitle: string }> = {
   overview: {
     title: 'Tổng quan Danh mục Hợp nhất',
-    subtitle: 'Chỉ chạy PAPER / DEMO / SHADOW · Khung đánh giá H4/D1 UTC · Exness Live đã dừng',
+    subtitle: 'PAPER / DEMO / SHADOW / LIVE · Khung đánh giá H4/D1 UTC · Điều khiển Start/Stop tại Rủi ro & Dừng',
   },
   chart: {
     title: 'Chart Workspace',
@@ -88,6 +93,10 @@ export function ShellPageContent({
   envFilter,
   haltedAll,
   apiConnected,
+  controls,
+  controlsLoading,
+  controlsError,
+  onRefreshControls,
   onNavigate,
   onSelectPair,
   onOpenHaltModal,
@@ -233,6 +242,10 @@ export function ShellPageContent({
       <RiskPage
         haltedAll={haltedAll}
         envFilter={envFilter}
+        controls={controls}
+        controlsLoading={controlsLoading}
+        controlsError={controlsError}
+        onRefreshControls={onRefreshControls}
         onOpenHaltModal={onOpenHaltModal}
       />
     );
@@ -339,22 +352,45 @@ export function ShellPageContent({
             </div>
           </article>
 
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
-                <p className="text-[11px] text-text-muted">Không bật Live · Khóa cứng</p>
-              </div>
-              <EnvironmentBadge env="stopped" label="ĐÃ DỪNG" />
-            </div>
-            <div className="mt-1 font-mono text-2xl font-bold text-text-muted">
-              ĐÃ DỪNG
-            </div>
-            <div className="flex items-center justify-between text-xs text-text-muted">
-              <span>Trạng thái</span>
-              <span>Đã dừng · Không có nút bật</span>
-            </div>
-          </article>
+          {(() => {
+            const liveControl = controls.find((c) => c.environment === 'forex_live');
+            const liveDisplay = getRuntimeControlDisplay(liveControl, haltedAll, controlsError);
+            return (
+              <article className="flex flex-col gap-2 rounded-xl border border-bear-border/80 bg-surface-1 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
+                    <p className="text-[11px] text-text-muted">#28000110257 · Tiền thật · Xác nhận 2 bước</p>
+                  </div>
+                  <EnvironmentBadge
+                    env={liveDisplay.isOpen && !haltedAll ? 'paper' : 'stopped'}
+                    label={liveDisplay.shortLabel.toUpperCase()}
+                  />
+                </div>
+                <div
+                  className={`mt-1 font-mono text-2xl font-bold ${
+                    liveDisplay.state === 'running'
+                      ? 'text-[var(--bear-text)]'
+                      : liveDisplay.state === 'manage_only'
+                        ? 'text-[var(--warn-text)]'
+                        : 'text-text-muted'
+                  }`}
+                >
+                  {liveDisplay.label}
+                </div>
+                <div className="flex items-center justify-between text-xs text-text-muted">
+                  <span>{liveDisplay.isOpen ? 'Mở mới tiền thật' : 'Giữ SL/TP · Ngừng mở mới'}</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('risk')}
+                    className="font-semibold text-text-primary underline-offset-2 hover:underline"
+                  >
+                    Start/Stop →
+                  </button>
+                </div>
+              </article>
+            );
+          })()}
         </section>
 
         {/* 21 Pairs Quick Switcher List */}

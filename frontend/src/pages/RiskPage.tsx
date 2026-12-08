@@ -11,11 +11,14 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
+import { EnvironmentControlPanel } from '../components/shell/EnvironmentControlPanel';
 import {
   fetchDemoHealth,
   fetchRiskStatus,
+  getRuntimeControlDisplay,
   type DemoHealthResponse,
   type RiskStatusResponse,
+  type RuntimeControlItem,
 } from '../lib/c7-api';
 import { UNIFIED_PAIRS, type EnvFilter } from '../lib/shell-config';
 import type { UnavailableField } from '../types/brain';
@@ -23,6 +26,10 @@ import type { UnavailableField } from '../types/brain';
 interface RiskPageProps {
   haltedAll: boolean;
   envFilter: EnvFilter;
+  controls: RuntimeControlItem[];
+  controlsLoading: boolean;
+  controlsError: string | null;
+  onRefreshControls: () => Promise<void> | void;
   onOpenHaltModal: () => void;
 }
 
@@ -150,7 +157,15 @@ function StatusPill({
   );
 }
 
-export function RiskPage({ haltedAll, envFilter, onOpenHaltModal }: RiskPageProps) {
+export function RiskPage({
+  haltedAll,
+  envFilter,
+  controls,
+  controlsLoading,
+  controlsError,
+  onRefreshControls,
+  onOpenHaltModal,
+}: RiskPageProps) {
   const [riskStatus, setRiskStatus] = useState<RiskStatusResponse | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -233,13 +248,16 @@ export function RiskPage({ haltedAll, envFilter, onOpenHaltModal }: RiskPageProp
             Rủi Ro &amp; Portfolio Risk Gate (&le; 4.0%)
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            0.5%/lệnh · Lỗ ngày trần 5% UTC · Cụm BTC-beta &le; 3 · Notional &le; 2x (hard cap 3x) · Chặn tuyệt đối lệnh Live
+            0.5%/lệnh · Lỗ ngày trần 5% UTC · Cụm BTC-beta &le; 3 · Notional &le; 2x (hard cap 3x) · Công tắc Start/Stop từng môi trường
           </p>
         </div>
 
         <button
           type="button"
-          onClick={() => void loadData()}
+          onClick={() => {
+            void loadData();
+            void onRefreshControls();
+          }}
           disabled={loading}
           className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-60"
         >
@@ -306,6 +324,15 @@ export function RiskPage({ haltedAll, envFilter, onOpenHaltModal }: RiskPageProp
           )}
         </button>
       </section>
+
+      {/* Environment Start / Stop Control Panel (S1/S2) */}
+      <EnvironmentControlPanel
+        controls={controls}
+        haltedAll={haltedAll}
+        loading={controlsLoading}
+        error={controlsError}
+        onRefresh={onRefreshControls}
+      />
 
       {/* Row 1: 3 Portfolio Risk Gate Cards */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
@@ -420,22 +447,35 @@ export function RiskPage({ haltedAll, envFilter, onOpenHaltModal }: RiskPageProp
 
       {/* Row 2: 3 Venue & Demo Health Cards */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-        {/* Exness Live Locked */}
-        <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Exness Forex Live (#28000110257)
-            </h2>
-            <EnvironmentBadge env="stopped" label="ĐÃ DỪNG" />
-          </div>
-          <p className="text-xs leading-relaxed text-text-muted">
-            Đã đóng cổng gửi lệnh Real. Guard độc lập tại API, worker và adapter; không có nút bật Live.
-          </p>
-          <div className="mt-auto inline-flex w-fit items-center gap-1.5 rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1.5 text-[11px] font-semibold text-text-secondary">
-            <Lock size={12} aria-hidden="true" />
-            <span>Khóa cứng fail-closed</span>
-          </div>
-        </article>
+        {/* Exness Live Status */}
+        {(() => {
+          const liveControl = controls.find((c) => c.environment === 'forex_live');
+          const liveDisplay = getRuntimeControlDisplay(liveControl, haltedAll, controlsError);
+          return (
+            <article className="flex flex-col gap-2.5 rounded-xl border border-bear-border bg-surface-1 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-bold text-text-primary">
+                  Exness Forex Live (#28000110257)
+                </h2>
+                <EnvironmentBadge
+                  env={liveDisplay.isOpen && !haltedAll ? 'paper' : 'stopped'}
+                  label={liveDisplay.label.toUpperCase()}
+                />
+              </div>
+              <p className="text-xs leading-relaxed text-text-muted">
+                {liveDisplay.isOpen
+                  ? haltedAll
+                    ? 'Công tắc Live đang bật nhưng HALT latch đang chặn mở mới; vẫn giữ SL/TP.'
+                    : 'Đang mở quyền vào lệnh tiền thật theo cấu hình rủi ro 0.5%/lệnh. Dùng nút Stop ở panel trên để ngừng mở mới.'
+                  : 'Đang ở chế độ ngừng mở mới, vẫn giữ SL/TP bảo vệ. Có thể Start Live (xác nhận 2 bước + gõ lại tên) ở panel điều khiển phía trên.'}
+              </p>
+              <div className="mt-auto inline-flex w-fit items-center gap-1.5 rounded-md border border-bear-border bg-bear-bg px-2.5 py-1.5 text-[11px] font-semibold text-[var(--bear-text)]">
+                <Lock size={12} aria-hidden="true" />
+                <span>Tài khoản tiền thật · Bảo vệ 2 bước</span>
+              </div>
+            </article>
+          );
+        })()}
 
         {/* Exness Demo Health (C6) */}
         <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">

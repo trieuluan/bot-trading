@@ -244,7 +244,7 @@ export function StrategyRegistryPage({
             Strategy Registry &amp; Cổng Kiểm Chứng
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            Plugin chiến thuật lắp ghép · &le; 4 tham số/cấu hình · Chỉ bật/tắt cho PAPER / DEMO / SHADOW (Không bật Live)
+            Plugin chiến thuật lắp ghép · &le; 4 tham số/cấu hình · Bật/tắt chiến thuật theo PAPER / DEMO / SHADOW (Start/Stop Live tại Rủi ro &amp; Dừng)
           </p>
         </div>
 
@@ -462,7 +462,7 @@ export function StrategyRegistryPage({
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-text-muted lg:justify-end">
                     <span className="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 font-mono text-[10px]">
                       <Lock size={10} aria-hidden="true" />
-                      <span>LIVE: Bị khóa cứng</span>
+                      <span>LIVE: Điều khiển tại Rủi ro &amp; Dừng</span>
                     </span>
                     {haltedAll && (
                       <span className="rounded border border-bear-border bg-bear-bg px-1.5 py-0.5 font-mono text-[10px] text-[var(--bear-text)]">
