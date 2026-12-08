@@ -382,6 +382,47 @@ export async function fetchRuntimeControls(): Promise<RuntimeControlsResponse> {
   return res.json();
 }
 
+export interface DataCoverageCandleItem {
+  source: string;
+  workspace_id?: string;
+  symbol: string;
+  timeframe: string;
+  price_type?: string;
+  min_time: number | null;
+  max_time: number | null;
+  count: number;
+  provenance: string;
+}
+
+export interface DataCoverageGapAudit {
+  workspace_id: string;
+  symbol: string;
+  count: number;
+  last_checked_at: number | string | null;
+}
+
+export interface DataCoverageResponse {
+  candles: DataCoverageCandleItem[];
+  gaps: {
+    audits: DataCoverageGapAudit[];
+    source: string;
+    note: string;
+  };
+  funding: UnavailableField;
+  spread: UnavailableField;
+  swap: UnavailableField;
+}
+
+export async function fetchDataCoverage(): Promise<DataCoverageResponse> {
+  const res = await fetch('/api/data/coverage', {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được độ phủ dữ liệu (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function postRuntimeControlAction(
   environment: RuntimeEnvId,
   action: 'start' | 'stop',

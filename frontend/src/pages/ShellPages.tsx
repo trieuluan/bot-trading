@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -11,8 +11,14 @@ import {
   ShieldAlert,
   WifiOff,
 } from 'lucide-react';
+import { DemoHealthCard } from '../components/shell/DemoHealthCard';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
-import { getRuntimeControlDisplay, type RuntimeControlItem } from '../lib/c7-api';
+import {
+  fetchDemoHealth,
+  getRuntimeControlDisplay,
+  type DemoHealthResponse,
+  type RuntimeControlItem,
+} from '../lib/c7-api';
 import {
   findPair,
   UNIFIED_PAIRS,
@@ -22,8 +28,10 @@ import {
 } from '../lib/shell-config';
 import { ChartWorkspacePage } from './ChartWorkspacePage';
 import { BotBrainPage } from './BotBrainPage';
+import { DataCoveragePage } from './DataCoveragePage';
 import { RiskPage } from './RiskPage';
 import { StrategyRegistryPage } from './StrategyRegistryPage';
+import { SystemPage } from './SystemPage';
 
 interface ShellPageProps {
   page: ShellPageId;
@@ -103,6 +111,32 @@ export function ShellPageContent({
 }: ShellPageProps) {
   const pair = findPair(symbol);
   const meta = PAGE_TITLES[page];
+  const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
+  const [demoLoading, setDemoLoading] = useState(false);
+  const [demoError, setDemoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (page !== 'overview') return;
+    let active = true;
+    setDemoLoading(true);
+    setDemoError(null);
+    fetchDemoHealth()
+      .then((res) => {
+        if (active) setDemoHealth(res);
+      })
+      .catch((err) => {
+        if (active) {
+          setDemoHealth(null);
+          setDemoError(err instanceof Error ? err.message : 'Không tải được sức khỏe Demo');
+        }
+      })
+      .finally(() => {
+        if (active) setDemoLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [page]);
 
   if (page === 'chart') {
     return (
@@ -251,6 +285,14 @@ export function ShellPageContent({
     );
   }
 
+  if (page === 'data') {
+    return <DataCoveragePage envFilter={envFilter} />;
+  }
+
+  if (page === 'system') {
+    return <SystemPage haltedAll={haltedAll} onNavigate={onNavigate} />;
+  }
+
   if (page === 'overview') {
     const filteredPairs =
       envFilter === 'all'
@@ -391,6 +433,39 @@ export function ShellPageContent({
               </article>
             );
           })()}
+        </section>
+
+        {/* Exness Demo Health (C6) + Quick Links to Data & Runner */}
+        <section aria-label="Sức khỏe Exness Demo và Vận hành" className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <DemoHealthCard demoHealth={demoHealth} loading={demoLoading} error={demoError} compact />
+          <article className="flex flex-col justify-between gap-3 rounded-xl border border-border-base bg-surface-1 p-4">
+            <div>
+              <h2 className="font-display text-sm font-bold text-text-primary">
+                Giám sát Dữ liệu &amp; Runner H4/D1
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-text-muted">
+                Kiểm tra độ phủ nến M15/H4/D1, tình trạng funding/spread/swap lịch sử, holdout và heartbeat runner UTC.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('data')}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+              >
+                <span>Mở Dữ liệu &amp; Độ phủ</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('system')}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+              >
+                <span>Mở Runner &amp; Hệ thống</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+            </div>
+          </article>
         </section>
 
         {/* 21 Pairs Quick Switcher List */}

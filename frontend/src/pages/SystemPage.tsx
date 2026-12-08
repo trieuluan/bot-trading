@@ -1,0 +1,400 @@
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Inbox,
+  OctagonAlert,
+  RefreshCw,
+  Server,
+} from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { DemoHealthCard } from '../components/shell/DemoHealthCard';
+import {
+  computeNextCandleClose,
+  fetchDemoHealth,
+  fetchRunnerStatus,
+  fetchServerTimeOffset,
+  type DemoHealthResponse,
+} from '../lib/c7-api';
+import type { ShellPageId } from '../lib/shell-config';
+import type { UnavailableField } from '../types/brain';
+
+interface SystemPageProps {
+  haltedAll: boolean;
+  onNavigate: (page: ShellPageId) => void;
+}
+
+const WORKER_PROCESSES = [
+  {
+    name: 'strategy-engine-worker',
+    role: 'Đánh giá H4/D1 UTC pure evaluate() + Risk Gate 4%',
+  },
+  {
+    name: 'mexc-paper-adapter',
+    role: 'Sync nến H4/D1 + funding as-of + Paper ledger',
+  },
+  {
+    name: 'exness-feed',
+    role: 'Sync Exness H4/D1 Bid/Ask + Shadow/Demo adapter',
+  },
+  {
+    name: 'exness-live-guard',
+    role: 'Cổng chặn Exness Real (#28000110257)',
+  },
+  {
+    name: 'telegram-notifier',
+    role: 'Cảnh báo evaluation_trace & watchdog hệ thống',
+  },
+];
+
+function formatFieldValue(field: UnavailableField | undefined): {
+  text: string;
+  isUnavailable: boolean;
+  reason: string;
+} {
+  if (!field || field.status === 'unavailable' || field.value === null || field.value === undefined) {
+    return {
+      text: 'unavailable',
+      isUnavailable: true,
+      reason: field?.reason ?? 'Chưa có telemetry từ Runner',
+    };
+  }
+  return {
+    text: String(field.value),
+    isUnavailable: false,
+    reason: field.reason ?? field.source,
+  };
+}
+
+export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
+  const [runner, setRunner] = useState<Record<string, UnavailableField> | null>(null);
+  const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [runnerError, setRunnerError] = useState<string | null>(null);
+  const [demoError, setDemoError] = useState<string | null>(null);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [countdown, setCountdown] = useState(() => computeNextCandleClose('H4', 0));
+
+  const loadSystemData = useCallback(async () => {
+    setLoading(true);
+    setRunnerError(null);
+    setDemoError(null);
+
+    const [runnerRes, demoRes, offsetRes] = await Promise.allSettled([
+      fetchRunnerStatus(),
+      fetchDemoHealth(),
+      fetchServerTimeOffset(),
+    ]);
+
+    if (runnerRes.status === 'fulfilled') {
+      setRunner(runnerRes.value);
+    } else {
+      setRunner(null);
+      setRunnerError(
+        runnerRes.reason instanceof Error
+          ? runnerRes.reason.message
+          : 'Không tải được /api/system/runner',
+      );
+    }
+
+    if (demoRes.status === 'fulfilled') {
+      setDemoHealth(demoRes.value);
+    } else {
+      setDemoHealth(null);
+      setDemoError(
+        demoRes.reason instanceof Error
+          ? demoRes.reason.message
+          : 'Không tải được /api/system/demo-health',
+      );
+    }
+
+    if (offsetRes.status === 'fulfilled') {
+      setServerOffsetMs(offsetRes.value.offsetMs);
+      setCountdown(computeNextCandleClose('H4', offsetRes.value.offsetMs));
+    }
+
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void loadSystemData();
+  }, [loadSystemData]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setCountdown(computeNextCandleClose('H4', serverOffsetMs));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [serverOffsetMs]);
+
+  const heartbeat = formatFieldValue(runner?.heartbeat);
+  const queue = formatFieldValue(runner?.queue);
+  const staleQuote = formatFieldValue(runner?.stale_quote);
+  const missingCandle = formatFieldValue(runner?.missing_candle);
+  const candleLag = formatFieldValue(runner?.candle_lag);
+  const workerStatus = formatFieldValue(runner?.worker_status);
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-xl font-bold leading-tight text-text-primary">
+            Runner H4/D1 &amp; Giám sát Hệ thống
+          </h1>
+          <p className="mt-1 text-xs text-text-muted">
+            Heartbeat, độ trễ xử lý nến đóng, stale quote, missing candle, hàng chờ idempotency và đồng hồ nến H4 kế
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex min-h-[36px] items-center gap-2 rounded-md border border-border-base bg-surface-1 px-3 font-mono text-xs text-text-secondary tabular-nums"
+            title={`Nến H4 kế đóng lúc ${countdown.nextCloseUtcIso}`}
+          >
+            <Clock size={14} className="text-bull" aria-hidden="true" />
+            <span>
+              Đóng nến H4 kế:{' '}
+              <strong className="font-bold text-text-primary">{countdown.remainingText}</strong>
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void loadSystemData()}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+          >
+            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+            <span>Làm mới</span>
+          </button>
+        </div>
+      </div>
+
+      {haltedAll && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]">
+          <div className="flex items-center gap-2">
+            <OctagonAlert size={16} className="shrink-0" aria-hidden="true" />
+            <strong>HALT LATCH ĐANG KÍCH HOẠT:</strong>
+            <span>Runner chặn mở lệnh mới trên mọi adapter; vẫn duy trì quản lý SL/TP.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('risk')}
+            className="rounded border border-bear-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
+          >
+            Quản lý Rủi ro
+          </button>
+        </div>
+      )}
+
+      {runnerError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]"
+        >
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <div>
+            <strong className="block">Không tải được trạng thái Runner (fail-closed)</strong>
+            <span className="mt-0.5 block opacity-90">{runnerError}</span>
+          </div>
+        </div>
+      )}
+
+      {/* 4 Telemetry Stat Cards */}
+      <section aria-label="Chỉ số Runner H4/D1" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {[
+          {
+            label: 'Heartbeat & Nến đóng gần nhất',
+            field: heartbeat,
+            fallbackSub: 'Độ trễ TB xử lý nến UTC',
+          },
+          {
+            label: 'Hàng chờ Idempotency',
+            field: queue,
+            fallbackSub: 'Unique key chống mở trùng',
+          },
+          {
+            label: 'Stale Quote / Capability',
+            field: staleQuote,
+            fallbackSub: 'Cảnh báo quote hoặc funding cũ',
+          },
+          {
+            label: 'Missing Candle',
+            field: missingCandle,
+            fallbackSub: 'Cặp thiếu nến dẫn tới invalid',
+          },
+        ].map((card) => (
+          <article
+            key={card.label}
+            className="flex flex-col gap-1 rounded-xl border border-border-base bg-surface-1 p-4"
+          >
+            <span className="text-[11px] font-semibold text-text-muted">{card.label}</span>
+            <div
+              className={`font-mono text-xl font-bold tabular-nums ${
+                card.field.isUnavailable ? 'text-[var(--warn-text)]' : 'text-text-primary'
+              }`}
+            >
+              {loading ? '—' : card.field.text}
+            </div>
+            <span className="text-[11px] text-text-muted">
+              {loading ? 'Đang kiểm tra...' : card.field.isUnavailable ? card.field.reason : card.fallbackSub}
+            </span>
+          </article>
+        ))}
+      </section>
+
+      {/* Pipeline Latency & Idempotency */}
+      <section className="rounded-xl border border-border-base bg-surface-1 p-4">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="font-display text-sm font-bold text-text-primary">
+              Độ Trễ Pipeline (H4/D1 Close → evaluation_trace → Dispatch)
+            </h2>
+            <p className="mt-0.5 text-[11px] text-text-muted">
+              Unique constraint:{' '}
+              <code className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
+                (venue, account, symbol, strategy_version, timeframe, candle_close)
+              </code>
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+              candleLag.isUnavailable
+                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                : 'border-bull-border bg-bull-bg text-bull'
+            }`}
+          >
+            <Activity size={11} aria-hidden="true" />
+            <span>
+              {candleLag.isUnavailable ? 'Độ trễ: unavailable' : `Tổng trễ TB: ${candleLag.text}`}
+            </span>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            {
+              step: '1. Sync Nến H4/D1',
+              desc: 'Khóa nến đóng UTC & capability timestamps.',
+            },
+            {
+              step: '2. Pure evaluate()',
+              desc: 'Chạy 3 plugin chiến thuật & xuất checklist khối.',
+            },
+            {
+              step: '3. Risk Gate ≤ 4%',
+              desc: 'Tính size từ SL (0.5%/lệnh) & kiểm trần danh mục.',
+            },
+            {
+              step: '4. Trace & Adapter',
+              desc: 'Lưu evaluation_trace & gửi Paper/Demo/Shadow.',
+            },
+          ].map((stage) => (
+            <div
+              key={stage.step}
+              className="flex flex-col gap-1 rounded-lg border border-border-subtle bg-surface-2 p-3"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
+                <span>{stage.step}</span>
+                <span className="font-mono text-[11px] text-text-muted">
+                  {candleLag.isUnavailable ? '—' : 'OK'}
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-text-muted">{stage.desc}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Bottom Grid: Worker Heartbeat + Exness Demo Health & Trace Log */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Left: Worker & Feed Heartbeat */}
+        <section className="overflow-hidden rounded-xl border border-border-base bg-surface-1 lg:col-span-7">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-base px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Server size={15} className="text-text-muted" aria-hidden="true" />
+              <h2 className="font-display text-sm font-bold text-text-primary">
+                Worker &amp; Feed Heartbeat
+              </h2>
+            </div>
+            <span className="text-[11px] text-text-muted">
+              {WORKER_PROCESSES.length} tiến trình nền ·{' '}
+              {workerStatus.isUnavailable ? 'Chưa nối telemetry R' : workerStatus.text}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">
+                  <th className="px-4 py-2.5">Tiến trình</th>
+                  <th className="px-4 py-2.5">Trạng thái</th>
+                  <th className="px-4 py-2.5 text-right">Độ trễ</th>
+                  <th className="px-4 py-2.5">Ghi chú</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle">
+                {WORKER_PROCESSES.map((proc) => (
+                  <tr key={proc.name} className="hover:bg-surface-2/60">
+                    <td className="px-4 py-2.5">
+                      <div className="font-mono font-bold text-text-primary">{proc.name}</div>
+                      <div className="text-[11px] text-text-muted">{proc.role}</div>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {workerStatus.isUnavailable ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-warn-border bg-warn-bg px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--warn-text)] whitespace-nowrap">
+                          <Clock size={11} aria-hidden="true" />
+                          <span>unavailable</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 font-mono text-[11px] font-semibold text-bull whitespace-nowrap">
+                          <CheckCircle2 size={11} aria-hidden="true" />
+                          <span>Online</span>
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono text-text-muted tabular-nums">
+                      {workerStatus.isUnavailable ? '—' : candleLag.text}
+                    </td>
+                    <td className="px-4 py-2.5 text-[11px] text-text-muted">
+                      {workerStatus.isUnavailable
+                        ? workerStatus.reason
+                        : 'Telemetry đồng bộ'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Right: Exness Demo Health + Evaluation Trace Log */}
+        <div className="flex flex-col gap-4 lg:col-span-5">
+          <DemoHealthCard demoHealth={demoHealth} loading={loading} error={demoError} />
+
+          <section className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-sm font-bold text-text-primary">
+                Nhật ký evaluation_trace &amp; Hệ thống
+              </h2>
+              <span className="rounded border border-border-base bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
+                UTC
+              </span>
+            </div>
+
+            <div className="flex items-start gap-2.5 rounded-lg border border-border-subtle bg-surface-2 p-3 text-xs text-text-secondary">
+              <Inbox size={16} className="mt-0.5 shrink-0 text-text-muted" aria-hidden="true" />
+              <div>
+                <strong className="block text-text-primary">Chưa có sự kiện runner mới</strong>
+                <span className="mt-0.5 block text-[11px] text-text-muted">
+                  Khi worker H4/D1 chạy, mọi evaluation_trace (ready / no_signal / unavailable / invalid) và kiểm tra Risk Gate sẽ hiển thị tại đây.
+                </span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
