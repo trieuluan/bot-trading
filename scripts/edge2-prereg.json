@@ -1,0 +1,165 @@
+{
+  "calendar": {
+    "clean_forex": "2026-10-23 20:00",
+    "clean_futures": "2026-10-18 09:45",
+    "full": "2026-01-18 to 2026-12-09 exclusive",
+    "timezone": "UTC",
+    "week": "Monday 00:00"
+  },
+  "candidates": [
+    [
+      "futures",
+      "H4",
+      "dist_sma20",
+      "b0",
+      6,
+      1
+    ],
+    [
+      "futures",
+      "H4",
+      "dist_sma50",
+      "b0",
+      6,
+      1
+    ],
+    [
+      "futures",
+      "H4",
+      "dist_ema20",
+      "b0",
+      3,
+      1
+    ],
+    [
+      "futures",
+      "H4",
+      "dist_ema20",
+      "b0",
+      6,
+      1
+    ],
+    [
+      "futures",
+      "H4",
+      "dist_ema50",
+      "b0",
+      6,
+      1
+    ],
+    [
+      "forex",
+      "H4",
+      "body_atr",
+      "b5",
+      6,
+      -1
+    ],
+    [
+      "forex",
+      "H4",
+      "dist_sma20",
+      "b5",
+      6,
+      -1
+    ],
+    [
+      "forex",
+      "H4",
+      "dist_sma50",
+      "b0",
+      3,
+      1
+    ],
+    [
+      "forex",
+      "H4",
+      "dist_sma50",
+      "b0",
+      6,
+      1
+    ],
+    [
+      "forex",
+      "H4",
+      "dist_ema50",
+      "b0",
+      6,
+      1
+    ]
+  ],
+  "cost_profile": {
+    "forex": "actual bid/ask, 1bp slippage each side, no swap, cost_estimated; stress 2x slippage",
+    "futures": "8bps fee + 1bp slippage each side; point-in-time last-known funding forecast; no real bid/ask; stress 2x slippage"
+  },
+  "dataset_version": "EDGE2-2026-12-09",
+  "draws": 100000,
+  "hypothesis_family": {
+    "derivation": "708 EDGE1 exploratory tests + 10 EDGE2 candidates",
+    "method": "one-sided Bonferroni p_adj=min(1,718*p)",
+    "pass": "same sign, adjusted p < 0.05, base net mean > 0; missing inference = insufficient",
+    "tests": 718
+  },
+  "limitations": "conditional bootstrap p not calibrated at 0.05/718; selection weeks and baseline share overlapping observations; outcomes descriptive, not approval for trading; forex no swap; snapshot requires external immutability",
+  "method": {
+    "baseline": "same-symbol same-UTC-week same-horizon nonselected events; drop selected events with no nonselected baseline",
+    "bootstrap": "circular moving blocks max(4,ceil(n^(1/3))) weeks; centered residual total one-sided, 100000 draws, seed 1729, +1 correction; discard zero-weight resamples; minimum 30 calendar weeks; circular wrap imposes artificial dependence",
+    "clean_interpretation": "short clean segment insufficient; prioritize clean if contradictory",
+    "funding": "before 2025-06-16 or unavailable zero; otherwise most recent settlement known at entry extrapolated across settlement times; all estimated",
+    "overlap": "transitive same-symbol overlaps merged across weeks, cluster contributions allocated per signal week",
+    "signal": "EDGE1 features; close t, enter open t+1, exit close t+h; contiguous bars only",
+    "weekly_grid": "UTC weeks spanning entire period; empty weeks sum=0 weight=0; ratio of cluster sums to cluster counts"
+  },
+  "periods": {
+    "forex": {
+      "clean_start": 1792785600,
+      "end": 1796774400,
+      "full_start": 1768694400
+    },
+    "futures": {
+      "clean_start": 1792316700,
+      "end": 1796774400,
+      "full_start": 1768694400
+    }
+  },
+  "provenance": {
+    "edge1_prelock_sha256": "601319c3c5089e5415ef2d3a4d9cf2aac0896b52329d521d6ffba70438b62477",
+    "files": {
+      "edge1_reference.py": "ccf2b9baca8ee45cc36678c7600b750b0f99fd10da6ef5e4a26453543bf9507b",
+      "edge2_adapter.py": "d265115079cec59c6612bfc2191b1de2e1854ba7c326fa5b6f68b5bae279320b",
+      "edge2_holdout.py": "9cf7469f29f6abc4f56fe014818f0676ec06316ae0bd33fd518e732206545fa6",
+      "edge2_stats.py": "cff2e24e968cc393f464b547aa0b448ff54ccb4325f45bdb1185e537933a37ad"
+    }
+  },
+  "sources": {
+    "forex": "/Users/louis/Development/bot-trading-data/research/exness-public.sqlite",
+    "futures": "/Users/louis/Development/bot-trading-data/research/mexc-public.sqlite"
+  },
+  "universe": {
+    "forex": [
+      "AUDUSD",
+      "EURGBP",
+      "EURJPY",
+      "EURUSD",
+      "GBPJPY",
+      "GBPUSD",
+      "NZDUSD",
+      "USDCAD",
+      "USDCHF",
+      "USDJPY",
+      "XAUUSD"
+    ],
+    "futures": [
+      "AVAX",
+      "BNB",
+      "BTC",
+      "DOGE",
+      "ETH",
+      "LINK",
+      "NEAR",
+      "SOL",
+      "SUI",
+      "XRP"
+    ]
+  }
+}
