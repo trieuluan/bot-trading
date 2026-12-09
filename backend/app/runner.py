@@ -220,7 +220,9 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     gaps = find_gaps(candles, timeframe, candle_close) if candles else []
     if not candles or candles[-1].time + timeframe != candle_close or gaps:
         evaluation = {"state": "unavailable", "checklist": []}
-        blocked = "missing_candle" + (f" gaps={gaps[:5]}" if gaps else "")
+        # prefix kept for status_api's `missing_candle%` count; suffix separates the cause (all fail-closed)
+        blocked = ("missing_candle:no_data_yet" if not candles else
+                   f"missing_candle:gap gaps={gaps[:5]}" if gaps else "missing_candle:stale_last")
     else:
         ctx = {"as_of": candle_close, "interval": timeframe, "position": position, "size": size, "bars_held": bars_held,
                "config": config or {"version": 1, "strategy": strategy}}

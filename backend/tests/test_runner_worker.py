@@ -19,11 +19,11 @@ def clean():
         s.execute(text("UPDATE risk_halt_state SET halted = false, reason = NULL"))
     CLOCK[0] = CLOSE + 10
 
-def target(mode="paper", broker=None, equity=lambda: (10000, CLOSE, "broker_statement")):
+def target(mode="paper", broker=None, equity=lambda: (10000, CLOSE, "broker_statement"), min_bars=0):
     b = broker or Broker()
     b.stop_capable = True
     return w.Target("mexc", "a", "BTC_USDT", "donchian_ts_momentum", mode, b, lambda tf, close: candles(),
-                    lambda: {"bid": 103, "ask": 103.1, "time": CLOCK[0]}, equity, SIZE, timeframes=(H4,))
+                    lambda: {"bid": 103, "ask": 103.1, "time": CLOCK[0]}, equity, SIZE, timeframes=(H4,), min_bars=min_bars)
 
 def seed_baseline():
     d = datetime.fromtimestamp(CLOSE, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -92,3 +92,70 @@ def test_aggregate_h1_to_h4_drops_partial():
     h1 = [Candle(i * 3600, 1, 2, 0.5, 1.5, 1) for i in range(6)]
     out = w.aggregate(h1, 3600, H4)
     assert [c.time for c in out] == [0] and out[0].high == 2 and out[0].volume == 4
+
+
+def tk(t, now):
+    CLOCK[0] = now
+    return w.tick([t], now=now)
+
+
+def test_empty_then_filled_same_bar_reevaluates_and_no_trace_spam():
+    seed_baseline()
+    t = target()
+    data = {"rows": []}
+    t.candles = lambda tf, close: data["rows"]
+    assert tk(t, CLOSE + 10) == [] and H4 not in t.done  # tick 1: backfill pending
+    with db.Session() as s:
+        assert s.execute(select(EvaluationTrace)).first() is None  # no claim/trace while awaiting
+    data["rows"] = candles()
+    assert [r["status"] for r in tk(t, CLOSE + 11)] == ["opened"] and t.done[H4] == CLOSE  # same bar, data arrived
+
+
+def test_no_data_bounded_then_fail_closed_no_data_yet():
+    seed_baseline()
+    t = target()
+    t.candles = lambda tf, close: []
+    out = []
+    for i in range(120):
+        out += tk(t, CLOSE + 10 + 5 * i)
+    assert len(out) == 1 and out[0]["status"] == "unavailable" and out[0]["reason"] == "missing_candle:no_data_yet"
+    assert t.broker.submits == 0
+    with db.Session() as s:
+        assert len(s.execute(select(EvaluationTrace)).scalars().all()) == 1
+
+
+def test_gap_is_not_no_data():
+    seed_baseline()
+    t = target()
+    rows = candles()
+    t.candles = lambda tf, close: rows[:3] + rows[4:]
+    r = tk(t, CLOSE + 10)
+    assert r[0]["status"] == "unavailable" and r[0]["reason"].startswith("missing_candle:gap") and t.broker.submits == 0
+
+
+def test_warmup_short_history_waits_then_evaluates_same_close():
+    seed_baseline()
+    t = target(min_bars=55)
+    full = [Candle(CLOSE - (60 - i) * H4, 100, 100.5, 99.5, 100, 1) for i in range(60)]
+    full[-1] = Candle(CLOSE - H4, 100, 103, 99.5, 103, 1)
+    data = {"rows": full[-7:]}  # 7 H4 bars ending right at close: contiguous but below warmup
+    t.candles = lambda tf, close: data["rows"]
+    assert tk(t, CLOSE + 10) == [] and H4 not in t.done
+    with db.Session() as s:
+        assert s.execute(select(EvaluationTrace)).first() is None
+        assert s.execute(text("SELECT count(*) FROM runner_evaluations")).scalar() == 0
+    data["rows"] = full
+    r = tk(t, CLOSE + 11)
+    assert len(r) == 1 and r[0]["status"] != "unavailable" and t.done[H4] == CLOSE
+    with db.Session() as s:
+        assert len(s.execute(select(EvaluationTrace)).scalars().all()) == 1
+
+
+def test_warmup_exhausted_fails_closed():
+    seed_baseline()
+    t = target(min_bars=55)
+    t.candles = lambda tf, close: candles()[-7:]
+    out = []
+    for i in range(120):
+        out += tk(t, CLOSE + 10 + 5 * i)
+    assert len(out) == 1 and out[0]["status"] != "opened" and t.broker.submits == 0

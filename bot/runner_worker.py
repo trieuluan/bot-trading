@@ -17,6 +17,10 @@ from backend.app.market import Candle
 log = logging.getLogger("runner_worker")
 
 
+# warmup bars per strategy; fewer rows = backfill still in progress, not a verdict
+MIN_BARS = {"ema_pullback": 201, "rsi2_mean_reversion": 201, "bb_squeeze_breakout": 121, "donchian_ts_momentum": 55}
+
+
 @dataclass
 class Target:
     venue: str
@@ -46,6 +50,12 @@ class Target:
     gate_mode: str = "observe"
     raw_candles: Callable = None
     done: dict = field(default_factory=dict)
+    waits: dict = field(default_factory=dict)  # tf -> (close, attempts, next_try): no-data retry state
+    min_bars: int = None  # strategy warmup; default from MIN_BARS by strategy name
+
+    def __post_init__(self):
+        if self.min_bars is None:
+            self.min_bars = MIN_BARS.get(self.strategy, 0)
 
 
 def aggregate(candles, step, frame):
@@ -220,6 +230,25 @@ def _advance_shadows(venue, symbol, tf, raw_rows):
         log.exception("shadow advance failed %s %s %s", venue, symbol, tf)
 
 
+NO_DATA_RETRIES, NO_DATA_BACKOFF, NO_DATA_BACKOFF_MAX = 8, 5, 60
+
+
+def _awaiting_data(t, tf, close, now):
+    """True = candles not there yet (empty/behind/below warmup, not a gap): skip this tick, no claim, no trace, not done.
+
+    Bounded: after NO_DATA_RETRIES the caller evaluates anyway and records fail-closed `no_data_yet`.
+    ponytail: after that the bar stays frozen; add a late re-eval if backfills routinely take > ~4 min."""
+    c, n, nxt = t.waits.get(tf, (close, 0, 0))
+    if c != close:
+        c, n, nxt = close, 0, 0
+    if n >= NO_DATA_RETRIES:
+        return False
+    if now >= nxt:
+        n, nxt = n + 1, now + min(NO_DATA_BACKOFF * 2 ** (n - 1), NO_DATA_BACKOFF_MAX)
+    t.waits[tf] = (c, n, nxt)
+    return True
+
+
 def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=None):
     now = int(time.time()) if now is None else int(now)
     snapshot_tick(targets, now)
@@ -278,6 +307,13 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
             )
             if t.done.get(tf) == close:
                 continue
+            if (not rows or rows[-1].time + tf != close or len(rows) < t.min_bars) and not runner.find_gaps(
+                rows, tf, close
+            ):
+                if _awaiting_data(t, tf, close, now):
+                    continue
+            else:
+                t.waits.pop(tf, None)
             s_key = (t.venue, t.symbol, tf, close)
             if s_key not in shadow_done:
                 shadow_done.add(s_key)
