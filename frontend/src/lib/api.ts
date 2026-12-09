@@ -1,5 +1,5 @@
 import { futuresHeaders } from './futures-symbol';
-import type { Snapshot, BacktestParameters, BacktestReport } from '../types/trading';
+import type { Snapshot } from '../types/trading';
 
 const REQUEST_TIMEOUT_MS = 5000;
 
@@ -25,36 +25,8 @@ export async function setBotEnabled(enabled: boolean): Promise<void> {
   }
 }
 
-async function researchRequest(path: string, body?: object) {
-  const response = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    headers: { ...futuresHeaders(), ...(body ? { 'Content-Type': 'application/json' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(180_000),
-  });
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new Error(
-      typeof data.detail === 'string' ? data.detail : `Yêu cầu thất bại (${response.status})`,
-    );
-  }
-  return response.json();
-}
-export function selectMarket(source: 'synthetic' | 'mexc_futures'): Promise<void> {
-  return researchRequest('/api/market/config', { source });
-}
-export function runBacktest(parameters: BacktestParameters): Promise<BacktestReport> {
-  return researchRequest('/api/backtests', parameters);
-}
-export function fetchLatestBacktest(): Promise<BacktestReport | null> {
-  return researchRequest('/api/backtests/latest');
-}
-
 export function fetchPaperWallet(): Promise<import('../types/paper').PaperWallet> {
   return paperRequest('/api/paper/wallet');
-}
-export function fetchFuturesHistory(): Promise<import('../types/paper').FuturesHistoryJob | null> {
-  return paperRequest('/api/workspaces/mexc_futures/learning/history');
 }
 async function paperRequest(path: string, body?: object, symbol?: string) {
   const response = await fetch(path, {
@@ -90,38 +62,8 @@ export function closePaperPosition(id: number, requestId: string): Promise<{ tra
   });
 }
 
-export function cancelPaperPending(id: number, symbol: string): Promise<{ status: string }> {
-  return paperRequest(`/api/paper/auto/pending/${id}/cancel`, {}, symbol);
-}
-
-export function fetchAutoPaper(): Promise<import('../types/paper').AutoPaperState> {
-  return paperRequest('/api/paper/auto');
-}
-export function configureAutoPaper(
-  config: import('../types/paper').AutoPaperConfig,
-): Promise<import('../types/paper').AutoPaperState> {
-  return paperRequest('/api/paper/auto/config', config);
-}
-export function setAutoPaperEnabled(
-  enabled: boolean,
-): Promise<import('../types/paper').AutoPaperState> {
-  return paperRequest('/api/paper/auto/control', { enabled });
-}
-
 export function fetchPaperTradeCandles(id: number): Promise<import('../types/trading').Candle[]> {
   return paperRequest(`/api/paper/trades/${id}/candles`);
-}
-
-export async function fetchMtfObservation(): Promise<
-  import('../types/trading').MtfObservationResponse
-> {
-  const response = await fetch('/api/observations/mtf', {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw new Error(`MTF observation request failed: ${response.status}`);
-  }
-  return response.json();
 }
 
 export async function fetchMexcCandles(

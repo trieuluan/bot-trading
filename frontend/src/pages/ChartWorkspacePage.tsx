@@ -25,17 +25,13 @@ import {
   fetchWorkspaceCandles,
 } from '../lib/c7-api';
 import {
-  buildIllustrativePairOverview,
-  buildReferenceCandles,
   buildUnavailablePairOverview,
   formatPairPrice,
-  getAllIllustrativePairs,
   mapBrainOverviewResponse,
 } from '../lib/brain-data';
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
 import type {
-  BrainDataMode,
   BrainTimeframe,
   DiagnosticUiState,
   PairBrainOverview,
@@ -61,11 +57,6 @@ export function ChartWorkspacePage({
   const [timeframe, setTimeframe] = useState<BrainTimeframe>('H4');
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [orderDrawerOpen, setOrderDrawerOpen] = useState(false);
-
-  const [dataMode, setDataMode] = useState<BrainDataMode>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('demo') === '1' ? 'demo_preview' : 'live';
-  });
 
   const [forcedState, setForcedState] = useState<DiagnosticUiState>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -95,16 +86,13 @@ export function ChartWorkspacePage({
   const [livePairs, setLivePairs] = useState<PairBrainOverview[] | null>(null);
 
   const overview: PairBrainOverview = useMemo(() => {
-    if (dataMode === 'demo_preview') {
-      return buildIllustrativePairOverview(pair);
-    }
     const found = livePairs?.find((item) => item.pair.symbol === pair.symbol);
     if (found) return found;
     return buildUnavailablePairOverview(
       pair,
       apiError ?? 'Chưa có bản ghi evaluation_trace C7 cho cặp này',
     );
-  }, [dataMode, pair, apiError, livePairs]);
+  }, [pair, apiError, livePairs]);
 
   const [selectedStrategyId, setSelectedStrategyId] = useState<StrategyId>(
     overview.primaryStrategyId,
@@ -138,22 +126,6 @@ export function ChartWorkspacePage({
   }, [timeframe, serverOffsetMs]);
 
   const loadData = useCallback(async () => {
-    if (dataMode === 'demo_preview') {
-      const refOverview = buildIllustrativePairOverview(pair);
-      setCandles(
-        buildReferenceCandles(
-          pair,
-          timeframe,
-          refOverview.price ?? 100,
-          48,
-        ),
-      );
-      setApiError(null);
-      setIsStale(false);
-      setLoading(false);
-      return;
-    }
-
     setLoading(true);
     setApiError(null);
     try {
@@ -183,18 +155,15 @@ export function ChartWorkspacePage({
     } finally {
       setLoading(false);
     }
-  }, [dataMode, pair, timeframe]);
+  }, [pair, timeframe]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
   const allSwitcherPairs = useMemo(() => {
-    if (dataMode === 'demo_preview') {
-      return getAllIllustrativePairs();
-    }
     return livePairs ?? UNIFIED_PAIRS.map((p) => buildUnavailablePairOverview(p));
-  }, [dataMode, livePairs]);
+  }, [livePairs]);
 
   const activeEvaluation = overview.evaluations[selectedStrategyId];
   const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
@@ -243,20 +212,6 @@ export function ChartWorkspacePage({
             <ChevronDown size={14} className="text-text-muted" aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setForcedState('normal');
-              setDataMode((m) => (m === 'demo_preview' ? 'live' : 'demo_preview'));
-            }}
-            className={`inline-flex min-h-[34px] items-center rounded-md border px-2.5 font-mono text-[11px] font-semibold transition-colors ${
-              dataMode === 'demo_preview'
-                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
-                : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3'
-            }`}
-          >
-            {dataMode === 'demo_preview' ? 'DỮ LIỆU MINH HỌA' : 'Dữ liệu C7 thực'}
-          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -432,16 +387,6 @@ export function ChartWorkspacePage({
               >
                 <RefreshCw size={13} aria-hidden="true" />
                 <span>Thử lại</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setForcedState('normal');
-                  setDataMode('demo_preview');
-                }}
-                className="inline-flex min-h-[36px] items-center rounded-md border border-warn-border bg-warn-bg px-3 text-xs font-semibold text-[var(--warn-text)] hover:opacity-90"
-              >
-                Xem dữ liệu minh họa
               </button>
             </div>
           </div>

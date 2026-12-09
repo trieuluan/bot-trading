@@ -1,5 +1,4 @@
 import {
-  AlertTriangle,
   CheckCircle2,
   Clock,
   Lock,
@@ -8,7 +7,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { STRATEGIES, STRATEGY_ORDER } from '../lib/brain-data';
+import { STRATEGY_ORDER } from '../lib/brain-data';
 import { fetchBrainStrategies, type BrainStrategyApiItem } from '../lib/c7-api';
 import type { StrategyId } from '../types/brain';
 import type { EnvMode, ShellPageId } from '../lib/shell-config';
@@ -28,145 +27,72 @@ interface GateCondition {
 interface StrategyRegistrySpec {
   id: StrategyId;
   displayName: string;
-  version: string;
-  configHash: string;
-  requires: string[];
   timeframeLabel: string;
   paramsCode: string;
   exitRule: string;
-  gateStatus: GateConditionStatus;
-  gateBadgeLabel: string;
-  validationLines: string[];
 }
 
-const GATE_CONDITIONS: GateCondition[] = [
-  {
-    id: 'dsr',
-    label: 'DSR >= 0.90 (theo số trial thực)',
-    observed: '0.74 (max trong 3 chiến thuật)',
-    expected: '>= 0.90',
-    status: 'fail',
-    statusLabel: 'Chưa đạt',
-  },
-  {
-    id: 'mean_r',
-    label: 'Mean R > 0 sau chi phí thật có provenance',
-    observed: 'Futures +0.21R · Forex thiếu swap lịch sử',
-    expected: '> 0 (đủ chi phí)',
+const NO_API = 'unavailable (chưa có API validation)';
+
+/** Only forward_days has a real source (/api/brain/strategies); the rest stay unavailable. */
+function buildGateConditions(forwardDays: number | null): GateCondition[] {
+  const fwd = (target: number, label: string): GateCondition => ({
+    id: `forward_${target}`,
+    label,
+    observed: forwardDays === null ? 'unavailable' : `${forwardDays.toFixed(1)} / ${target} ngày`,
+    expected: `>= ${target} ngày liên tục`,
+    status: forwardDays === null ? 'unavailable' : forwardDays >= target ? 'pass' : 'insufficient',
+    statusLabel:
+      forwardDays === null ? 'unavailable' : forwardDays >= target ? 'Đạt' : `Chưa đủ ${target} ngày`,
+    progressPct: forwardDays === null ? undefined : Math.min(100, (forwardDays / target) * 100),
+  });
+  const na = (id: string, label: string, expected: string): GateCondition => ({
+    id,
+    label,
+    observed: NO_API,
+    expected,
     status: 'unavailable',
     statusLabel: 'unavailable',
-  },
-  {
-    id: 'oos_events',
-    label: '>= 100 sự kiện độc lập OOS (theo cụm BTC-beta)',
-    observed: '68 sự kiện độc lập',
-    expected: '>= 100 sự kiện',
-    status: 'insufficient',
-    statusLabel: 'insufficient',
-  },
-  {
-    id: 'forward_30',
-    label: '30 ngày — Có thể bật Live sớm (owner tự quyết, cần 5 điều kiện đầu)',
-    observed: '12 / 30 ngày (40%)',
-    expected: '>= 30 ngày liên tục',
-    status: 'insufficient',
-    statusLabel: 'Chưa đủ 30 ngày',
-    progressPct: 40,
-  },
-  {
-    id: 'forward_90',
-    label: '90 ngày — Đạt đầy đủ',
-    observed: '12 / 90 ngày (13.3%)',
-    expected: '90 ngày liên tục',
-    status: 'insufficient',
-    statusLabel: 'Chưa đạt',
-    progressPct: 13.3,
-  },
-  {
-    id: 'holdout',
-    label: 'Holdout cuối dùng đúng 1 lần',
-    observed: 'Chưa tiêu thụ (niêm phong)',
-    expected: '1 lần sau chốt cấu hình',
-    status: 'pass',
-    statusLabel: 'Sẵn sàng',
-  },
-  {
-    id: 'pbo_dd',
-    label: 'PBO (CSCV) & Max Drawdown',
-    observed: 'PBO 21.4% · Max DD -6.4% (Minh họa)',
-    expected: 'Owner chốt ngưỡng ở C0',
-    status: 'insufficient',
-    statusLabel: 'Chờ chốt C0',
-  },
-];
+  });
+  return [
+    na('dsr', 'DSR >= 0.90 (theo số trial thực)', '>= 0.90'),
+    na('mean_r', 'Mean R > 0 sau chi phí thật có provenance', '> 0 (đủ chi phí)'),
+    na('oos_events', '>= 100 sự kiện độc lập OOS (theo cụm BTC-beta)', '>= 100 sự kiện'),
+    fwd(30, '30 ngày — Có thể bật Live sớm (owner tự quyết, cần 5 điều kiện đầu)'),
+    fwd(90, '90 ngày — Đạt đầy đủ'),
+    na('holdout', 'Holdout cuối dùng đúng 1 lần', '1 lần sau chốt cấu hình'),
+    na('pbo_dd', 'PBO (CSCV) & Max Drawdown', 'Owner chốt ngưỡng ở C0'),
+  ];
+}
 
 const REGISTRY_SPECS: StrategyRegistrySpec[] = [
   {
     id: 'donchian_ts_momentum',
     displayName: 'Donchian Time-Series Momentum',
-    version: STRATEGIES.donchian_ts_momentum.version,
-    configHash: STRATEGIES.donchian_ts_momentum.configHash,
-    requires: ['candles_h4', 'candles_d1', 'atr_14', 'funding_asof (MEXC)'],
     timeframeLabel: 'H4 / D1 · 4 tham số',
     paramsCode: 'entry_window=20 · exit_window=10 · atr_period=14 · stop_atr=2',
     exitRule: 'SL = 2 × ATR14 · TP = null (thoát khi close vượt ngược kênh 10 nến)',
-    gateStatus: 'insufficient',
-    gateBadgeLabel: 'Chưa đạt cổng (DSR < 0.90)',
-    validationLines: [
-      '5 Folds Purged · OOS Sharpe 1.18',
-      'DSR: 0.74 (12 trials) · PBO: 18.5% (CSCV)',
-      'Holdout: Chưa tiêu thụ (niêm phong)',
-    ],
   },
   {
     id: 'ema_pullback',
     displayName: 'EMA 50/200 Trend Pullback',
-    version: STRATEGIES.ema_pullback.version,
-    configHash: STRATEGIES.ema_pullback.configHash,
-    requires: ['candles_h4 (warmup >= 200)', 'ema_50_200', 'atr_14'],
     timeframeLabel: 'H4 · 4 tham số',
     paramsCode: 'fast=50 · slow=200 · atr_period=14 · stop_atr=2',
     exitRule: 'SL = 2 × ATR14 · TP = 2R cố định · Trend tồn tại tại nến trước',
-    gateStatus: 'insufficient',
-    gateBadgeLabel: 'Chưa đạt cổng (DSR < 0.90)',
-    validationLines: [
-      '5 Folds Purged · OOS Sharpe 0.96',
-      'DSR: 0.68 (12 trials) · PBO: 24.0% (CSCV)',
-      'Holdout: Chưa tiêu thụ (niêm phong)',
-    ],
   },
   {
     id: 'bb_squeeze_breakout',
     displayName: 'Bollinger Squeeze Breakout',
-    version: STRATEGIES.bb_squeeze_breakout.version,
-    configHash: STRATEGIES.bb_squeeze_breakout.configHash,
-    requires: ['candles_h4 (warmup >= 120)', 'bb_20_2', 'atr_14'],
     timeframeLabel: 'H4 · 4 tham số',
     paramsCode: 'bb_period=20 · bb_std=2 · squeeze_lookback=100 · stop_atr=2',
     exitRule: 'SL = 2 × ATR14 · TP = 2R cố định · Không mở trùng vị thế',
-    gateStatus: 'insufficient',
-    gateBadgeLabel: 'insufficient (DSR)',
-    validationLines: [
-      '5 Folds Purged · OOS Sharpe 0.81',
-      'DSR: insufficient (< 30 OOS trades) · PBO: 31.2% (CSCV)',
-      'Holdout: Chưa tiêu thụ (niêm phong)',
-    ],
   },
   {
     id: 'rsi2_mean_reversion',
     displayName: 'RSI-2 Mean Reversion (D1)',
-    version: STRATEGIES.rsi2_mean_reversion.version,
-    configHash: STRATEGIES.rsi2_mean_reversion.configHash,
-    requires: ['candles_d1 (warmup >= 200)', 'sma_200', 'atr_14'],
     timeframeLabel: 'D1 · 5 tham số',
     paramsCode: 'rsi=2 · low=10 · trend_sma=200 · exit_sma=5 · max_hold=5 · stop=2 ATR',
     exitRule: 'SL = 2 × ATR14 · Thoát khi Close > SMA5 hoặc sau 5 nến D1',
-    gateStatus: 'insufficient',
-    gateBadgeLabel: 'Thu thập FWD1 (D1)',
-    validationLines: [
-      'Khung D1 độc lập · Không trùng giờ vào với H4',
-      'DSR: insufficient (< 100 cụm OOS) · Holdout: Niêm phong',
-    ],
   },
 ];
 
@@ -244,6 +170,8 @@ export function StrategyRegistryPage({
 }: StrategyRegistryPageProps) {
   const [toggles, setToggles] = useState<StrategyEnvToggles>(loadToggles);
   const [liveStats, setLiveStats] = useState<Record<string, BrainStrategyApiItem>>({});
+  const [statsState, setStatsState] = useState<'loading' | 'ok' | 'empty' | 'error'>('loading');
+  const [statsError, setStatsError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -253,10 +181,13 @@ export function StrategyRegistryPage({
           const map: Record<string, BrainStrategyApiItem> = {};
           for (const item of res.strategies) map[item.id] = item;
           setLiveStats(map);
+          setStatsState(res.strategies.length ? 'ok' : 'empty');
         }
       })
-      .catch(() => {
-        // offline fallback keeps registry specs visible
+      .catch((err) => {
+        if (cancelled) return;
+        setStatsState('error');
+        setStatsError(err instanceof Error ? err.message : 'Không tải được thống kê chiến thuật');
       });
     return () => {
       cancelled = true;
@@ -270,6 +201,9 @@ export function StrategyRegistryPage({
       // ignore storage errors
     }
   }, [toggles]);
+
+  const forwardDays = liveStats.donchian_ts_momentum?.forward_days ?? null;
+  const gateConditions = buildGateConditions(forwardDays);
 
   function toggleEnv(strategyId: StrategyId, env: EnvMode) {
     setToggles((prev) => ({
@@ -335,13 +269,9 @@ export function StrategyRegistryPage({
               Cổng Kiểm Chứng Đặt Trước (Khóa bằng version/hash)
             </h2>
             <p className="mt-0.5 text-xs text-text-muted">
-              Không nới ngưỡng sau khi xem kết quả · Đạt cổng vẫn không tự bật Live · Chỉ số mẫu hiện tại là Dữ liệu minh họa
+              Không nới ngưỡng sau khi xem kết quả · Đạt cổng vẫn không tự bật Live · Chỉ số chưa có API hiển thị unavailable
             </p>
           </div>
-          <span className="inline-flex items-center gap-1 rounded border border-warn-border bg-warn-bg px-2 py-0.5 font-mono text-[11px] font-bold text-[var(--warn-text)]">
-            <AlertTriangle size={12} aria-hidden="true" />
-            <span>DỮ LIỆU MINH HỌA</span>
-          </span>
         </div>
 
         {/* Desktop / Tablet Table */}
@@ -356,7 +286,7 @@ export function StrategyRegistryPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
-              {GATE_CONDITIONS.map((cond) => (
+              {gateConditions.map((cond) => (
                 <tr key={cond.id} className="hover:bg-surface-2/60">
                   <td className="px-4 py-3 font-medium text-text-primary">{cond.label}</td>
                   <td className="px-4 py-3 font-mono text-text-secondary">
@@ -385,7 +315,7 @@ export function StrategyRegistryPage({
 
         {/* Mobile Cards */}
         <div className="flex flex-col divide-y divide-border-subtle sm:hidden">
-          {GATE_CONDITIONS.map((cond) => (
+          {gateConditions.map((cond) => (
             <div key={cond.id} className="flex flex-col gap-1.5 p-3.5 text-xs">
               <div className="flex items-start justify-between gap-2">
                 <strong className="font-medium text-text-primary">{cond.label}</strong>
@@ -410,6 +340,17 @@ export function StrategyRegistryPage({
         </div>
       </section>
 
+      {statsState === 'error' && (
+        <div role="alert" className="rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]">
+          Lỗi API /api/brain/strategies: {statsError}
+        </div>
+      )}
+      {statsState === 'empty' && (
+        <div className="rounded-xl border border-border-base bg-surface-2 px-4 py-3 text-xs text-text-muted">
+          API không trả chiến thuật nào.
+        </div>
+      )}
+
       {/* Strategy Plugins Registry */}
       <section
         aria-label="Danh sách plugin chiến thuật"
@@ -419,7 +360,7 @@ export function StrategyRegistryPage({
         <div className="hidden grid-cols-12 gap-3 border-b border-border-base bg-surface-2 px-4 py-2.5 text-[11px] font-semibold text-text-muted lg:grid">
           <div className="col-span-3">Plugin / Version / Config Hash</div>
           <div className="col-span-3">Khung &amp; Quy tắc thoát</div>
-          <div className="col-span-3">Validation (WF / DSR / PBO / Holdout · Minh họa)</div>
+          <div className="col-span-3">Thống kê thật (FWD / PAPER / DEMO / Shadow)</div>
           <div className="col-span-3 text-right">Bật / Tắt Môi trường (Không Live)</div>
         </div>
 
@@ -427,8 +368,8 @@ export function StrategyRegistryPage({
           {REGISTRY_SPECS.map((spec) => {
             const envState = toggles[spec.id];
             const live = liveStats[spec.id];
-            const displayVersion = live ? `v${live.version}` : spec.version;
-            const displayHash = live ? live.config_hash.slice(0, 12) : spec.configHash;
+            const displayVersion = live ? `v${live.version}` : 'unavailable';
+            const displayHash = live ? live.config_hash.slice(0, 12) : 'unavailable';
             const dynamicLines = live
               ? [
                   `FWD runtime: ${live.forward_days.toFixed(1)} ngày · would_block: ${live.would_block_count}`,
@@ -436,7 +377,7 @@ export function StrategyRegistryPage({
                   `DEMO: ${live.demo.trades} lệnh (open ${live.demo.open ?? 0})${live.demo.mean_r !== null ? ` · Mean ${live.demo.mean_r.toFixed(2)}R` : ''}`,
                   `Shadow counterfactual: ${live.shadow_counterfactual.trades} trace${live.shadow_counterfactual.mean_r !== null ? ` · Mean ${live.shadow_counterfactual.mean_r.toFixed(2)}R` : ''}`,
                 ]
-              : spec.validationLines;
+              : [statsState === 'loading' ? 'Đang tải…' : (statsError ?? 'unavailable: API không trả chiến thuật này')];
             return (
               <article
                 key={spec.id}
@@ -451,7 +392,7 @@ export function StrategyRegistryPage({
                     {spec.id} · {displayVersion} · {displayHash}
                   </div>
                   <div className="mt-1 flex flex-wrap gap-1.5">
-                    {(live?.requires ?? spec.requires).map((req) => (
+                    {(live?.requires ?? []).map((req) => (
                       <span
                         key={req}
                         className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-text-secondary"
@@ -475,7 +416,10 @@ export function StrategyRegistryPage({
 
                 {/* Col 3: Validation Gate Badge (Never green if not passed) */}
                 <div className="flex flex-col items-start gap-1.5 text-xs lg:col-span-3">
-                  <GateBadge status={spec.gateStatus} label={spec.gateBadgeLabel} />
+                  <GateBadge
+                    status={live ? 'insufficient' : 'unavailable'}
+                    label={live ? 'Chưa đạt cổng validation' : statsState === 'loading' ? 'Đang tải' : 'unavailable'}
+                  />
                   <div className="flex flex-col gap-0.5 text-[11px] text-text-muted">
                     {dynamicLines.map((line) => (
                       <span key={line}>{line}</span>

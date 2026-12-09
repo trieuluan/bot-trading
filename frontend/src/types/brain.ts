@@ -23,7 +23,6 @@ export interface BrainSensorSnapshot {
 
 export type BrainTimeframe = 'H4' | 'D1';
 
-export type BrainDataMode = 'live' | 'demo_preview';
 
 export type DiagnosticUiState =
   | 'normal'
@@ -37,8 +36,6 @@ export interface StrategyMeta {
   id: StrategyId;
   name: string;
   shortName: string;
-  version: string;
-  configHash: string;
   timeframes: BrainTimeframe[];
   paramsSummary: string;
   requires: string[];
@@ -103,7 +100,6 @@ export interface PairBrainOverview {
   orderRiskPct: number;
   pendingOrderId: number | string | null;
   evaluations: Record<StrategyId, StrategyEvaluation>;
-  isIllustrative: boolean;
 }
 
 export interface UnifiedOrderRow {

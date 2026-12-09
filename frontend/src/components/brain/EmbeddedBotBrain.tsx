@@ -13,6 +13,7 @@ import { useState } from 'react';
 import { EvalStateBadge } from '../chart/EvalStateBadge';
 import {
   STRATEGIES,
+  strategyVersionLabel,
   STRATEGY_ORDER,
   formatPairPrice,
 } from '../../lib/brain-data';
@@ -65,17 +66,12 @@ export function EmbeddedBotBrain({
             Bot Brain · {pair.display}
           </h2>
           <span className="rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--env-demo-fg)]">
-            {meta.id} {meta.version}
+            {meta.id} {strategyVersionLabel(evaluation)}
           </span>
           <EvalStateBadge
             state={evaluation.state}
             label={`state: ${evaluation.state}`}
           />
-          {overview.isIllustrative && (
-            <span className="rounded border border-warn-border bg-warn-bg px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--warn-text)]">
-              DỮ LIỆU MINH HỌA
-            </span>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -257,7 +253,7 @@ export function EmbeddedBotBrain({
                 {evaluation.state === 'ready' ? (
                   <>
                     <strong>
-                      {meta.name} ({meta.configHash}):
+                      {meta.name} ({strategyVersionLabel(evaluation)}):
                     </strong>{' '}
                     Entry {formatPairPrice(evaluation.entry, pair.decimals)} · SL{' '}
                     {formatPairPrice(evaluation.stop, pair.decimals)} · TP{' '}
@@ -269,7 +265,7 @@ export function EmbeddedBotBrain({
                 ) : (
                   <>
                     <strong>
-                      {meta.name} ({meta.configHash}):
+                      {meta.name} ({strategyVersionLabel(evaluation)}):
                     </strong>{' '}
                     {evaluation.summary}
                   </>

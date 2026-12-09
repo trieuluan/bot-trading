@@ -9,14 +9,13 @@ import {
   fetchServerTimeOffset,
 } from '../lib/c7-api';
 import {
-  STRATEGIES,
   buildUnavailablePairOverview,
   formatPairPrice,
-  getAllIllustrativePairs,
+  strategyVersionLabel,
   mapBrainOverviewResponse,
 } from '../lib/brain-data';
 import { UNIFIED_PAIRS, type EnvFilter, type UnifiedPair } from '../lib/shell-config';
-import type { BrainDataMode, PairBrainOverview } from '../types/brain';
+import type { PairBrainOverview } from '../types/brain';
 
 type BrainFilterTab = 'all' | 'ready' | 'futures' | 'forex';
 
@@ -31,16 +30,13 @@ export function BotBrainPage({
   apiConnected,
   onSelectPair,
 }: BotBrainPageProps) {
-  const [dataMode, setDataMode] = useState<BrainDataMode>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('demo') === '1' ? 'demo_preview' : 'live';
-  });
   const [tab, setTab] = useState<BrainFilterTab>('all');
   const [query, setQuery] = useState('');
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [countdown, setCountdown] = useState(() => computeNextCandleClose('H4', 0));
   const [riskAvailable, setRiskAvailable] = useState(false);
   const [livePairs, setLivePairs] = useState<PairBrainOverview[] | null>(null);
+  const [brainError, setBrainError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -68,15 +64,17 @@ export function BotBrainPage({
         if (!cancelled) setRiskAvailable(false);
       });
     const loadBrain = () => {
-      if (dataMode === 'demo_preview') return;
       fetchBrainOverview()
         .then((res) => {
           if (!cancelled && Array.isArray(res.pairs)) {
             setLivePairs(mapBrainOverviewResponse(res.pairs));
+            setBrainError(null);
           }
         })
-        .catch(() => {
-          // keep unavailable fallback if API unreachable
+        .catch((err) => {
+          if (!cancelled) {
+            setBrainError(err instanceof Error ? err.message : 'Không tải được Bot Brain overview');
+          }
         });
     };
     loadBrain();
@@ -85,7 +83,7 @@ export function BotBrainPage({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [dataMode]);
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -95,19 +93,16 @@ export function BotBrainPage({
   }, [serverOffsetMs]);
 
   const allPairs: PairBrainOverview[] = useMemo(() => {
-    if (dataMode === 'demo_preview') {
-      return getAllIllustrativePairs();
-    }
     if (livePairs) {
       return livePairs;
     }
     return UNIFIED_PAIRS.map((p) =>
       buildUnavailablePairOverview(
         p,
-        'API evaluation_trace C7 chưa có bản ghi cho cặp này',
+        brainError ?? 'Đang tải evaluation_trace từ API…',
       ),
     );
-  }, [dataMode, livePairs]);
+  }, [livePairs, brainError]);
 
   const envScoped = useMemo(() => {
     if (envFilter === 'all') return allPairs;
@@ -162,22 +157,6 @@ export function BotBrainPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() =>
-              setDataMode((m) => (m === 'demo_preview' ? 'live' : 'demo_preview'))
-            }
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-md border px-2.5 font-mono text-[11px] font-semibold transition-colors ${
-              dataMode === 'demo_preview'
-                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
-                : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3'
-            }`}
-          >
-            <span>
-              {dataMode === 'demo_preview' ? 'DỮ LIỆU MINH HỌA' : 'Dữ liệu C7 thực'}
-            </span>
-          </button>
-
           <span className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-border-base bg-surface-1 px-3 font-mono text-xs text-text-secondary tabular-nums">
             <Clock size={13} className="text-text-muted" aria-hidden="true" />
             <span>
@@ -186,6 +165,12 @@ export function BotBrainPage({
           </span>
         </div>
       </div>
+
+      {brainError && (
+        <div role="alert" className="rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]">
+          Lỗi API Bot Brain: {brainError}
+        </div>
+      )}
 
       {/* 4 KPI cards */}
       <section aria-label="Tổng quan trạng thái 21 cặp" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -227,8 +212,8 @@ export function BotBrainPage({
             const sampleRiskUsed = envScoped.find((p) => p.riskUsedPct !== null)?.riskUsedPct ?? null;
             const sampleCap = envScoped[0]?.riskCapPct ?? 4.0;
             const sampleOrder = envScoped[0]?.orderRiskPct ?? 0.5;
-            const showValue = dataMode === 'demo_preview' || (riskAvailable && sampleRiskUsed !== null);
-            const used = sampleRiskUsed ?? (dataMode === 'demo_preview' ? 1.5 : null);
+            const showValue = riskAvailable && sampleRiskUsed !== null;
+            const used = sampleRiskUsed;
             return (
               <>
                 <div className="mt-1.5 font-mono text-2xl font-bold text-text-primary tabular-nums">
@@ -317,7 +302,7 @@ export function BotBrainPage({
               </tr>
             ) : (
               filtered.map((item) => {
-                const strat = STRATEGIES[item.primaryStrategyId];
+                const verLabel = strategyVersionLabel(item.evaluations[item.primaryStrategyId]);
                 return (
                   <tr
                     key={item.pair.symbol}
@@ -339,7 +324,7 @@ export function BotBrainPage({
                       <EvalStateBadge state={item.evalState} label={item.signalLabel} />
                     </td>
                     <td className="px-3 py-3 font-mono text-[11px] text-text-secondary">
-                      {strat.id} {strat.version}
+                      {item.primaryStrategyId} {verLabel}
                     </td>
                     <td className="max-w-md px-3 py-3 text-xs leading-relaxed text-text-secondary">
                       {item.summaryText}
@@ -363,7 +348,7 @@ export function BotBrainPage({
           </div>
         ) : (
           filtered.map((item) => {
-            const strat = STRATEGIES[item.primaryStrategyId];
+            const verLabel = strategyVersionLabel(item.evaluations[item.primaryStrategyId]);
             return (
               <button
                 key={item.pair.symbol}
@@ -382,7 +367,7 @@ export function BotBrainPage({
                   <EvalStateBadge state={item.evalState} />
                 </div>
                 <div className="font-mono text-[11px] text-text-muted">
-                  {strat.id} {strat.version} · {formatPairPrice(item.price, item.pair.decimals)}
+                  {item.primaryStrategyId} {verLabel} · {formatPairPrice(item.price, item.pair.decimals)}
                 </div>
                 <p className="text-xs leading-relaxed text-text-secondary">
                   {item.summaryText}

@@ -62,7 +62,7 @@ export function GlobalTopbar({
         >
           <Search size={15} className="shrink-0" aria-hidden="true" />
           <span className="flex-1 truncate">
-            {pair.display} · Tìm 21 cặp…
+            <span className="hidden sm:inline">{pair.display} · </span>Tìm 21 cặp…
           </span>
           <kbd className="hidden rounded border border-border-base bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary sm:inline-block">
             ⌘K
