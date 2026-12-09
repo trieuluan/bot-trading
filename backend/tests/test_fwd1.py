@@ -25,7 +25,7 @@ def tgt(**kw):
     close = 40 * H4
     args = dict(venue="mexc", account="a", symbol="BTC_USDT", strategy="donchian_ts_momentum", mode="paper",
                 broker=Broker(), candles=lambda tf, c: bars(), quote=lambda: {"bid": 103, "ask": 103.1, "time": close + 10},
-                equity=lambda: (10000, close, "s"), size=0.0, timeframes=(H4,))
+                equity=lambda: (10000, close, "s"), size=0.0, timeframes=(H4,), min_bars=0)
     args.update(kw)
     t = w.Target(args.pop("venue"), args.pop("account"), args.pop("symbol"), args.pop("strategy"), args.pop("mode"),
                  args.pop("broker"), args.pop("candles"), args.pop("quote"), args.pop("equity"), args.pop("size"), **args)
