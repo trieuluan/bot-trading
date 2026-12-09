@@ -1,0 +1,134 @@
+{
+  "costs": {
+    "commission": "api/owner_declared via fx1_cost_collect.load_cost_table",
+    "slippage": "assumed; stress 0/1/2 bps/side",
+    "spread": "real bid/ask candles",
+    "swap": "not charged (0), flat < 12 H4 bars but may cross rollover: disclosed",
+    "waterfall": [
+      "gross",
+      "after_spread",
+      "after_commission",
+      "after_swap",
+      "after_slippage"
+    ]
+  },
+  "criteria": {
+    "1_gross": "gross mean R > 0 and day-cluster t >= 2 on >= 100 clusters (fewer => underpowered, not pass)",
+    "2_net": "net mean R > 0 with cost-complete costs + 2 bps slippage",
+    "3_gate": {
+      "dsr_N": 941,
+      "dsr_min": 0.9,
+      "max_dd_pct": 20,
+      "pbo_max": 0.2
+    },
+    "4_robust": ">= 60% of calendar years positive; no single pair > 50% of PnL",
+    "interpretation": "gross>0 & net<0 => edge < cost; gross<=0 => no edge; fail is final, no waiver",
+    "pre_stated": "DSR>=0.90 at N=941 is expected to be near-unreachable; fail stands"
+  },
+  "data": {
+    "cutoff_epoch": 1768694400,
+    "evaluation": "fixed rules, per calendar year; no parameter selection",
+    "search_window": "time < 1768694400 (2026-01-18Z) only; holdout consumed, never read or used to decide",
+    "source": "$RESEARCH_DATA_DIR/exness-public.sqlite (H4 11 pairs), bid+ask",
+    "validation": "paper forward >= 90 days from lock date (180 recommended)"
+  },
+  "hypotheses": {
+    "A_kangaroo_zone": "one-sided long tail at zone; open+close in outer third, inside prior range, tail beyond prior 2 bars, prior bar <= 2 ATR",
+    "B_big_shadow_zone": "bar engulfs prior range, range > max of prior 5, close in outer 25%, extreme inside zone",
+    "C_last_kiss": "close beyond zone edge by >= 0.2 ATR, then within 12 bars a bar touches the edge (+/-0.1 ATR) and closes on the break side",
+    "D_last_kiss_d1": "C restricted to direction of D1 trend (close>SMA50 and SMA50>SMA50 10d ago). Chosen by mechanism (continuation pattern), not by results.",
+    "cost_filter": "enter only if (entry-bar spread + round-turn commission)/R < 10%",
+    "entry": "stop order beyond signal-candle extreme, valid for the next H4 bar only; gap fills at the open",
+    "mechanism": "stop/take-profit orders cluster near price levels (Osler 2003) => reaction at zones; stop at the signal-candle extreme makes R larger than FX1 so costs/R are smaller",
+    "stop": "signal-candle extreme +/- 0.1*ATR14; R=|entry-stop| measured; skip R<0.5 or >3 ATR14",
+    "target": "nearest opposite zone edge (inset 0.1 ATR14); skip if <1R; fallback 2R only when no opposite zone in 200 bars; time exit 12 H4 bars; stop checked before target (also on the entry bar)",
+    "zone": "fractal swing N=5 (confirmed after the 5th right bar closes), zone = level +/- 0.25*ATR14, valid 200 H4 bars; DEVIATES from the book (hand-drawn zones, >=2 touches)"
+  },
+  "labels": [
+    "exploratory",
+    "paper_only"
+  ],
+  "live": false,
+  "n_trials_fx2": 4,
+  "name": "FX2",
+  "params": {
+    "atr_n": 14,
+    "break_atr": 0.2,
+    "cost_filter_x": 0.1,
+    "fallback_R": 2.0,
+    "fractal_n": 5,
+    "kiss_touch_atr": 0.1,
+    "kiss_window": 12,
+    "max_hold_bars": 12,
+    "min_rr": 1.0,
+    "r_max_atr": 3.0,
+    "r_min_atr": 0.5,
+    "roo_third": 0.3333333333333333,
+    "shadow_close_frac": 0.25,
+    "shadow_lookback": 5,
+    "stop_atr": 0.1,
+    "tail_prior_atr": 2.0,
+    "tp_inset_atr": 0.1,
+    "trend_lag_days": 10,
+    "trend_sma": 50,
+    "zone_atr": 0.25,
+    "zone_life": 200
+  },
+  "plan": "plan.md (owner-approved; Naked Forex zone patterns on H4; N=941)",
+  "resources": "single core, <= ~0.8 GB, sequential per pair, read-only sqlite",
+  "touches_execution": false,
+  "trial_count": {
+    "N": 941,
+    "fx2": 4,
+    "method": "EDGE1 708 + EDGE2 10 + EDGE3 6 + PORT1/PORT2 204 + FX1 9 = 937 (FX1 included) + FX2 4 = 941; hand count, trials correlated, selection bias NOT corrected",
+    "prior": {
+      "EDGE1": 708,
+      "EDGE2": 10,
+      "EDGE3": 6,
+      "FX1": 9,
+      "PORT1_PORT2": 204
+    },
+    "prior_total": 937
+  },
+  "trial_log_prelock_hash": "d0e6ecb4dad06093de5d68482f086cd27382e6360153eaae1c341be9e7603071",
+  "trial_set_sha256": "4c19408ab5784933d6e4367c53a232f80ff18926efafad72b8ad19507fa9505c",
+  "trials": [
+    {
+      "d1": false,
+      "family": "FX2_naked_forex",
+      "id": "A_kangaroo_zone",
+      "kind": "kangaroo",
+      "symbols": "all11",
+      "tf": "H4"
+    },
+    {
+      "d1": false,
+      "family": "FX2_naked_forex",
+      "id": "B_big_shadow_zone",
+      "kind": "big_shadow",
+      "symbols": "all11",
+      "tf": "H4"
+    },
+    {
+      "d1": false,
+      "family": "FX2_naked_forex",
+      "id": "C_last_kiss",
+      "kind": "last_kiss",
+      "symbols": "all11",
+      "tf": "H4"
+    },
+    {
+      "d1": true,
+      "family": "FX2_naked_forex",
+      "id": "D_last_kiss_d1",
+      "kind": "last_kiss",
+      "symbols": "all11",
+      "tf": "H4"
+    }
+  ],
+  "unverified_vs_book": [
+    "Big Shadow range threshold",
+    "Last Kiss stop rule (secondary sources conflict)",
+    "zone definition"
+  ]
+}
