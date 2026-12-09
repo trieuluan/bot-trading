@@ -1,0 +1,173 @@
+{
+  "code_lock": "strategy/backtest code not written yet; its git hash is recorded in manifest A before first run and must postdate this file",
+  "costs": {
+    "commission": "demo_api per-lot (2.5-3.5 USD/lot/side) via fx1_cost_collect.load_cost_table",
+    "report": "gross PnL by pair and by plugin before costs, commission reported separately",
+    "slippage": "assumed; stress 0/1/2 bps per side",
+    "spread": "real bid/ask candles",
+    "swap": "demo_api snapshot constant",
+    "waterfall": [
+      "gross",
+      "after_spread",
+      "after_commission",
+      "after_swap",
+      "after_slippage"
+    ]
+  },
+  "criteria": {
+    "1_gross": "gross mean R > 0 and day/currency-cluster t >= 2 on >= 100 independent clusters (only criterion applied to H3)",
+    "2_net": "net mean R > 0 with cost-complete (api/owner_declared) costs + 2 bps slippage",
+    "3_gate": {
+      "dsr_N": 937,
+      "dsr_min": 0.9,
+      "max_dd_pct": 20,
+      "pbo_max": 0.2
+    },
+    "4_robust": ">= 60% of calendar years positive; no single pair > 50% of PnL",
+    "interpretation": "gross>0 & net<0 => edge < cost; gross<=0 => no edge; fail is final, no waiver",
+    "pre_stated": "DSR>=0.90 at N=937 is expected to be near-unreachable; fail stands"
+  },
+  "data": {
+    "cutoff_epoch": 1768694400,
+    "evaluation": "anchored walk-forward by calendar year, fixed rules, no parameter selection by year",
+    "search_window": "time < 1768694400 (2026-01-18Z) only; holdout >= cutoff consumed, never read or used to decide",
+    "source": "$RESEARCH_DATA_DIR/exness-public.sqlite (H4 11 pairs, M15 11 pairs), bid+ask",
+    "validation": "paper forward >= 90 days from lock date (180 recommended)"
+  },
+  "hypotheses": {
+    "H1_asia_london_breakout": {
+      "entry": "M15 close beyond range within entry_window_hours after 08:00 London",
+      "exit": "target_R or 16:00 London, whichever first; one trade per pair per day",
+      "mechanism": "Thin Asian liquidity builds a range; London open brings real order flow, breakouts continue only if range >> spread.",
+      "range": "M15 high/low from 09:00 Asia/Tokyo to 08:00 Europe/London same day (DST-aware ZoneInfo, no hardcoded UTC)",
+      "stop": "opposite range boundary; R=|entry-stop| measured; skip if range < 3x median spread of that hour (A1 table) or > 2.5*ATR14(H1)"
+    },
+    "H2_asia_range_mean_reversion": {
+      "entry": "fade touch of Bollinger(20, band_sd) on M15 between Tokyo 09:00 and London 08:00; exclude 21:00-23:00 UTC rollover",
+      "exit": "forced flat before London 08:00",
+      "mechanism": "Thin Asian-session flow lacks direction; price reverts to the mean inside the range unless spread eats the amplitude.",
+      "stop": "stop_sd * SD(20) beyond entry (R measured)",
+      "target": "middle band"
+    },
+    "H3_swap_carry_gross_only": {
+      "label": "gross only, swap net chưa đáng tin (swap_snapshot_constant, units_unverified)",
+      "mechanism": "Swap proxies rate differential; long high-yield/short low-yield basket earns carry with crash risk.",
+      "rules": "H4, weekly rebalance, top-k long / bottom-k short by swap net of spread, vol-scaled, stop 3*ATR14(D1), report net USD delta",
+      "scope": "only criterion 1 (gross) evaluated; no net conclusion, no paper promotion on net"
+    }
+  },
+  "labels": [
+    "exploratory",
+    "paper_only"
+  ],
+  "live": false,
+  "n_trials_fx1": 9,
+  "name": "FX1",
+  "plan": "plan.md (owner-approved 2026-12-09; N=937, H3 gross only, raw-spread demo)",
+  "resources": "single core, <= ~0.8 GB, sequential per pair, read-only sqlite",
+  "touches_execution": false,
+  "trial_count": {
+    "N": 937,
+    "fx1": 9,
+    "method": "EDGE1 708 + EDGE2 10 + EDGE3 6 + PORT1/PORT2 204 + FX1 9 = 937; hand count, some trials correlated, conservative approximation; selection bias NOT corrected",
+    "prior": {
+      "EDGE1": 708,
+      "EDGE2": 10,
+      "EDGE3": 6,
+      "PORT1_PORT2": 204
+    },
+    "prior_total": 928
+  },
+  "trial_log_prelock_hash": "b502ce69192622b8ecd39c9b9cdd93bf8548b234cfd04f9030db820a61b5534e",
+  "trial_set_sha256": "a6118b5d215ed717a84773664e659b50cc3371d4ba82e97f213fd55cf1581695",
+  "trials": [
+    {
+      "family": "H1_asia_london_breakout",
+      "id": "H1_w2_t1.5",
+      "params": {
+        "entry_window_hours": 2,
+        "target_R": 1.5
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H1_asia_london_breakout",
+      "id": "H1_w2_t2.0",
+      "params": {
+        "entry_window_hours": 2,
+        "target_R": 2.0
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H1_asia_london_breakout",
+      "id": "H1_w3_t1.5",
+      "params": {
+        "entry_window_hours": 3,
+        "target_R": 1.5
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H1_asia_london_breakout",
+      "id": "H1_w3_t2.0",
+      "params": {
+        "entry_window_hours": 3,
+        "target_R": 2.0
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H2_asia_range_mean_reversion",
+      "id": "H2_b2.0_s1.0",
+      "params": {
+        "band_sd": 2.0,
+        "stop_sd": 1.0
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H2_asia_range_mean_reversion",
+      "id": "H2_b2.0_s1.5",
+      "params": {
+        "band_sd": 2.0,
+        "stop_sd": 1.5
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H2_asia_range_mean_reversion",
+      "id": "H2_b2.5_s1.0",
+      "params": {
+        "band_sd": 2.5,
+        "stop_sd": 1.0
+      },
+      "symbols": "all11",
+      "tf": "M15"
+    },
+    {
+      "family": "H3_swap_carry_gross_only",
+      "id": "H3_k3",
+      "params": {
+        "k": 3
+      },
+      "symbols": "all11",
+      "tf": "H4"
+    },
+    {
+      "family": "H3_swap_carry_gross_only",
+      "id": "H3_k2",
+      "params": {
+        "k": 2
+      },
+      "symbols": "all11",
+      "tf": "H4"
+    }
+  ]
+}
