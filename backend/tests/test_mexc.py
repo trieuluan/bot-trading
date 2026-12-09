@@ -193,3 +193,30 @@ def test_ticker_funding_rate_and_next_settlement():
     client = adapter(handler)
     assert client.ticker()["fundingRate"] == 0.000095
     assert client.funding_next() == (now + 3_600_000) // 1000
+
+def test_backfill_older_is_bounded_idempotent_and_swallows_errors():
+    from backend.app import feed
+    now = BASE + 100 * 86400
+    target = (now - feed.BACKFILL_DAYS * 86400) // 86400 * 86400
+    with Session.begin() as session:
+        session.query(MarketCandle).delete()
+        feed.save_candles(session, [candle(i) for i in range(2)])
+    oldest = candle(0).time
+    calls = []
+
+    class Feed:
+        def history(self, start, end, _now):
+            calls.append((start, end))
+            return [candle(0)]  # overlap with cached bar: merge must not duplicate
+
+    feed.backfill_older(Feed(), now)
+    feed.backfill_older(Feed(), now)
+    assert calls[0] == (max(target, oldest - feed.BACKFILL_CHUNK * 900), oldest)
+    with Session() as session:
+        assert session.query(MarketCandle).filter(MarketCandle.source == SOURCE).count() == 2
+
+    class Down:
+        def history(self, *_):
+            raise MarketDataError("offline")
+
+    feed.backfill_older(Down(), now)  # must not raise

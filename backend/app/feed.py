@@ -1,13 +1,40 @@
 """Persist closed market bars and recover missed bars using REST polling."""
 
+import logging
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from .db import BotState, Event, MarketCandle, MarketState, Session, utcnow
 from .futures_symbols import market_symbol, state_id
 from .market import Candle
 from .mexc import INTERVAL_SECONDS, SOURCE, TIMEFRAME, MarketDataError, MexcFuturesAdapter
+
+# Deepest strategy need: rsi2_mean_reversion trend_sma=200 D1 bars; ema_pullback needs 201 H4 (~34d), bb_squeeze 121 H4.
+# +10d margin; start on a UTC day boundary so the first D1 bucket is complete.
+BACKFILL_DAYS = 210
+BACKFILL_CHUNK = 2_000  # one history() page; keeps merge count/tick small so heartbeat is not delayed
+
+def backfill_older(client, now: int) -> None:
+    """One bounded chunk of 15m history older than the oldest cached bar. Idempotent (merge); never raises."""
+    target = (now - BACKFILL_DAYS * 86400) // 86400 * 86400
+    try:
+        with Session() as session:
+            oldest = session.scalar(
+                select(func.min(MarketCandle.time)).where(
+                    MarketCandle.source == SOURCE,
+                    MarketCandle.symbol == market_symbol(),
+                    MarketCandle.timeframe == TIMEFRAME,
+                )
+            )
+        if oldest is None or oldest <= target:
+            return
+        start = max(target, oldest - BACKFILL_CHUNK * INTERVAL_SECONDS)
+        candles = client.history(start, oldest, now)
+        with Session.begin() as session:
+            save_candles(session, candles)
+    except Exception:  # ponytail: transient errors only delay backfill; retried next tick
+        logging.getLogger(__name__).warning("backfill skipped for %s", market_symbol(), exc_info=True)
 
 
 def load_candles(
@@ -91,6 +118,7 @@ def sync_market(adapter: MexcFuturesAdapter | None = None) -> None:
             market.last_sync = utcnow()
             market.error = None
             market.retry_at = None
+        backfill_older(client, now)
     except MarketDataError as exc:
         with Session.begin() as session:
             market = session.scalar(
