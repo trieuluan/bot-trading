@@ -173,7 +173,6 @@ def test_freshness_uses_source_time_not_reconnect_time(monkeypatch):
 def test_signed_read_only_stream_ignores_older_tick_and_stops_on_error(monkeypatch):
     sent = []
     client_closed = []
-    paper_quotes = []
 
     class Client:
         def close(self):
@@ -218,58 +217,13 @@ def test_signed_read_only_stream_ignores_older_tick_and_stops_on_error(monkeypat
         exness_quotes, "stream_config", lambda api: (5, '{"subscribe":{"event":"ticks"}}')
     )
     monkeypatch.setattr(exness_quotes, "connect", connect)
-    monkeypatch.setattr(exness_quotes, "sync_paper_quote", lambda quote, gap: paper_quotes.append((quote, gap)))
     monkeypatch.setattr(exness_quotes.time, "time", lambda: NOW)
     stream = QuoteStream()
     asyncio.run(stream.run())
     assert stream.quote["bid"] == 4000.5
     assert stream.status == "rejected"
     assert len(sent) == 1
-    assert len(paper_quotes) == 1
-    assert paper_quotes[0][0]["bid"] == 4000.5
-    assert paper_quotes[0][1] is True
     assert client_closed == [True]
-
-def test_paper_write_failure_keeps_chart_live_and_marks_gap(monkeypatch):
-    calls = []
-
-    class API:
-        api_key = "test-key"
-        key = load_private_key("00" * 32)
-        account_id = "123"
-        base_url = "https://test.exness.com"
-        client = type("Client", (), {"close": lambda self: None})()
-
-    class Socket:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def send(self, message):
-            pass
-
-        async def __aiter__(self):
-            for second in range(3):
-                yield json.dumps(tick(timestamp=f"2026-10-14T00:00:0{second}Z"))
-            yield json.dumps({"error": {"code": "FORBIDDEN"}})
-
-    def paper_quote(quote, gap):
-        calls.append(gap)
-        if len(calls) == 1:
-            raise RuntimeError("DB unavailable")
-
-    monkeypatch.setattr(exness_quotes.ExnessReadOnly, "from_env", lambda: API())
-    monkeypatch.setattr(exness_quotes, "stream_config", lambda api: (5, "{}"))
-    monkeypatch.setattr(exness_quotes, "connect", lambda *args, **kwargs: Socket())
-    monkeypatch.setattr(exness_quotes, "sync_paper_quote", paper_quote)
-    monkeypatch.setattr(exness_quotes.time, "time", lambda: NOW + 3)
-    stream = QuoteStream()
-    asyncio.run(stream.run())
-    assert calls == [True, True, False]
-    assert stream.quote["time"] == NOW + 2
-    assert stream.status == "rejected"
 
 
 def test_start_disabled_and_stop_cleanly(monkeypatch):
@@ -371,7 +325,6 @@ def test_rate_limit_recovers_to_ticks_after_retry_after(monkeypatch, phase):
     monkeypatch.setattr(exness_quotes.ExnessReadOnly, "from_env", lambda: API())
     monkeypatch.setattr(exness_quotes, "stream_config", configure)
     monkeypatch.setattr(exness_quotes, "connect", connect)
-    monkeypatch.setattr(exness_quotes, "sync_paper_quote", lambda *args: None)
     monkeypatch.setattr(exness_quotes.asyncio, "sleep", sleep)
     monkeypatch.setattr(exness_quotes.time, "time", lambda: NOW)
     asyncio.run(stream.run())

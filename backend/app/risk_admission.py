@@ -125,7 +125,7 @@ def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
                 row_legs = currency_legs(row.symbol)
                 if row_legs is None:
                     raise AdmissionRejected("unknown currency symbol")
-                count += any(c == ccy and l * (1 if row.side == "long" else -1) == leg * sign for c, l in row_legs)
+                count += any(c == ccy and leg_sign * (1 if row.side == "long" else -1) == leg * sign for c, leg_sign in row_legs)
             if count > beta_limit:
                 raise AdmissionRejected("currency direction limit")
     elif cluster != "btc_beta":

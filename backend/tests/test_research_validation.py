@@ -404,7 +404,8 @@ def _good(days):
 def test_early_live_milestones():
     spec = GateSpec()
     locked = spec_hash(spec)
-    v = lambda r: evaluate_gate(spec=spec, locked_hash=locked, results=r)
+    def v(r):
+        return evaluate_gate(spec=spec, locked_hash=locked, results=r)
     a = v(_good(29))
     assert not a["early_live_eligible"] and not a["full_pass"] and a["overall"] == "not_pass"
     b = v(_good(30))

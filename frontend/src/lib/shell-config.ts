@@ -24,7 +24,7 @@ export interface UnifiedPair {
   decimals: number;
 }
 
-/** 21 cặp hợp nhất: 10 MEXC Crypto Futures (PAPER) + 11 Exness Forex (DEMO / SHADOW). */
+/** 21 cặp hợp nhất: 10 MEXC Crypto Futures (PAPER) + 11 Exness Forex (DEMO). */
 export const UNIFIED_PAIRS: UnifiedPair[] = [
   { symbol: 'NEAR_USDT', display: 'NEAR/USDT', market: 'futures', venue: 'MEXC', env: 'paper', envLabel: 'PAPER', decimals: 3 },
   { symbol: 'BTC_USDT', display: 'BTC/USDT', market: 'futures', venue: 'MEXC', env: 'paper', envLabel: 'PAPER', decimals: 1 },
@@ -38,15 +38,15 @@ export const UNIFIED_PAIRS: UnifiedPair[] = [
   { symbol: 'LINK_USDT', display: 'LINK/USDT', market: 'futures', venue: 'MEXC', env: 'paper', envLabel: 'PAPER', decimals: 3 },
   { symbol: 'EURUSD', display: 'EUR/USD', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
   { symbol: 'USDCHF', display: 'USD/CHF', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
-  { symbol: 'XAUUSD', display: 'XAU/USD', market: 'forex', venue: 'Exness', env: 'shadow', envLabel: 'SHADOW', decimals: 3 },
+  { symbol: 'XAUUSD', display: 'XAU/USD', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 3 },
   { symbol: 'GBPUSD', display: 'GBP/USD', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
   { symbol: 'USDJPY', display: 'USD/JPY', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 3 },
   { symbol: 'AUDUSD', display: 'AUD/USD', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
-  { symbol: 'NZDUSD', display: 'NZD/USD', market: 'forex', venue: 'Exness', env: 'shadow', envLabel: 'SHADOW', decimals: 5 },
+  { symbol: 'NZDUSD', display: 'NZD/USD', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
   { symbol: 'USDCAD', display: 'USD/CAD', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
   { symbol: 'EURJPY', display: 'EUR/JPY', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 3 },
   { symbol: 'GBPJPY', display: 'GBP/JPY', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 3 },
-  { symbol: 'EURGBP', display: 'EUR/GBP', market: 'forex', venue: 'Exness', env: 'shadow', envLabel: 'SHADOW', decimals: 5 },
+  { symbol: 'EURGBP', display: 'EUR/GBP', market: 'forex', venue: 'Exness', env: 'demo', envLabel: 'DEMO', decimals: 5 },
 ];
 
 export interface NavGroupItem {

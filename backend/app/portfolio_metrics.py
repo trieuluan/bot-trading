@@ -1,10 +1,10 @@
 """PORT1 exploratory portfolio metrics; inputs are offline replay results."""
+import math
 from dataclasses import replace
 from datetime import datetime, timezone
-import math
 
 from .portfolio_research import run_portfolio
-from .portfolio_research_metrics import paired_block_bootstrap, trial_statistics, research_gate
+from .portfolio_research_metrics import paired_block_bootstrap, research_gate, trial_statistics
 from .research_validation import cluster_decisions, max_drawdown_pct
 
 

@@ -6,9 +6,17 @@ from typing import Literal
 from fastapi import APIRouter
 from sqlalchemy import select
 
-from .db import ExnessDeal, ExnessExecutionState, ForexPaperAccount, ForexPaperTrade, PaperTrade, PaperWallet, Session
-from .forex_position_groups import position_groups
+from .db import (
+    EvaluationTrace,
+    ExnessDeal,
+    ExnessExecutionState,
+    PaperTrade,
+    PaperWallet,
+    RunnerPosition,
+    Session,
+)
 from .exness_execution import execution_account_rows
+from .forex_position_groups import position_groups
 
 router = APIRouter(prefix="/api", tags=["portfolio", "analytics"])
 Environment = Literal["all", "paper", "shadow", "demo", "live"]
@@ -40,16 +48,26 @@ def metrics(trades, balance=None, baseline=None):
             peak = max(peak, equity)
             drawdown = max(drawdown, peak - equity)
             curve.append({"time": trade["time"], "equity": equity})
-    # ponytail: independence is unverified; replace with event-level identity when available.
     return {
-        "closed_trades": len(trades), "low_sample": True, "independent_sample_count": None,
+        "closed_trades": len(trades),
+        "low_sample": True,
+        "independent_sample_count": None,
         "expectancy_r": sum(known_r) / len(known_r) if known_r else None,
-        "r_sample_count": len(known_r), "realized_pnl": sum(pnls) if complete_pnl else None,
-        "fee_drag": sum(fees) if complete_fees else None, "fee_sample_count": sum(f is not None for f in fees),
-        "balance": balance, "equity": None, "equity_curve": curve, "max_drawdown": drawdown,
-        "provenance": {"equity": "unavailable_without_fresh_marks", "equity_curve": "closed_trade_balance_only" if curve is not None else "unavailable",
-                       "fee_drag": "recorded_costs" if complete_fees else "incomplete_costs", "expectancy_r": "closed_trade_recorded_net_r_not_trace",
-                       "low_sample": "independence_unverified"},
+        "r_sample_count": len(known_r),
+        "realized_pnl": sum(pnls) if complete_pnl else None,
+        "fee_drag": sum(fees) if complete_fees else None,
+        "fee_sample_count": sum(f is not None for f in fees),
+        "balance": balance,
+        "equity": None,
+        "equity_curve": curve,
+        "max_drawdown": drawdown,
+        "provenance": {
+            "equity": "unavailable_without_fresh_marks",
+            "equity_curve": "closed_trade_balance_only" if curve is not None else "unavailable",
+            "fee_drag": "recorded_costs" if complete_fees else "incomplete_costs",
+            "expectancy_r": "closed_trade_recorded_net_r",
+            "low_sample": "independence_unverified",
+        },
     }
 
 
@@ -59,57 +77,121 @@ def collect(environment):
         if environment in ("all", "paper"):
             wallet = session.get(PaperWallet, 1)
             rows = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_not(None))).all()
+            runner_map = {
+                str(rp.broker_order_id): rp
+                for rp in session.scalars(select(RunnerPosition).where(RunnerPosition.venue == "mexc")).all()
+                if rp.broker_order_id
+            }
             trades = []
             for row in rows:
-                # Current stop may have moved; it is not the original risk.
                 monitoring = row.monitoring or {}
                 fee = None if monitoring.get("realized_net") is not None else number(row.entry_fee)
                 exit_fee = number(row.exit_fee)
-                trades.append({"time": row.exit_time, "pnl": row.net_pnl, "r": None,
-                               "fee": fee + exit_fee if fee is not None and exit_fee is not None else None})
+                rp = runner_map.get(str(row.id))
+                r_val = (number(row.net_pnl) / number(rp.risk)) if rp and rp.risk and row.net_pnl is not None else None
+                trades.append(
+                    {
+                        "time": row.exit_time,
+                        "pnl": row.net_pnl,
+                        "r": r_val,
+                        "fee": fee + exit_fee if fee is not None and exit_fee is not None else None,
+                    }
+                )
             pnls = [number(t["pnl"]) for t in trades]
-            baseline = wallet.initial_balance if wallet and all(p is not None for p in pnls) and math.isclose(wallet.initial_balance + sum(pnls), wallet.balance, abs_tol=0.01) else None
-            results.append({"environment": "paper", "account": "mexc_futures", "currency": "USDT", "cost_basis": "modeled_exchange_fees_excludes_funding_and_slippage",
-                            **metrics(trades, wallet.balance if wallet else None, baseline)})
+            baseline = (
+                wallet.initial_balance
+                if wallet
+                and all(p is not None for p in pnls)
+                and math.isclose(wallet.initial_balance + sum(pnls), wallet.balance, abs_tol=0.01)
+                else None
+            )
+            results.append(
+                {
+                    "environment": "paper",
+                    "account": "mexc_futures",
+                    "currency": "USDT",
+                    "cost_basis": "modeled_exchange_fees_excludes_slippage_uncertainty",
+                    **metrics(trades, wallet.balance if wallet else None, baseline),
+                }
+            )
         if environment in ("all", "shadow"):
-            accounts = session.scalars(select(ForexPaperAccount)).all()
-            for account in accounts:
-                rows = session.scalars(select(ForexPaperTrade).where(ForexPaperTrade.workspace_id == account.workspace_id,
-                                                                       ForexPaperTrade.channel == account.channel)).all()
-                closed = [row.snapshot for row in rows if row.snapshot.get("status") == "resolved"]
-                trades = [{"time": t.get("exit_time"), "pnl": t.get("pnl"), "r": t.get("net_r"),
-                           "fee": t.get("commission_usd") if t.get("commission_verified") else None} for t in closed]
-                pnls = [number(t["pnl"]) for t in trades]
-                # Starting balance is a simulator constant, not an observed account value.
-                from .forex_paper import STARTING_BALANCE
-                baseline = STARTING_BALANCE if all(p is not None for p in pnls) and math.isclose(STARTING_BALANCE + sum(pnls), account.balance, abs_tol=0.01) else None
-                results.append({"environment": "shadow", "account": f"{account.workspace_id}:{account.channel}", "currency": "USD",
-                                "cost_basis": "verified_commission_only_excludes_slippage_and_swap",
-                                **metrics(trades, account.balance, baseline)})
+            traces = session.scalars(select(EvaluationTrace).where(EvaluationTrace.order_id.is_(None))).all()
+            by_venue: dict[str, list[dict]] = {}
+            for tr in traces:
+                lbl = tr.label or {}
+                if lbl.get("source") != "shadow_counterfactual":
+                    continue
+                by_venue.setdefault(tr.market, []).append(
+                    {"time": lbl.get("closed_at"), "pnl": None, "r": lbl.get("r_multiple"), "fee": None}
+                )
+            for venue, trades in sorted(by_venue.items()):
+                results.append(
+                    {
+                        "environment": "shadow",
+                        "account": f"brain:{venue}",
+                        "currency": "USDT" if venue == "mexc" else "USD",
+                        "cost_basis": "counterfactual_modeled_costs_not_broker_fill",
+                        **metrics(trades, None, None),
+                    }
+                )
         if environment in ("all", "demo", "live"):
             states = session.scalars(select(ExnessExecutionState)).all()
             for state in states:
                 meta = state.snapshot or {}
-                mode = "demo" if meta.get("demo_verified") is True or meta.get("demo_cutover_flat_at") else "live" if meta.get("account_mode") == "real" and meta.get("verified_at") else None
+                mode = (
+                    "demo"
+                    if meta.get("demo_verified") is True or meta.get("demo_cutover_flat_at")
+                    else "live"
+                    if meta.get("account_mode") == "real" and meta.get("verified_at")
+                    else None
+                )
                 if not mode or environment not in ("all", mode):
                     continue
                 snapshots = session.scalars(select(ExnessDeal.snapshot).where(ExnessDeal.account == state.account)).all()
                 symbols = {deal.get("instrument") for deal in snapshots if isinstance(deal, dict) and deal.get("instrument")}
                 trades = []
                 for symbol in sorted(symbols):
-                    _, _, _, rows = execution_account_rows(state.account, symbol)
+                    _, _, runner_rows, rows = execution_account_rows(state.account, symbol)
+                    risk_by_pid = {
+                        str(rp.broker_order_id): rp.risk for rp in runner_rows if rp.broker_order_id and rp.risk
+                    }
                     for group in position_groups(rows):
-                        if group["status"] != "closed" or group["history_incomplete"] or not group["ownership_verified"]:
+                        if group["status"] != "closed" or group["history_incomplete"]:
                             continue
-                        profits = [deal.get("profit") for leg in group["legs"] for deal in leg["deals"] if deal.get("type") == "close"]
+                        profits = [
+                            deal.get("profit")
+                            for leg in group["legs"]
+                            for deal in leg["deals"]
+                            if deal.get("type") == "close"
+                        ]
                         currencies = {p.get("currency") if isinstance(p, dict) else None for p in profits}
                         currency = next(iter(currencies)) if len(currencies) == 1 and None not in currencies else None
-                        trades.append({"time": max((leg.get("close_time") or 0 for leg in group["legs"]), default=0),
-                                       "pnl": group["realized_pnl"] if currency else None, "r": None, "fee": None, "currency": currency})
+                        pid = str(group["legs"][0]["position_id"])
+                        risk = risk_by_pid.get(pid)
+                        pnl_val = group["realized_pnl"] if currency and group["ownership_verified"] else None
+                        r_val = (pnl_val / risk) if pnl_val is not None and risk else None
+                        trades.append(
+                            {
+                                "time": max((leg.get("close_time") or 0 for leg in group["legs"]), default=0),
+                                "pnl": pnl_val,
+                                "r": r_val,
+                                "fee": None,
+                                "currency": currency,
+                            }
+                        )
                 for currency in sorted({t["currency"] for t in trades}, key=lambda c: c or "") or [None]:
                     selected = [t for t in trades if t["currency"] == currency]
-                    results.append({"environment": mode, "account": state.account[-4:], "currency": currency,
-                                    "cost_basis": "broker_costs_unavailable", **metrics(selected)})
+                    results.append(
+                        {
+                            "environment": mode,
+                            "account": state.account[-4:],
+                            "currency": currency,
+                            "cost_basis": "broker_deals_net_profit_commission_swap"
+                            if mode == "demo"
+                            else "broker_costs_unavailable",
+                            **metrics(selected),
+                        }
+                    )
     return results
 
 
@@ -120,5 +202,9 @@ def portfolio_overview(environment: Environment = "all"):
 
 @router.get("/analytics/summary")
 def analytics_summary(environment: Environment = "all"):
-    return {"environment": environment, "accounts": collect(environment), "low_sample_threshold": 100,
-            "aggregation": "independent_accounts_not_combined"}
+    return {
+        "environment": environment,
+        "accounts": collect(environment),
+        "low_sample_threshold": 100,
+        "aggregation": "independent_accounts_not_combined",
+    }

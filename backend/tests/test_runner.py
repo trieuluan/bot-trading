@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select, text
 
 from backend.app import db, runner
-from backend.app.db import EvaluationTrace, RunnerEvaluation, RunnerPosition
+from backend.app.db import EvaluationTrace, RunnerPosition
 from backend.app.market import Candle
 
 H4 = 14400
@@ -76,7 +76,8 @@ def test_race_two_workers_one_submit():
         bar.wait()
         out.append(go(b)["status"])
     ts = [threading.Thread(target=run) for _ in range(2)]
-    [t.start() for t in ts]; [t.join() for t in ts]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
     assert b.submits == 1 and "opened" in out and set(out) <= {"opened", "busy", "duplicate"}
 
 def test_restart_reconciles_lost_response():

@@ -5,7 +5,31 @@ import sqlite3
 from pathlib import Path
 
 from .market import Candle
-from .strategy import aggregate
+
+
+def aggregate(candles: list[Candle], seconds: int, *, until: int | None = None) -> list[Candle]:
+    """Closed higher-timeframe bars from contiguous 15m bars; partial buckets are dropped."""
+    if seconds not in (3600, 14400, 86400):
+        raise ValueError("Higher timeframe must be 1h, 4h, or 1d")
+    groups: dict[int, list[Candle]] = {}
+    for c in candles:
+        if until is not None and c.time > until:
+            continue
+        groups.setdefault(c.time // seconds, []).append(c)
+    return [
+        Candle(
+            g[0].time,
+            g[0].open,
+            max(c.high for c in g),
+            min(c.low for c in g),
+            g[-1].close,
+            sum(c.volume for c in g),
+        )
+        for _, g in sorted(groups.items())
+        if len(g) == seconds // 900
+        and g[0].time % seconds == 0
+        and all(current.time - previous.time == 900 for previous, current in zip(g, g[1:]))
+    ]
 
 
 def data_dir() -> Path:

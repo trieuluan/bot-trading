@@ -11,10 +11,8 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 import httpx
 
 from .exness import CONFIG_TTL, ExnessError, b64url
-from .exness_management import risk_budget, size_lot
 from .exness_mode import execution_configured, live_mode, opening_configured, verify_live_account
-from .forex_buffer_study import exit_target
-from .forex_symbols import SYMBOLS, checked_symbol, configured_symbols
+from .forex_symbols import SYMBOLS, checked_symbol
 
 
 def positive_decimal(value):
@@ -159,71 +157,6 @@ class ExnessDemoClient:
             raise ExnessError("Cannot place protective stop within planned $5 risk")
         return {"instrument": condition.get("instrument", "XAUUSD"), "side": side, "volume": format(volume, "f"),
                 "stop_loss_price": format(stop, "f"), "comment": key[:32]}
-
-    def strategy_body(self, signal, condition, quote, key, equity=None):
-        symbol = checked_symbol(signal.get("symbol", "XAUUSD"))
-        if symbol not in configured_symbols():
-            raise ExnessError("Instrument not enabled for entry")
-        strategy = str(signal.get("strategy", ""))
-        if strategy.startswith(("hast3_", "hast4_")):
-            from .forex_htf_v2 import validate_execution_signal
-            signal = validate_execution_signal(signal, self.api.account_id)
-        elif signal.get("shadow_only") or strategy.startswith(("ast_", "hast_", "hast2_")):
-            raise ExnessError("shadow_only_signal")
-        validate_quote(quote)
-        if signal.get("side") not in ("long", "short"):
-            raise ValueError("Invalid signal side")
-        if (condition.get("instrument") != symbol or condition.get("trade_mode") != "enabled"
-                or condition.get("exec_mode") != "market" or condition.get("quote_currency") not in ("USD", "JPY", "CAD", "CHF", "GBP")):
-            raise ExnessError(f"{symbol} market execution unavailable")
-        digits = condition["point_digits"]
-        if isinstance(digits, bool) or not isinstance(digits, int) or not 0 <= digits <= 10:
-            raise ValueError("Invalid precision")
-        tick = Decimal(1).scaleb(-digits)
-        long = signal["side"] == "long"
-        entry = positive_decimal(quote["ask" if long else "bid"])
-        structural_stop = positive_decimal(signal["stop"])
-        if (long and structural_stop >= entry) or (not long and structural_stop <= entry):
-            raise ExnessError("Invalid structure stop")
-        pad = Decimal(0)
-        if not signal.get("generated"):
-            raw_buffer = signal.get("stop_buffer", 0)
-            if isinstance(raw_buffer, bool) or not isinstance(raw_buffer, (int, float)) or not math.isfinite(raw_buffer) or raw_buffer < 0:
-                raise ExnessError("Invalid structure SL buffer")
-            pad = max(Decimal(str(raw_buffer)),
-                      positive_decimal(quote["ask"]) - positive_decimal(quote["bid"]))
-        stop = (structural_stop + (-pad if long else pad)).quantize(tick,
-            rounding=ROUND_FLOOR if long else ROUND_CEILING)
-        risk_distance = (entry - stop) if long else (stop - entry)
-        if risk_distance <= 0:
-            raise ExnessError("Invalid structure stop")
-        contract = positive_decimal(condition["contract_size"])
-        budget = risk_budget(equity)
-        volume = size_lot(risk_distance, condition, equity=equity)
-        minimum = positive_decimal(condition["volume_min"])
-        step = positive_decimal(condition["volume_step"])
-        if (volume - minimum) % step:
-            raise ExnessError("Lot not aligned to broker step")
-        units = volume * contract
-        conv = Decimal(str(condition.get("quote_to_account_loss", 1)))
-        planned_risk = risk_distance * units * conv
-        if (planned_risk <= 0 or planned_risk > budget
-                or (long and stop >= positive_decimal(quote["bid"]))
-                or (not long and stop <= positive_decimal(quote["ask"]))):
-            raise ExnessError("Invalid structure stop or planned risk out of bounds")
-        target = (entry + (2 if long else -2) * risk_distance).quantize(tick)
-        if strategy.startswith(("hast3_", "hast4_")):
-            from .forex_buffer_study import htf_exit_target
-            from .forex_samples import slippage_estimate
-            slip = Decimal(str(slippage_estimate(symbol)["bps"])) / 10000
-            commission = Decimal(str(condition.get("commission_per_unit") or 0))
-            target, signal["tp_reason"] = htf_exit_target(signal, entry, stop, tick, slip, commission, condition)
-        elif signal.get("target_context") is not None:
-            target, signal["tp_reason"] = exit_target(signal, entry, stop, tick)
-        positive_decimal(target)
-        return {"instrument": condition.get("instrument", "XAUUSD"), "side": "buy" if long else "sell", "volume": format(volume, "f"),
-                "stop_loss_price": format(stop, "f"), "take_profit_price": format(target, "f"),
-                "comment": key[:32]}
 
     def mutate(self, method, key, body=None, position_id=None, quote=None,
                quote_source=None, condition=None, on_submit=None, build=None, order_id=None):

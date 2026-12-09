@@ -103,13 +103,14 @@ def _done(ev_id, outcome, position_id=None):
     with db.Session.begin() as s:
         s.execute(update(EV).where(EV.c.id == ev_id).values(status="done", outcome=outcome[:300]))
 
-def _trace(conn, ev, evaluation, *, mode, features, blocked, order_id):
+def _trace(conn, ev, evaluation, *, mode, features, blocked, order_id, would_block=None, planned=None):
     """Idempotent: the trace id is the outbox row id."""
     with OrmSession(bind=conn) as s:
         if s.get(EvaluationTrace, ev["id"]) is None:
             persist_evaluation(s, as_of=ev["candle_close"], market=ev["venue"], mode=mode, symbol=ev["symbol"],
                                evaluation=evaluation, features=features, strategy=ev["strategy"],
-                               blocked_reason=blocked, order_id=order_id, evaluation_id=ev["id"])
+                               blocked_reason=blocked, would_block=would_block, planned=planned,
+                               order_id=order_id, evaluation_id=ev["id"])
             s.flush()
             if ev.get("epoch_id") is not None:
                 s.execute(update(EvaluationTrace).where(EvaluationTrace.id == ev["id"]).values(epoch_id=ev["epoch_id"]))
@@ -193,7 +194,8 @@ def heartbeat(worker, *, now, timeframe, last_candle_close, quote_at, stop_capab
 def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, candles, mode, broker, size,
                   equity, equity_at, health_issues=(), c6_passed=False, quote_to_account=1.0, beta_candles=None,
                   config=None, features=None, now=None, lease=60, label=None, daily_loss="halt",
-                  pair_policy="one", caps=None, epoch_id=None, entry_from=0):
+                  pair_policy="one", caps=None, epoch_id=None, entry_from=0, cluster="btc_beta",
+                  would_block=None, gate_mode="observe"):
     """Evaluate one closed candle at most once. Returns {"status": ...}.
 
     caps (risk_caps.RiskCaps) + epoch_id: UI1 epoch caps, None = admission defaults. entry_from: entries on closes
@@ -226,10 +228,21 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         if label:  # e.g. "exploratory/paper_only": kept in the trace snapshot
             evaluation = {**evaluation, "label": label}
         blocked = None
+    planned = (
+        {
+            "side": evaluation.get("side"),
+            "entry": evaluation.get("entry"),
+            "stop": evaluation.get("SL"),
+            "target": evaluation.get("TP"),
+        }
+        if evaluation.get("state") == "ready"
+        else None
+    )
     # Exit first: channel exit on candle close, never gated by HALT/health.
     if own and held["status"] == "open" and evaluation.get("exit_signal"):
         with _locked(account) as conn:
-            _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None, order_id=held["order_id"])
+            _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
+                   order_id=held["order_id"], would_block=would_block, planned=planned)
         _done(ev["id"], "exit_signal")
         close_position(held["id"], "channel_exit", broker, now)
         return {"status": "exit"}
@@ -241,17 +254,19 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
                    or ("health: " + ",".join(health_issues) if health_issues else None)
                    or (_epoch_blocker(epoch_id, candle_close, entry_from) if epoch_id is not None else None)
                    or (_daily_loss_blocker(equity, equity_at, now, caps.daily_loss if caps else 0.05)
-                       if daily_loss == "halt" else None))
+                       if daily_loss == "halt" else None)
+                   or ("brain_gate:" + ",".join(would_block) if gate_mode == "enforce" and would_block else None))
     if entry and not blocked:
         try:
             return _reserve(ev, evaluation, mode, features, equity, quote_to_account, beta_candles, broker, now,
-                            pair_policy, caps)
+                            pair_policy, caps, cluster, would_block, planned)
         except (AdmissionRejected, RuntimeError) as exc:
             blocked = str(exc)
     if blocked and evaluation.get("state") == "ready":
         evaluation = {**evaluation, "state": "blocked"}
     with _locked(account) as conn:
-        _trace(conn, ev, evaluation, mode=mode, features=features, blocked=blocked, order_id=None)
+        _trace(conn, ev, evaluation, mode=mode, features=features, blocked=blocked,
+               order_id=None, would_block=would_block, planned=planned)
     _done(ev["id"], blocked or evaluation.get("state", "invalid"))
     state = evaluation.get("state", "invalid")
     return {"status": "shadow" if mode == "shadow" and state == "ready" else
@@ -265,7 +280,8 @@ def _epoch_blocker(epoch_id, candle_close, entry_from):
         latest = s.scalar(select(db.RiskCapEpoch.id).order_by(db.RiskCapEpoch.id.desc()).limit(1))
     return None if latest == epoch_id else "epoch_mismatch: restart the runner to load the current caps"
 
-def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now, pair_policy="one", caps=None):
+def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now,
+             pair_policy="one", caps=None, cluster="btc_beta", would_block=None, planned=None):
     side = evaluation["side"]
     risk = abs(evaluation["entry"] - evaluation["SL"]) * evaluation["size"] * q
     notional = evaluation["entry"] * evaluation["size"] * q
@@ -291,12 +307,14 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
         except IntegrityError:
             raise AdmissionRejected("plugin already holds this pair")
         conn.execute(update(EV).where(EV.c.id == ev["id"]).values(position_id=pid))
-        _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None, order_id=key)
+        _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
+               order_id=key, would_block=would_block, planned=planned)
 
     limits = {} if caps is None else dict(
         portfolio_limit=caps.risk_total, order_limit=caps.risk_per_trade, beta_limit=caps.beta_max,
         notional_limit=caps.gross_max, pair_limit=caps.risk_per_pair)
-    admit(db.engine, ev["account"], candidate, read, write, allow_same_pair=pair_policy == "per_plugin", **limits)
+    admit(db.engine, ev["account"], candidate, read, write, allow_same_pair=pair_policy == "per_plugin",
+          cluster=cluster, **limits)
     return _submit({**ev, "position_id": pid}, broker, now)
 
 def _submit(ev, broker, now):

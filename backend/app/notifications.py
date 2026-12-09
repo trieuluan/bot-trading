@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from .alerts import send_alert
-from .db import AutoPaperDecision, PaperNotification, Session
+from .db import PaperNotification, Session
 
 EXIT_LABELS = {
     "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng thủ công",
@@ -36,8 +36,7 @@ def when(timestamp):
     return datetime.fromtimestamp(timestamp, timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M:%S UTC+7")
 
 def audit_of(session, trade):
-    decision = session.scalar(select(AutoPaperDecision).where(AutoPaperDecision.trade_id == trade.id))
-    return (decision.parameters or {}).get("audit") if decision else None
+    return (trade.monitoring or {}).get("decision") if isinstance(getattr(trade, "monitoring", None), dict) else None
 
 HTF_VN = {
     "htf_breakout": "Breakout HTF", "htf_ema_cross": "EMA cross HTF",

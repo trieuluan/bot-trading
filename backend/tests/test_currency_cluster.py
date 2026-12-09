@@ -1,5 +1,7 @@
 import unittest
+
 from app.risk_admission import AdmissionRejected, Exposure, check_admission, currency_legs
+
 
 def ex(sym, side='long'):
     return Exposure(sym, side, 10, 1000)

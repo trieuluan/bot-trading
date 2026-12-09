@@ -84,7 +84,7 @@ def test_invalid_workspace_candle_request_rejected(path):
 def test_exness_cannot_control_legacy_mexc_bot(scope):
     with TestClient(app) as client:
         assert client.post("/api/bot/control", json={"enabled": True}, **scope).status_code == 409
-        for path in ("/api/dashboard", "/api/paper", "/api/observations/mtf"):
+        for path in ("/api/dashboard", "/api/paper"):
             assert client.get(path, **scope).status_code == 409
     with Session() as session:
         assert session.get(BotState, 1).enabled is False
@@ -103,22 +103,37 @@ def test_futures_pairs_have_isolated_wallets_and_reject_unknown_symbol():
         assert client.get("/api/paper/wallet", headers={"X-Futures-Symbol": "ETH_USDT"}).json()["symbol"] == "ETH_USDT"
 
 
-def test_futures_board_returns_every_pair_in_one_request_without_chart_payload():
-    from backend.app.futures_stream import slim_board as _slim_board
+def test_mexc_4h_candles_aggregate_from_m15():
+    from backend.app.mexc import SOURCE
 
+    base = 1_791_763_200 // 14400 * 14400
+    with Session.begin() as session:
+        session.query(MarketCandle).delete()
+        for i in range(16):
+            session.add(
+                MarketCandle(
+                    source=SOURCE,
+                    symbol="BTC/USDT:USDT",
+                    timeframe="15m",
+                    time=base + i * 900,
+                    open=100 + i,
+                    high=102 + i,
+                    low=99 + i,
+                    close=101 + i,
+                    volume=10,
+                )
+            )
     with TestClient(app) as client:
-        board = client.get("/api/workspaces/mexc_futures/board").json()["symbols"]
-    assert len(board) == 10
-    assert board["ETH_USDT"]["wallet"]["symbol"] == "ETH_USDT"
-    assert all("candles" not in (pair["wallet"] or {}) for pair in board.values())
-    heavy = {"strategies": [{"strategy": "tree", "status": "signal", "side": "long",
-                             "curves": [1] * 500, "levels": [2] * 50}]}
-    slim = _slim_board({"candles": [1], "symbol": "BTC_USDT"}, {"learner_decision": heavy},
-                       {"last_decision": heavy})
-    assert slim["wallet"] == {"symbol": "BTC_USDT"}
-    assert slim["auto"]["learner_decision"]["strategies"] == [
-        {"strategy": "tree", "status": "signal", "side": "long"}]
-    assert slim["learning"]["last_decision"]["strategies"][0]["status"] == "signal"
+        res = client.get(f"/api/workspaces/mexc_futures/candles?timeframe=4h&before={base + 16 * 900}")
+        assert res.status_code == 200
+        candles = res.json()["candles"]
+        assert len(candles) == 1
+        assert candles[0]["time"] == base
+        assert candles[0]["open"] == 100
+        assert candles[0]["close"] == 116
+        assert candles[0]["high"] == 117
+        assert candles[0]["low"] == 99
+        assert candles[0]["volume"] == 160
 
 def test_mexc_candles_backfill_older_page_into_db(monkeypatch):
     import backend.app.main as main
@@ -147,11 +162,3 @@ def test_mexc_candles_backfill_older_page_into_db(monkeypatch):
         assert all(bar["time"] >= oldest - 49 * 900 for bar in page["candles"])
         client.get(f"/api/workspaces/mexc_futures/candles?limit=50&before={oldest + 900}")
         assert len(calls) == 1  # enough stored history: no second MEXC call
-
-def test_stream_events_split_fast_and_slow_tiers():
-    from backend.app import futures_stream as fs
-
-    fs.invalidate()
-    names = [name for name, *_ in fs.events_for("BTC_USDT", "board,selected")]
-    assert names == ["board", "learning", "selected", "auto"]
-    assert [name for name, *_ in fs.events_for("BTC_USDT", "selected")] == ["selected", "auto"]

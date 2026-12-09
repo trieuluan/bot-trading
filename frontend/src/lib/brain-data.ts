@@ -45,12 +45,24 @@ export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
     requires: ['candles_h4', 'bb_20_2', 'atr_14'],
     exitRuleLabel: 'TP cố định 2R',
   },
+  rsi2_mean_reversion: {
+    id: 'rsi2_mean_reversion',
+    name: 'RSI-2 Mean Reversion',
+    shortName: 'RSI-2 MR',
+    version: 'v1.0.0',
+    configHash: 'sha256:rsi2d1v1',
+    timeframes: ['D1'],
+    paramsSummary: 'rsi=2 · low=10 · trend=SMA200 · exit=SMA5 · max_hold=5 · stop=2 ATR',
+    requires: ['candles_d1', 'sma_200', 'atr_14'],
+    exitRuleLabel: 'Thoát theo SMA5 / max 5 ngày D1 (TP: null)',
+  },
 };
 
 export const STRATEGY_ORDER: StrategyId[] = [
   'donchian_ts_momentum',
   'ema_pullback',
   'bb_squeeze_breakout',
+  'rsi2_mean_reversion',
 ];
 
 export function formatPairPrice(price: number | null, decimals: number): string {
@@ -117,7 +129,7 @@ export function buildUnavailablePairOverview(
   for (const id of STRATEGY_ORDER) {
     evaluations[id] = {
       strategyId: id,
-      timeframe: 'H4',
+      timeframe: id === 'rsi2_mean_reversion' ? 'D1' : 'H4',
       state: 'unavailable',
       side: null,
       signalLabel: 'unavailable',
@@ -132,6 +144,8 @@ export function buildUnavailablePairOverview(
       traces: [],
       summary: reason,
       blockedReason: reason,
+      wouldBlock: [],
+      features: {},
     };
   }
 
@@ -439,7 +453,7 @@ function buildStrategyChecklist(
         : 'Điều kiện pullback chưa kích hoạt',
       as_of: asOf,
     });
-  } else {
+  } else if (strategyId === 'bb_squeeze_breakout') {
     const passed = isPrimary && seed.evalState === 'ready';
     blocks.push({
       id: 'bb_squeeze_100_breakout',
@@ -451,6 +465,16 @@ function buildStrategyChecklist(
       reason: passed
         ? 'Squeeze breakout hợp lệ trên nến H4 đóng'
         : 'Chưa xuất hiện breakout sau squeeze',
+      as_of: asOf,
+    });
+  } else {
+    const passed = isPrimary && seed.evalState === 'ready';
+    blocks.push({
+      id: 'rsi2_mean_reversion_d1',
+      passed: warmupFailed ? null : passed,
+      observed: passed ? 'RSI(2) < 10 trên xu hướng SMA200 D1' : 'RSI(2) chưa chạm ngưỡng quá bán/quá mua',
+      expected: 'Trend SMA200 cùng chiều + RSI(2) cực trị + đóng D1',
+      reason: passed ? 'Tín hiệu hồi quy D1 hợp lệ' : 'Chưa kích hoạt ở nến D1 gần nhất',
       as_of: asOf,
     });
   }
@@ -540,7 +564,7 @@ export function buildIllustrativePairOverview(pair: UnifiedPair): PairBrainOverv
 
     evaluations[strategyId] = {
       strategyId,
-      timeframe: isPrimary ? seed.primaryTimeframe : 'H4',
+      timeframe: isPrimary ? seed.primaryTimeframe : strategyId === 'rsi2_mean_reversion' ? 'D1' : 'H4',
       state,
       side: isPrimary && state === 'ready' ? seed.side : null,
       signalLabel: isPrimary ? seed.signalLabel : `${state} (H4)`,
@@ -583,6 +607,107 @@ export function buildIllustrativePairOverview(pair: UnifiedPair): PairBrainOverv
     evaluations,
     isIllustrative: true,
   };
+}
+
+export function mapBrainOverviewResponse(
+  apiPairs: Array<{
+    symbol: string;
+    price: number | null;
+    change_24h_pct: number | null;
+    spread: number | null;
+    funding_rate: number | null;
+    primary_strategy_id: StrategyId;
+    primary_timeframe: BrainTimeframe;
+    eval_state: EvalState;
+    summary_text: string;
+    risk_used_pct: number | null;
+    risk_cap_pct: number;
+    order_risk_pct: number;
+    pending_order_id: string | number | null;
+    evaluations: Record<
+      StrategyId,
+      {
+        strategy_id: StrategyId;
+        timeframe: BrainTimeframe;
+        state: EvalState;
+        side: 'long' | 'short' | null;
+        entry: number | null;
+        stop: number | null;
+        target: number | null;
+        size: number | null;
+        size_unit: string;
+        checklist: ChecklistBlock[];
+        would_block?: string[];
+        features?: Record<string, number | string | null>;
+        blocked_reason: string | null;
+        summary: string;
+        traces: EvaluationTraceItem[];
+      }
+    >;
+  }>,
+): PairBrainOverview[] {
+  const bySymbol = new Map(apiPairs.map((item) => [item.symbol, item]));
+  return UNIFIED_PAIRS.map((pair) => {
+    const raw = bySymbol.get(pair.symbol);
+    if (!raw) {
+      return buildUnavailablePairOverview(pair, 'Chưa có evaluation_trace C7 cho cặp này');
+    }
+    const evaluations = {} as Record<StrategyId, StrategyEvaluation>;
+    for (const sid of STRATEGY_ORDER) {
+      const ev = raw.evaluations?.[sid];
+      if (!ev) {
+        evaluations[sid] = buildUnavailablePairOverview(pair).evaluations[sid];
+        continue;
+      }
+      evaluations[sid] = {
+        strategyId: sid,
+        timeframe: ev.timeframe,
+        state: ev.state,
+        side: ev.side,
+        signalLabel:
+          ev.state === 'ready' && ev.side
+            ? `${ev.side.toUpperCase()} (${ev.timeframe})`
+            : `${ev.state} (${ev.timeframe})`,
+        entry: ev.entry,
+        stop: ev.stop,
+        target: ev.target,
+        exitChannelLevel: null,
+        exitChannelLabel:
+          sid === 'donchian_ts_momentum'
+            ? 'THOÁT THEO KÊNH 10 NẾN (TP: null)'
+            : ev.target !== null
+              ? `TP ${formatPairPrice(ev.target, pair.decimals)}`
+              : null,
+        size: ev.size,
+        sizeUnit: ev.size_unit,
+        checklist: ev.checklist ?? [],
+        traces: ev.traces ?? [],
+        summary: ev.summary,
+        blockedReason: ev.blocked_reason,
+        wouldBlock: ev.would_block ?? [],
+        features: ev.features ?? {},
+      };
+    }
+    const primaryEval = evaluations[raw.primary_strategy_id];
+    return {
+      pair,
+      price: raw.price,
+      change24hPct: raw.change_24h_pct,
+      spread: raw.spread,
+      fundingRate: raw.funding_rate,
+      primaryStrategyId: raw.primary_strategy_id,
+      primaryTimeframe: raw.primary_timeframe,
+      evalState: raw.eval_state,
+      signalLabel: primaryEval?.signalLabel ?? raw.eval_state.toUpperCase(),
+      summaryText: raw.summary_text,
+      riskUsedPct: raw.risk_used_pct,
+      riskCapPct: raw.risk_cap_pct,
+      orderRiskPct: raw.order_risk_pct,
+      pendingOrderId: raw.pending_order_id,
+      evaluations,
+      isIllustrative: false,
+    };
+  });
 }
 
 export function getAllIllustrativePairs(): PairBrainOverview[] {

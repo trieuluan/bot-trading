@@ -121,28 +121,56 @@ def load_epochs():
             runs[r.epoch_id] = runs.get(r.epoch_id, 0) + max(0, r.ended_at - r.started_at)
     return ep, runs
 
-def load(start_at):
+def load(start_at, venue="mexc"):
     with db.Session() as s:
-        pos = [dict(r) for r in s.execute(
-            select(RunnerPosition.__table__, PaperTrade.net_pnl.label("trade_net_pnl"))
-            .join(PaperTrade, PaperTrade.id == RunnerPosition.broker_order_id.cast(db.Integer), isouter=True)
-            .where(RunnerPosition.venue == "mexc", RunnerPosition.strategy.in_(PLUGINS))).mappings()]
-        traces = [(t.strategy, t.snapshot.get("state"), t.snapshot.get("blocked_reason"), t.epoch_id or 1) for t in s.scalars(
-            select(EvaluationTrace).where(EvaluationTrace.market == "mexc", EvaluationTrace.as_of >= start_at))]
+        if venue == "mexc":
+            pos = [dict(r) for r in s.execute(
+                select(RunnerPosition.__table__, PaperTrade.net_pnl.label("trade_net_pnl"))
+                .join(PaperTrade, PaperTrade.id == RunnerPosition.broker_order_id.cast(db.Integer), isouter=True)
+                .where(RunnerPosition.venue == "mexc", RunnerPosition.strategy.in_(PLUGINS))).mappings()]
+        else:
+            pos = [dict(r) for r in s.execute(
+                select(RunnerPosition.__table__)
+                .where(RunnerPosition.venue == venue, RunnerPosition.strategy.in_(PLUGINS))).mappings()]
+        trace_rows = s.scalars(
+            select(EvaluationTrace).where(EvaluationTrace.market == venue, EvaluationTrace.as_of >= start_at)).all()
+        traces = [(t.strategy, t.snapshot.get("state"), t.snapshot.get("blocked_reason"), t.epoch_id or 1) for t in trace_rows]
         events = [(e.kind, e.message, e.epoch_id or 1) for e in s.scalars(
             select(Event).where(Event.kind.in_(("would_halt", "daily_loss_nobase"))))]
-    return pos, traces, events
+    return pos, traces, events, trace_rows
+
+def brain_diagnostics(trace_rows):
+    would_block = Counter()
+    shadow_rs = []
+    for t in trace_rows:
+        for reason in (t.snapshot or {}).get("would_block") or []:
+            would_block[reason] += 1
+        lbl = t.label or {}
+        if lbl.get("source") == "shadow_counterfactual" and lbl.get("r_multiple") is not None:
+            shadow_rs.append(float(lbl["r_multiple"]))
+    return {
+        "would_block_counts": dict(would_block),
+        "shadow_counterfactual": {
+            "count": len(shadow_rs),
+            "mean_r": sum(shadow_rs) / len(shadow_rs) if shadow_rs else None,
+            "win_rate": sum(r > 0 for r in shadow_rs) / len(shadow_rs) if shadow_rs else None,
+        },
+    }
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start-at", type=int, required=True)
+    ap.add_argument("--venue", choices=("mexc", "exness"), default="mexc")
     ap.add_argument("--capital", type=float, default=10000.0)
     ap.add_argument("--costs-provenance", action="store_true")
     a = ap.parse_args()
-    pos, traces, events = load(a.start_at)
+    pos, traces, events, trace_rows = load(a.start_at, venue=a.venue)
     ep, runs = load_epochs()
-    print(json.dumps(report(pos, traces, events, start_at=a.start_at, now=time.time(), capital=a.capital,
-                            costs_provenance=a.costs_provenance, epochs=ep, run_seconds=runs), indent=2, default=str))
+    out = report(pos, traces, events, start_at=a.start_at, now=time.time(), capital=a.capital,
+                 costs_provenance=a.costs_provenance, epochs=ep, run_seconds=runs)
+    out["venue"] = a.venue
+    out["brain_diagnostics"] = brain_diagnostics(trace_rows)
+    print(json.dumps(out, indent=2, default=str))
 
 if __name__ == "__main__":
     main()

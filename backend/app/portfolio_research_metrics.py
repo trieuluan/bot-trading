@@ -4,9 +4,9 @@ Marks are (aware datetime, equity or None), ordered strictly by time. Callers
 must include every expected replay tick, representing missing marks with None.
 Boundary returns never interpolate or forward-fill. Percentages are fractions.
 """
-from datetime import datetime, timedelta, timezone
 import math
 import random
+from datetime import datetime, timedelta, timezone
 from statistics import mean, stdev
 
 

@@ -1,8 +1,9 @@
 import json
 import unittest
 from unittest.mock import patch
+
 from app.market import Candle
-from app.portfolio_research import selected, TRADERS, run_portfolio, run_trials, summarize
+from app.portfolio_research import TRADERS, run_portfolio, run_trials, selected, summarize
 from app.portfolio_simulator import Bar
 
 
@@ -67,7 +68,8 @@ class SelectorTests(unittest.TestCase):
 class PluginPnl(unittest.TestCase):
     def test_split(self):
         from app.portfolio_research import plugin_pnl
-        t = lambda s, pnl, c: {'strategy': s, 'pnl': pnl, 'closed_at': c}
+        def t(s, pnl, c):
+            return {'strategy': s, 'pnl': pnl, 'closed_at': c}
         res = {'trades': [t('ema_pullback', 10, 1700000000), t('ema_pullback', -4, 1700100000), t('rsi2_mean_reversion', -2, 1800000000)],
                'curve': [{'timestamp': 1, 'equity': 100.0}, {'timestamp': 1700050000, 'equity': 90.0}, {'timestamp': 1700200000, 'equity': 95.0}],
                'positions': {}}

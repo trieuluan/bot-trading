@@ -1,10 +1,10 @@
 """Offline PORT1 selector and closed-candle plugin adapter; never submits orders."""
-from bisect import bisect_left, bisect_right
-from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import random
+from bisect import bisect_left, bisect_right
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 
 from .market import Candle
 from .portfolio_simulator import Signal, simulate_portfolio
@@ -58,6 +58,28 @@ def selected(selector, timestamp, daily_btc, seed=0):
     if len(rows) != 200 or rows[-1].time + 86400 != monday or any(b.time - a.time != 86400 for a, b in zip(rows, rows[1:])):
         return frozenset()
     if rows[-1].close > sum(c.close for c in rows) / 200:
+        return frozenset(('donchian_ts_momentum', 'ema_pullback'))
+    return frozenset(('bb_squeeze_breakout', 'rsi2_mean_reversion'))
+
+
+def _venue_regime(timestamp, symbols, higher):
+    """Select weekly regime from the venue's own closed D1 candles (basket majority above SMA200)."""
+    week = (timestamp + 3 * 86400) // (7 * 86400)
+    monday = week * 7 * 86400 - 3 * 86400
+    valid = uptrend = 0
+    for sym in symbols:
+        rows = [c for c in higher[(sym, 86400)] if c.time + 86400 <= monday][-200:]
+        if (
+            len(rows) == 200
+            and rows[-1].time + 86400 == monday
+            and all(b.time - a.time == 86400 for a, b in zip(rows, rows[1:]))
+        ):
+            valid += 1
+            if rows[-1].close > sum(c.close for c in rows) / 200:
+                uptrend += 1
+    if not valid:
+        return frozenset()
+    if uptrend * 2 >= valid:
         return frozenset(('donchian_ts_momentum', 'ema_pullback'))
     return frozenset(('bb_squeeze_breakout', 'rsi2_mean_reversion'))
 
@@ -292,7 +314,15 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
                     exits.append((symbol, name) if per_plugin else symbol)
                 if state == 'ready':
                     if enabled is None:
-                        enabled = selected(selector, timestamp, regime_daily if regime_daily is not None else higher[('BTC_USDT', 86400)], seed)
+                        if selector == 'regime' and regime_daily is None and cluster == 'currency':
+                            enabled = _venue_regime(timestamp, symbols, higher)
+                        else:
+                            enabled = selected(
+                                selector,
+                                timestamp,
+                                regime_daily if regime_daily is not None else higher[('BTC_USDT', 86400)],
+                                seed,
+                            )
                     if name in enabled:
                         signals.append(Signal(timestamp, symbol, 1 if pside == 'long' else -1,
                                               stop, target, name, risk_fraction=RISK if risk is None else risk))
@@ -397,9 +427,12 @@ def plugin_pnl(result, initial=10000.0):
         for t in rows:
             y = str(datetime.fromtimestamp(t['closed_at'], timezone.utc).year)
             s = years.setdefault(y, {'trades': 0, 'wins': 0, 'net': 0.0})
-            s['trades'] += 1; s['wins'] += t['pnl'] > 0; s['net'] += t['pnl']
+            s['trades'] += 1
+            s['wins'] += t['pnl'] > 0
+            s['net'] += t['pnl']
         for s in years.values():
-            s['win_rate'] = s['wins'] / s['trades']; s['net_pct'] = s['net'] / initial
+            s['win_rate'] = s['wins'] / s['trades']
+            s['net_pct'] = s['net'] / initial
         n = len(rows)
         out[name] = {'trades': n, 'wins': sum(t['pnl'] > 0 for t in rows), 'win_rate': sum(t['pnl'] > 0 for t in rows) / n if n else None,
                      'net': cum, 'net_pct': cum / initial, 'max_dd': dd, 'max_dd_pct': dd / initial,

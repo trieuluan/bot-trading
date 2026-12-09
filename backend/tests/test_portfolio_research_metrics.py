@@ -4,7 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from backend.app.portfolio_research_metrics import (
-    max_drawdown, paired_block_bootstrap, periodic_returns, research_gate, trial_statistics,
+    max_drawdown,
+    paired_block_bootstrap,
+    periodic_returns,
+    research_gate,
+    trial_statistics,
 )
 
 UTC = timezone.utc

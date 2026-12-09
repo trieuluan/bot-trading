@@ -4,6 +4,7 @@ import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EvalStateBadge } from '../components/chart/EvalStateBadge';
 import {
   computeNextCandleClose,
+  fetchBrainOverview,
   fetchRiskStatus,
   fetchServerTimeOffset,
 } from '../lib/c7-api';
@@ -12,6 +13,7 @@ import {
   buildUnavailablePairOverview,
   formatPairPrice,
   getAllIllustrativePairs,
+  mapBrainOverviewResponse,
 } from '../lib/brain-data';
 import { UNIFIED_PAIRS, type EnvFilter, type UnifiedPair } from '../lib/shell-config';
 import type { BrainDataMode, PairBrainOverview } from '../types/brain';
@@ -38,6 +40,7 @@ export function BotBrainPage({
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [countdown, setCountdown] = useState(() => computeNextCandleClose('H4', 0));
   const [riskAvailable, setRiskAvailable] = useState(false);
+  const [livePairs, setLivePairs] = useState<PairBrainOverview[] | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -64,10 +67,25 @@ export function BotBrainPage({
       .catch(() => {
         if (!cancelled) setRiskAvailable(false);
       });
+    const loadBrain = () => {
+      if (dataMode === 'demo_preview') return;
+      fetchBrainOverview()
+        .then((res) => {
+          if (!cancelled && Array.isArray(res.pairs)) {
+            setLivePairs(mapBrainOverviewResponse(res.pairs));
+          }
+        })
+        .catch(() => {
+          // keep unavailable fallback if API unreachable
+        });
+    };
+    loadBrain();
+    const timer = window.setInterval(loadBrain, 15000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
-  }, []);
+  }, [dataMode]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -80,13 +98,16 @@ export function BotBrainPage({
     if (dataMode === 'demo_preview') {
       return getAllIllustrativePairs();
     }
+    if (livePairs) {
+      return livePairs;
+    }
     return UNIFIED_PAIRS.map((p) =>
       buildUnavailablePairOverview(
         p,
         'API evaluation_trace C7 chưa có bản ghi cho cặp này',
       ),
     );
-  }, [dataMode]);
+  }, [dataMode, livePairs]);
 
   const envScoped = useMemo(() => {
     if (envFilter === 'all') return allPairs;
@@ -202,14 +223,27 @@ export function BotBrainPage({
 
         <article className="rounded-xl border border-border-base bg-surface-1 p-4">
           <div className="text-xs text-text-muted">Risk Gate Danh mục</div>
-          <div className="mt-1.5 font-mono text-2xl font-bold text-text-primary tabular-nums">
-            {dataMode === 'demo_preview' || riskAvailable ? '1.5% / 4.0%' : '— / 4.0%'}
-          </div>
-          <p className="mt-1 text-[11px] text-text-muted">
-            {dataMode === 'demo_preview' || riskAvailable
-              ? '0.5%/lệnh · Còn lại 2.5%'
-              : 'C3 risk status: unavailable'}
-          </p>
+          {(() => {
+            const sampleRiskUsed = envScoped.find((p) => p.riskUsedPct !== null)?.riskUsedPct ?? null;
+            const sampleCap = envScoped[0]?.riskCapPct ?? 4.0;
+            const sampleOrder = envScoped[0]?.orderRiskPct ?? 0.5;
+            const showValue = dataMode === 'demo_preview' || (riskAvailable && sampleRiskUsed !== null);
+            const used = sampleRiskUsed ?? (dataMode === 'demo_preview' ? 1.5 : null);
+            return (
+              <>
+                <div className="mt-1.5 font-mono text-2xl font-bold text-text-primary tabular-nums">
+                  {showValue && used !== null
+                    ? `${used.toFixed(1)}% / ${sampleCap.toFixed(1)}%`
+                    : `— / ${sampleCap.toFixed(1)}%`}
+                </div>
+                <p className="mt-1 text-[11px] text-text-muted">
+                  {showValue && used !== null
+                    ? `${sampleOrder}%/lệnh · Còn lại ${Math.max(0, sampleCap - used).toFixed(1)}%`
+                    : 'C3 risk status: unavailable'}
+                </p>
+              </>
+            );
+          })()}
         </article>
       </section>
 

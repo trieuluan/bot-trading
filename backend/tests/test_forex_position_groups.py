@@ -1,4 +1,5 @@
-from backend.app.db import ExnessExecutionTrade
+from types import SimpleNamespace
+
 from backend.app.forex_position_groups import (
     group_page,
     open_setup_count,
@@ -8,12 +9,17 @@ from backend.app.forex_position_groups import (
 
 
 def test_position_groups_groups_bot_legs_and_keeps_isolated():
-    trade = ExnessExecutionTrade(
-        account="acc-1", symbol="XAUUSD", signal_time=1700000000,
-        snapshot={"signal": {"strategy": "hast4_alpha"}, "legs": [
-            {"role": "tp1", "position_id": "101", "body": {"side": "buy"}},
-            {"role": "runner", "position_id": "102", "body": {"side": "buy"}}
-        ]}
+    trade = SimpleNamespace(
+        account="acc-1",
+        symbol="XAUUSD",
+        signal_time=1700000000,
+        snapshot={
+            "signal": {"strategy": "hast4_alpha"},
+            "legs": [
+                {"role": "tp1", "position_id": "101", "body": {"side": "buy"}},
+                {"role": "runner", "position_id": "102", "body": {"side": "buy"}},
+            ],
+        },
     )
     owners = ticket_owners([trade])
     rows = [

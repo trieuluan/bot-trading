@@ -1,5 +1,4 @@
 import pytest
-
 from app import strategies
 from app.market import Candle
 

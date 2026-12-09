@@ -7,22 +7,26 @@ import psycopg
 from sqlalchemy import text
 
 from .db import engine
-from .futures_symbols import SYMBOLS, current_symbol
+from .futures_symbols import current_symbol
 
 CHANNEL = "futures_pipeline"
-WAKEUPS = {(job, symbol): threading.Event()
-           for job in ("futures-learning", "auto-paper") for symbol in SYMBOLS}
+WAKEUPS: dict[tuple[str, str], threading.Event] = {}
+
 
 def notify(session, job):
     if session.get_bind().dialect.name == "postgresql":
-        session.execute(text("SELECT pg_notify(:channel, :payload)"),
-                        {"channel": CHANNEL, "payload": f"{job}:{current_symbol()}"})
+        session.execute(
+            text("SELECT pg_notify(:channel, :payload)"),
+            {"channel": CHANNEL, "payload": f"{job}:{current_symbol()}"},
+        )
+
 
 def dispatch(payload):
     job, _, symbol = payload.partition(":")
     wakeup = WAKEUPS.get((job, symbol))
     if wakeup is not None:
         wakeup.set()
+
 
 def listen(stop):
     if engine.dialect.name != "postgresql":

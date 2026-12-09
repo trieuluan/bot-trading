@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from backend.app.db import ForexPaperAccount, ForexPaperTrade, Session
+from backend.app.db import EvaluationTrace, Session
 from backend.app.main import app
 from backend.app.portfolio_analytics import metrics
 
@@ -17,17 +17,38 @@ def test_auth_and_environment_validation(monkeypatch):
 
 def test_shadow_segregated_costs_and_traces():
     with Session.begin() as session:
-        session.add(ForexPaperAccount(workspace_id="exness_forex", channel="live", started_at=1, last_candle=1, balance=10010, blocked=False))
-        session.add_all([
-            ForexPaperTrade(workspace_id="exness_forex", channel="live", confirm_time=1, snapshot={"status": "resolved", "exit_time": 2, "pnl": 10, "net_r": 1, "commission_verified": False}),
-            ForexPaperTrade(workspace_id="exness_forex", channel="live", confirm_time=2, snapshot={"status": "skipped"}),
-        ])
+        session.add_all(
+            [
+                EvaluationTrace(
+                    id="sh-1",
+                    as_of=100,
+                    market="exness",
+                    mode="demo",
+                    symbol="XAUUSD",
+                    strategy="donchian_ts_momentum",
+                    snapshot={"state": "blocked", "planned": {"side": "long", "entry": 2000, "stop": 1990}},
+                    label={"closed_at": 200, "r_multiple": 1.0, "source": "shadow_counterfactual"},
+                ),
+                EvaluationTrace(
+                    id="sh-2",
+                    as_of=100,
+                    market="exness",
+                    mode="demo",
+                    symbol="EURUSD",
+                    strategy="ema_pullback",
+                    snapshot={"state": "no_signal"},
+                ),
+            ]
+        )
     account = client.get("/api/analytics/summary?environment=shadow").json()["accounts"][0]
     assert account["currency"] == "USD"
     assert account["closed_trades"] == 1 and account["low_sample"]
-    assert account["expectancy_r"] == 1 and account["fee_drag"] is None
-    assert account["equity"] is None and account["equity_curve"][-1]["equity"] == 10010
-    assert all(row["environment"] == "paper" for row in client.get("/api/portfolio/overview?environment=paper").json()["accounts"])
+    assert account["expectancy_r"] == 1.0 and account["fee_drag"] is None
+    assert account["equity"] is None and account["equity_curve"] is None
+    assert all(
+        row["environment"] == "paper"
+        for row in client.get("/api/portfolio/overview?environment=paper").json()["accounts"]
+    )
 
 
 def test_sample_threshold_and_missing_values():

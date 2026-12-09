@@ -16,7 +16,6 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from .exness import ExnessError, ExnessReadOnly, signed_headers
 from .exness_mode import live_mode, verify_live_account
-from .forex_paper import sync_paper_quote
 from .forex_symbols import SYMBOLS, configured_symbols, request_symbol
 
 TICKS_PATH = "/v1/server-events/accounts/{account_id}/ws/ticks"
@@ -248,7 +247,6 @@ class QuoteStream:
                 opened, cause = time.time(), "closed"
                 self.markets.clear()
                 self.quote = None
-                paper_gap = True
                 for rows in self.candles.values():
                     rows.clear()
                 try:
@@ -283,12 +281,6 @@ class QuoteStream:
                                     continue
                                 self.accept_quote(quote, symbol)
                                 publish_entry({"status": "live", "symbol": symbol, "quote": quote})
-                                try:
-                                    await asyncio.to_thread(sync_paper_quote, quote, paper_gap) if symbol == "XAUUSD" else None
-                                    paper_gap = False
-                                except Exception:
-                                    paper_gap = True
-                                    logging.exception("Exness paper tick failed; defer to candle recovery")
                                 delay = minimum_delay
                 except InvalidStatus as exc:
                     cause = f"http_{exc.response.status_code}"

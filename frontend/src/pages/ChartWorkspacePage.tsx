@@ -18,6 +18,7 @@ import { ManualOrderDrawer } from '../components/chart/ManualOrderDrawer';
 import { EmbeddedBotBrain } from '../components/brain/EmbeddedBotBrain';
 import {
   computeNextCandleClose,
+  fetchBrainOverview,
   fetchPortfolioOverview,
   fetchServerTimeOffset,
   fetchUnifiedOrders,
@@ -29,6 +30,7 @@ import {
   buildUnavailablePairOverview,
   formatPairPrice,
   getAllIllustrativePairs,
+  mapBrainOverviewResponse,
 } from '../lib/brain-data';
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
@@ -90,16 +92,19 @@ export function ChartWorkspacePage({
   const [countdown, setCountdown] = useState(() =>
     computeNextCandleClose(timeframe, 0),
   );
+  const [livePairs, setLivePairs] = useState<PairBrainOverview[] | null>(null);
 
   const overview: PairBrainOverview = useMemo(() => {
     if (dataMode === 'demo_preview') {
       return buildIllustrativePairOverview(pair);
     }
+    const found = livePairs?.find((item) => item.pair.symbol === pair.symbol);
+    if (found) return found;
     return buildUnavailablePairOverview(
       pair,
       apiError ?? 'Chưa có bản ghi evaluation_trace C7 cho cặp này',
     );
-  }, [dataMode, pair, apiError]);
+  }, [dataMode, pair, apiError, livePairs]);
 
   const [selectedStrategyId, setSelectedStrategyId] = useState<StrategyId>(
     overview.primaryStrategyId,
@@ -152,11 +157,15 @@ export function ChartWorkspacePage({
     setLoading(true);
     setApiError(null);
     try {
-      const [candleRes, portfolioRes] = await Promise.all([
+      const [candleRes, portfolioRes, , brainRes] = await Promise.all([
         fetchWorkspaceCandles(pair, timeframe, 240),
         fetchPortfolioOverview(pair.env).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 10 }).catch(() => null),
+        fetchBrainOverview().catch(() => null),
       ]);
+      if (brainRes && Array.isArray(brainRes.pairs)) {
+        setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
+      }
       setCandles(candleRes.candles);
       setIsStale(candleRes.isStale);
       if (portfolioRes && portfolioRes.accounts.length > 0) {
@@ -184,8 +193,8 @@ export function ChartWorkspacePage({
     if (dataMode === 'demo_preview') {
       return getAllIllustrativePairs();
     }
-    return UNIFIED_PAIRS.map((p) => buildUnavailablePairOverview(p));
-  }, [dataMode]);
+    return livePairs ?? UNIFIED_PAIRS.map((p) => buildUnavailablePairOverview(p));
+  }, [dataMode, livePairs]);
 
   const activeEvaluation = overview.evaluations[selectedStrategyId];
   const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;

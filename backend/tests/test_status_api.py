@@ -1,7 +1,14 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.app.db import ExnessExecutionState, ForexGapAudit, MarketCandle, Session, Workspace, WorkspaceCandle
+from backend.app.db import (
+    ExnessExecutionState,
+    ForexGapAudit,
+    MarketCandle,
+    Session,
+    Workspace,
+    WorkspaceCandle,
+)
 from backend.app.status_api import router
 
 

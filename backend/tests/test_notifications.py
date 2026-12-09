@@ -186,40 +186,6 @@ def test_notify_stop_update_formats_and_queues(monkeypatch):
     assert "⚖️ Hòa vốn" in sent[0][1]
 
 
-@pytest.mark.parametrize("side,stop,next_stop", [("long", 90, 95), ("short", 110, 105)])
-def test_reconcile_stop_update_queues_once_after_commit(monkeypatch, side, stop, next_stop):
-    from backend.app.market import Candle
-    from backend.app.paper import reconcile_stops
-
-    candle_time = 1700000100
-    candle = Candle(candle_time, 100, 101, 99, 100, 1)
-    monkeypatch.setattr("backend.app.paper.load_candles", lambda *args, **kwargs: [candle])
-    monkeypatch.setattr("backend.app.paper.discretionary_exit", lambda *args: None)
-    monkeypatch.setattr("backend.app.paper.partial_size", lambda *args: 0)
-    monkeypatch.setattr("backend.app.paper.adaptive_target", lambda position, history: position["target"])
-    monkeypatch.setattr("backend.app.paper.protective_stop", lambda *args: next_stop)
-
-    with Session.begin() as session:
-        wallet = session.get(PaperWallet, 1)
-        trade = PaperTrade(
-            symbol="BTC_USDT", side=side, entry_time=candle_time - 900, origin="auto",
-            entry=100, quantity=1, contracts=1, leverage=1, stop=stop,
-            target=120 if side == "long" else 80, entry_fee=0, exit_fee=0, funding_cost=0,
-            monitoring={"exit_policy": "trail", "risk": 10, "next_bar": candle_time},
-        )
-        session.add(trade)
-        session.flush()
-        reconcile_stops(session, wallet, trade, candle_time + 900)
-        assert trade.stop == next_stop
-        reconcile_stops(session, wallet, trade, candle_time + 900)
-
-    with Session() as session:
-        messages = session.scalars(select(PaperNotification)).all()
-        assert len(messages) == 1
-        assert f"DỜI SL {side.upper()}" in messages[0].message
-        assert messages[0].sent_at is None
-
-
 def test_notify_target_update_only_and_both(monkeypatch):
     sent = []
     monkeypatch.setattr("backend.app.notifications.queue", lambda s, k, msg: sent.append(msg))
@@ -239,30 +205,6 @@ def test_notify_target_update_only_and_both(monkeypatch):
     sent.clear()
     notify_stop_update(None, trade, 95, 95, 1700000900, old_target=108)
     assert sent == []
-
-@pytest.mark.parametrize("side,target,new_target", [("long", 120, 112), ("short", 80, 88)])
-def test_reconcile_target_update_queues(monkeypatch, side, target, new_target):
-    from backend.app.market import Candle
-    from backend.app.paper import reconcile_stops
-    t = 1700000100
-    monkeypatch.setattr("backend.app.paper.load_candles", lambda *a, **k: [Candle(t, 100, 101, 99, 100, 1)])
-    monkeypatch.setattr("backend.app.paper.discretionary_exit", lambda *a: None)
-    monkeypatch.setattr("backend.app.paper.partial_size", lambda *a: 0)
-    monkeypatch.setattr("backend.app.paper.adaptive_target", lambda p, h: new_target)
-    monkeypatch.setattr("backend.app.paper.protective_stop", lambda p, *a: p["stop"])
-    with Session.begin() as session:
-        trade = PaperTrade(symbol="BTC_USDT", side=side, entry_time=t - 900, origin="auto",
-            entry=100, quantity=1, contracts=1, leverage=1, stop=90 if side == "long" else 110,
-            target=target, entry_fee=0, exit_fee=0, funding_cost=0,
-            monitoring={"exit_policy": "adaptive", "risk": 10, "next_bar": t})
-        session.add(trade)
-        session.flush()
-        reconcile_stops(session, session.get(PaperWallet, 1), trade, t + 900)
-        assert trade.target == new_target
-        reconcile_stops(session, session.get(PaperWallet, 1), trade, t + 900)
-    with Session() as session:
-        msgs = session.scalars(select(PaperNotification)).all()
-        assert len(msgs) == 1 and f"DỜI TP {side.upper()}" in msgs[0].message
 
 
 def test_blocked_signal_alert_once_per_bar():

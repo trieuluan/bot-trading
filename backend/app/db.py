@@ -236,13 +236,6 @@ class WorkspaceFeedState(Base):
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class ForexObservation(Base):
-    __tablename__ = "forex_observations"
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
-    symbol: Mapped[str] = mapped_column(String(30), primary_key=True, default="XAUUSD")
-    candle_time: Mapped[int] = mapped_column(Integer, primary_key=True)
-    snapshot: Mapped[dict] = mapped_column(JSON)
-
 class ForexGapAudit(Base):
     __tablename__ = "forex_gap_audits"
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
@@ -262,34 +255,11 @@ class ForexInstrumentState(Base):
     error: Mapped[str | None] = mapped_column(String(200), nullable=True)
     retry_at: Mapped[int] = mapped_column(Integer)
 
-class ForexPaperAccount(Base):
-    __tablename__ = "forex_paper_accounts"
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
-    channel: Mapped[str] = mapped_column(String(10), primary_key=True)
-    started_at: Mapped[int] = mapped_column(Integer)
-    last_candle: Mapped[int] = mapped_column(Integer)
-    balance: Mapped[float] = mapped_column(Float, default=10000)
-    blocked: Mapped[bool] = mapped_column(Boolean, default=False)
-
-class ForexPaperTrade(Base):
-    __tablename__ = "forex_paper_trades"
-    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
-    channel: Mapped[str] = mapped_column(String(10), primary_key=True)
-    confirm_time: Mapped[int] = mapped_column(Integer, primary_key=True)
-    snapshot: Mapped[dict] = mapped_column(JSON)
-
 class ExnessExecutionState(Base):
     __tablename__ = "exness_execution_state"
     account: Mapped[str] = mapped_column(String(32), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     started_at: Mapped[int] = mapped_column(Integer)
-    snapshot: Mapped[dict] = mapped_column(JSON)
-
-class ExnessExecutionTrade(Base):
-    __tablename__ = "exness_execution_trades"
-    account: Mapped[str] = mapped_column(String(32), primary_key=True)
-    symbol: Mapped[str] = mapped_column(String(30), primary_key=True, default="XAUUSD")
-    signal_time: Mapped[int] = mapped_column(Integer, primary_key=True)
     snapshot: Mapped[dict] = mapped_column(JSON)
 
 class ExnessDeal(Base):
@@ -317,25 +287,6 @@ class Event(Base):
     epoch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # would_halt/daily_loss_nobase (0035)
 
 
-class Signal(Base):
-    __tablename__ = "signals"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    __table_args__ = (
-        UniqueConstraint(
-            "source", "symbol", "timeframe", "candle_time", name="uq_signal_market_time"
-        ),
-    )
-    source: Mapped[str] = mapped_column(String(30), default="synthetic")
-    timeframe: Mapped[str] = mapped_column(String(10), default="15m")
-    candle_time: Mapped[int] = mapped_column(Integer)
-    symbol: Mapped[str] = mapped_column(String(30))
-    side: Mapped[str] = mapped_column(String(10))
-    entry: Mapped[float] = mapped_column(Float)
-    stop: Mapped[float] = mapped_column(Float)
-    target: Mapped[float] = mapped_column(Float)
-    reason: Mapped[str] = mapped_column(String(500))
-
-
 class MarketState(Base):
     __tablename__ = "market_state"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -357,37 +308,6 @@ class MarketCandle(Base):
     low: Mapped[float] = mapped_column(Float)
     close: Mapped[float] = mapped_column(Float)
     volume: Mapped[float] = mapped_column(Float)
-
-
-class BacktestRun(Base):
-    __tablename__ = "backtest_runs"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    source: Mapped[str] = mapped_column(String(30))
-    result: Mapped[dict] = mapped_column(JSON)
-
-
-class MtfObservationState(Base):
-    __tablename__ = "mtf_observation_state"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    started_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_candle: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class MtfObservationEvent(Base):
-    __tablename__ = "mtf_observation_events"
-    candle_time: Mapped[int] = mapped_column(Integer, primary_key=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    snapshot: Mapped[dict] = mapped_column(JSON)
-
-class MtfResearchSample(Base):
-    __tablename__ = "mtf_research_samples"
-    confirm_time: Mapped[int] = mapped_column(Integer, primary_key=True)
-    features: Mapped[dict] = mapped_column(JSON)
-    evaluation: Mapped[dict] = mapped_column(JSON)
 
 
 class PaperWallet(Base):
@@ -430,26 +350,6 @@ class PaperTrade(Base):
     net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
-class PaperPendingOrder(Base):
-    __tablename__ = "paper_pending_orders"
-    __table_args__ = (UniqueConstraint("symbol", "signal_time", name="uq_paper_pending_signal"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    symbol: Mapped[str] = mapped_column(String(30), index=True)
-    signal_time: Mapped[int] = mapped_column(Integer)
-    created_at: Mapped[int] = mapped_column(Integer)
-    expires_at: Mapped[int] = mapped_column(Integer)
-    next_bar: Mapped[int] = mapped_column(Integer)
-    side: Mapped[str] = mapped_column(String(10))
-    entry_policy: Mapped[str] = mapped_column(String(30))
-    level: Mapped[float] = mapped_column(Float)
-    stop: Mapped[float] = mapped_column(Float)
-    target: Mapped[float] = mapped_column(Float)
-    status: Mapped[str] = mapped_column(String(20), default="pending")
-    reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    trade_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    snapshot: Mapped[dict] = mapped_column(JSON)
-
-
 class PaperCommand(Base):
     __tablename__ = "paper_commands"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -466,46 +366,6 @@ class PaperFunding(Base):
     cost: Mapped[float] = mapped_column(Float)
 
 
-class FuturesOpenInterest(Base):
-    """Point-in-time MEXC holdVol, recorded forward only (no public history endpoint)."""
-    __tablename__ = "futures_open_interest"
-    symbol: Mapped[str] = mapped_column(String(30), primary_key=True)
-    time: Mapped[int] = mapped_column(Integer, primary_key=True)
-    hold_vol: Mapped[float] = mapped_column(Float)
-
-
-class FuturesLearningState(Base):
-    __tablename__ = "futures_learning_state"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    payload: Mapped[dict] = mapped_column(JSON)
-
-class AutoPaperState(Base):
-    __tablename__ = "auto_paper_state"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    risk_percent: Mapped[float] = mapped_column(Float, default=1)
-    leverage: Mapped[int] = mapped_column(Integer, default=1)
-    max_daily_trades: Mapped[int] = mapped_column(Integer, default=5)
-    daily_loss_percent: Mapped[float] = mapped_column(Float, default=3)
-    max_portfolio_risk_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
-    last_candle: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    day: Mapped[str] = mapped_column(String(10), default="")
-    day_start_equity: Mapped[float] = mapped_column(Float, default=10000)
-    status: Mapped[str] = mapped_column(String(500), default="Auto Paper đang tắt")
-
-
-class AutoPaperDecision(Base):
-    __tablename__ = "auto_paper_decisions"
-    symbol: Mapped[str] = mapped_column(String(30), primary_key=True, default="BTC_USDT")
-    candle_time: Mapped[int] = mapped_column(Integer, primary_key=True)
-    evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    action: Mapped[str] = mapped_column(String(20))
-    reason: Mapped[str] = mapped_column(String(500))
-    setup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    trade_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    parameters: Mapped[dict] = mapped_column(JSON)
-
-
 engine = create_engine(
     DATABASE_URL,
     **(
@@ -515,25 +375,6 @@ engine = create_engine(
     ),
 )
 Session = sessionmaker(engine)
-
-
-class ExnessEntryIntent(Base):
-    __tablename__ = "exness_entry_intents"
-    __table_args__ = (UniqueConstraint("account", "symbol", "setup_id", "side", name="uq_exness_entry_setup"),)
-    id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    account: Mapped[str] = mapped_column(String(64), index=True)
-    symbol: Mapped[str] = mapped_column(String(30), index=True)
-    setup_id: Mapped[str] = mapped_column(String(64), index=True)
-    strategy: Mapped[str] = mapped_column(String(64))
-    side: Mapped[str] = mapped_column(String(10))
-    status: Mapped[str] = mapped_column(String(20), default="waiting", index=True)
-    limit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
-    stop_price: Mapped[float | None] = mapped_column(Float, nullable=True)
-    available_at: Mapped[int] = mapped_column(Integer)
-    expires_at: Mapped[int] = mapped_column(Integer)
-    snapshot: Mapped[dict] = mapped_column(JSON)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class PaperNotification(Base):

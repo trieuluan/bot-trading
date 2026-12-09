@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { STRATEGIES, STRATEGY_ORDER } from '../lib/brain-data';
+import { fetchBrainStrategies, type BrainStrategyApiItem } from '../lib/c7-api';
 import type { StrategyId } from '../types/brain';
 import type { EnvMode, ShellPageId } from '../lib/shell-config';
 
@@ -151,6 +152,22 @@ const REGISTRY_SPECS: StrategyRegistrySpec[] = [
       'Holdout: Chưa tiêu thụ (niêm phong)',
     ],
   },
+  {
+    id: 'rsi2_mean_reversion',
+    displayName: 'RSI-2 Mean Reversion (D1)',
+    version: STRATEGIES.rsi2_mean_reversion.version,
+    configHash: STRATEGIES.rsi2_mean_reversion.configHash,
+    requires: ['candles_d1 (warmup >= 200)', 'sma_200', 'atr_14'],
+    timeframeLabel: 'D1 · 5 tham số',
+    paramsCode: 'rsi=2 · low=10 · trend_sma=200 · exit_sma=5 · max_hold=5 · stop=2 ATR',
+    exitRule: 'SL = 2 × ATR14 · Thoát khi Close > SMA5 hoặc sau 5 nến D1',
+    gateStatus: 'insufficient',
+    gateBadgeLabel: 'Thu thập FWD1 (D1)',
+    validationLines: [
+      'Khung D1 độc lập · Không trùng giờ vào với H4',
+      'DSR: insufficient (< 100 cụm OOS) · Holdout: Niêm phong',
+    ],
+  },
 ];
 
 type StrategyEnvToggles = Record<StrategyId, Record<EnvMode, boolean>>;
@@ -158,7 +175,8 @@ type StrategyEnvToggles = Record<StrategyId, Record<EnvMode, boolean>>;
 const DEFAULT_TOGGLES: StrategyEnvToggles = {
   donchian_ts_momentum: { paper: true, demo: true, shadow: true },
   ema_pullback: { paper: true, demo: true, shadow: true },
-  bb_squeeze_breakout: { paper: false, demo: true, shadow: true },
+  bb_squeeze_breakout: { paper: true, demo: true, shadow: true },
+  rsi2_mean_reversion: { paper: true, demo: true, shadow: true },
 };
 
 const STORAGE_KEY = 'sd_strategy_env_toggles_v1';
@@ -225,6 +243,25 @@ export function StrategyRegistryPage({
   onNavigate,
 }: StrategyRegistryPageProps) {
   const [toggles, setToggles] = useState<StrategyEnvToggles>(loadToggles);
+  const [liveStats, setLiveStats] = useState<Record<string, BrainStrategyApiItem>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchBrainStrategies()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.strategies)) {
+          const map: Record<string, BrainStrategyApiItem> = {};
+          for (const item of res.strategies) map[item.id] = item;
+          setLiveStats(map);
+        }
+      })
+      .catch(() => {
+        // offline fallback keeps registry specs visible
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -389,6 +426,17 @@ export function StrategyRegistryPage({
         <div className="divide-y divide-border-subtle">
           {REGISTRY_SPECS.map((spec) => {
             const envState = toggles[spec.id];
+            const live = liveStats[spec.id];
+            const displayVersion = live ? `v${live.version}` : spec.version;
+            const displayHash = live ? live.config_hash.slice(0, 12) : spec.configHash;
+            const dynamicLines = live
+              ? [
+                  `FWD runtime: ${live.forward_days.toFixed(1)} ngày · would_block: ${live.would_block_count}`,
+                  `PAPER: ${live.paper.trades} lệnh (open ${live.paper.open ?? 0})${live.paper.mean_r !== null ? ` · Mean ${live.paper.mean_r.toFixed(2)}R` : ''}`,
+                  `DEMO: ${live.demo.trades} lệnh (open ${live.demo.open ?? 0})${live.demo.mean_r !== null ? ` · Mean ${live.demo.mean_r.toFixed(2)}R` : ''}`,
+                  `Shadow counterfactual: ${live.shadow_counterfactual.trades} trace${live.shadow_counterfactual.mean_r !== null ? ` · Mean ${live.shadow_counterfactual.mean_r.toFixed(2)}R` : ''}`,
+                ]
+              : spec.validationLines;
             return (
               <article
                 key={spec.id}
@@ -400,10 +448,10 @@ export function StrategyRegistryPage({
                     {spec.displayName}
                   </h3>
                   <div className="font-mono text-[11px] text-text-muted">
-                    {spec.id} · {spec.version} · {spec.configHash}
+                    {spec.id} · {displayVersion} · {displayHash}
                   </div>
                   <div className="mt-1 flex flex-wrap gap-1.5">
-                    {spec.requires.map((req) => (
+                    {(live?.requires ?? spec.requires).map((req) => (
                       <span
                         key={req}
                         className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-text-secondary"
@@ -429,7 +477,7 @@ export function StrategyRegistryPage({
                 <div className="flex flex-col items-start gap-1.5 text-xs lg:col-span-3">
                   <GateBadge status={spec.gateStatus} label={spec.gateBadgeLabel} />
                   <div className="flex flex-col gap-0.5 text-[11px] text-text-muted">
-                    {spec.validationLines.map((line) => (
+                    {dynamicLines.map((line) => (
                       <span key={line}>{line}</span>
                     ))}
                   </div>

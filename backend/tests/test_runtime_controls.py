@@ -116,12 +116,12 @@ def test_switch_off_blocks_entry_but_not_stop_management(client, monkeypatch):
 
 
 # --- runner/worker integration: DB switch read every close, stop keeps managing open positions ---
-from datetime import datetime, timezone  # noqa: E402
 
 from backend.app import db  # noqa: E402
 from backend.app.db import RunnerPosition  # noqa: E402
 from backend.app.market import Candle  # noqa: E402
-from backend.tests.test_runner import CLOSE, H4, Broker, baseline, candles, go as run_close  # noqa: E402
+from backend.tests.test_runner import CLOSE, H4, Broker, baseline, candles  # noqa: E402
+from backend.tests.test_runner import go as run_close  # noqa: E402
 from bot import runner_worker as w  # noqa: E402
 
 

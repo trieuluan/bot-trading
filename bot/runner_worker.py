@@ -1,18 +1,21 @@
-"""H4/D1 closed-candle runner worker. Entry on/off lives in the DB (runtime_controls), read per entry by the runner.
+"""H4/D1 closed-candle runner worker for MEXC Futures and Exness Forex/Gold.
 
-Per tick: heartbeat -> 00:00 UTC equity snapshot -> quote-driven stops -> new closed candles -> process_close.
-Startup: recover() per account. Shadow mode only writes traces (runner enforces); demo is blocked until c6_passed().
+Per tick: heartbeat -> 00:00 UTC equity snapshot -> quote-driven stops -> new closed candles -> process_close
+-> Brain sensors & Tier-1 would_block -> counterfactual shadow trace resolution.
 """
+
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
-from backend.app import runner
+from backend.app import brain, runner
 from backend.app.market import Candle
 
 log = logging.getLogger("runner_worker")
+
 
 @dataclass
 class Target:
@@ -20,24 +23,30 @@ class Target:
     account: str
     symbol: str
     strategy: str
-    mode: str                      # shadow | paper | demo
-    broker: object                 # runner Broker (find_order/submit/close) + .stop_capable
-    candles: Callable              # (timeframe, candle_close) -> list[Candle], oldest first
-    quote: Callable                # () -> {"bid","ask","time"} or None
-    equity: Callable               # () -> (equity, as_of_epoch, source) or None
+    mode: str  # shadow | paper | demo
+    broker: object  # runner Broker (find_order/submit/close) + .stop_capable
+    candles: Callable  # (timeframe, candle_close) -> list[Candle] | None, oldest first
+    quote: Callable  # () -> {"bid","ask","time"} or None
+    equity: Callable  # () -> (equity, as_of_epoch, source) or None
     size: float
     timeframes: tuple = runner.TIMEFRAMES
-    start_at: int = 0              # FWD1: closes before this epoch are never evaluated (forward starts on a fresh bar)
-    risk_pct: float = 0.0          # >0: size = risk_pct * equity / (stop distance); else fixed `size`
-    config: dict = None            # pinned strategy config (locked params)
-    label: str = None              # trace label, e.g. "exploratory/paper_only"
-    beta: Callable = None          # (timeframe, close) -> {symbol: [(close_ts, close)]} for the BTC-beta cap; None = all beta
-    pair_policy: str = "one"       # "per_plugin" (FWD1): every plugin holds its own position on a pair
-    daily_loss: str = "halt"       # "observe" (FWD1 paper): log would_halt, never latch/block
-    caps: object = None            # UI1: risk_caps.RiskCaps of the loaded epoch; None = admission defaults
-    epoch_id: int = None           # UI1: epoch the caps came from (tags positions/traces/events)
-    entry_from: int = 0            # UI1: first H4 close new entries may use after (re)start
-    done: dict = field(default_factory=dict)  # timeframe -> last candle_close handed to the runner
+    start_at: int = 0
+    risk_pct: float = 0.0
+    config: dict = None
+    label: str = None
+    beta: Callable = None
+    pair_policy: str = "one"
+    daily_loss: str = "halt"
+    caps: object = None
+    epoch_id: int = None
+    entry_from: int = 0
+    cluster: str = "btc_beta"
+    quote_to_account: Callable | float = 1.0
+    features_fn: Callable = None
+    gate_mode: str = "observe"
+    raw_candles: Callable = None
+    done: dict = field(default_factory=dict)
+
 
 def aggregate(candles, step, frame):
     """Complete `frame`-second buckets from `step`-second candles; partial buckets are dropped."""
@@ -47,20 +56,119 @@ def aggregate(candles, step, frame):
     for start in sorted(bucket):
         rows = bucket[start]
         if len(rows) == per and all(r.time == start + i * step for i, r in enumerate(rows)):
-            out.append(Candle(start, rows[0].open, max(r.high for r in rows), min(r.low for r in rows),
-                              rows[-1].close, sum(r.volume for r in rows)))
+            out.append(
+                Candle(
+                    start,
+                    rows[0].open,
+                    max(r.high for r in rows),
+                    min(r.low for r in rows),
+                    rows[-1].close,
+                    sum(r.volume for r in rows),
+                )
+            )
     return out
 
-def risk_size(rows, equity, risk_pct, strategy_config):
-    """Units so that the stop distance (stop_atr x ATR) risks risk_pct of equity; 0 if inputs unusable."""
+
+def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
+    """Clean & re-time closed Exness H4/D1 candles across scheduled weekend/daily closures.
+
+    Returns None when the market is closed for that bucket so the worker skips evaluation without
+    recording false missing_candle errors; returns a list ending at `candle_close - timeframe` when active,
+    or fails closed with incomplete/gapped data if an unscheduled data hole is present.
+    """
+    from backend.app.exness_sessions import _closed_bucket, regular_session_gap
+
+    if timeframe == 14400:
+        if _closed_bucket(candle_close - 14400, 14400, symbol=symbol):
+            return None
+        closed = [c for c in sorted(h4_rows, key=lambda x: x.time) if c.time + 14400 <= candle_close]
+        if not closed:
+            return []
+        if closed[-1].time + 14400 < candle_close and regular_session_gap(closed[-1].time, candle_close, step=14400, symbol=symbol):
+            return None
+        seq = [closed[0]]
+        for cur in closed[1:]:
+            prev = seq[-1]
+            diff = cur.time - prev.time
+            if diff == 14400:
+                seq.append(cur)
+            elif diff > 14400 and regular_session_gap(prev.time, cur.time, step=14400, symbol=symbol):
+                seq.append(cur)
+            elif diff > 14400:
+                seq = [cur]
+        end_open = seq[-1].time
+        n = len(seq)
+        return [
+            Candle(end_open - (n - 1 - i) * 14400, c.open, c.high, c.low, c.close, c.volume)
+            for i, c in enumerate(seq)
+        ]
+
+    if timeframe == 86400:
+        closed_h4 = [c for c in sorted(h4_rows, key=lambda x: x.time) if c.time + 14400 <= candle_close]
+        day_buckets: dict[int, list[Candle]] = {}
+        for c in closed_h4:
+            day_open = c.time // 86400 * 86400
+            if day_open + 86400 <= candle_close:
+                day_buckets.setdefault(day_open, []).append(c)
+        d_bars = [
+            Candle(
+                day_open,
+                rows[0].open,
+                max(r.high for r in rows),
+                min(r.low for r in rows),
+                rows[-1].close,
+                sum(r.volume for r in rows),
+            )
+            for day_open, rows in sorted(day_buckets.items())
+            if len(rows) >= 3
+        ]
+        target_day = candle_close - 86400
+        # Weekend/non-trading UTC day (fewer than 3 H4 bars): skip cleanly when market is closed
+        if target_day not in {d.time for d in d_bars} and datetime.fromtimestamp(target_day, timezone.utc).weekday() in (5, 6):
+            return None
+        if not d_bars:
+            return []
+        seq = [d_bars[0]]
+        for cur in d_bars[1:]:
+            prev = seq[-1]
+            diff = cur.time - prev.time
+            if diff == 86400:
+                seq.append(cur)
+            elif diff <= 3 * 86400 and all(
+                datetime.fromtimestamp(t, timezone.utc).weekday() in (5, 6)
+                for t in range(prev.time + 86400, cur.time, 86400)
+            ):
+                seq.append(cur)
+            else:
+                seq = [cur]
+        end_open = seq[-1].time
+        n = len(seq)
+        return [
+            Candle(end_open - (n - 1 - i) * 86400, c.open, c.high, c.low, c.close, c.volume)
+            for i, c in enumerate(seq)
+        ]
+
+    raise ValueError(f"unsupported timeframe {timeframe}")
+
+
+def risk_size(rows, equity, risk_pct, strategy_config, quote_to_account=1.0):
+    """Units so that the stop distance (stop_atr x ATR * q2a) risks risk_pct of equity; 0 if inputs unusable."""
     from backend.app.strategies._common import atr
+
     cfg = strategy_config or {}
     period, mult = cfg.get("atr_period", 14), cfg.get("stop_atr", 2.0)
-    if not rows or len(rows) <= period or not equity or equity <= 0:
+    if (
+        not rows
+        or len(rows) <= period
+        or not equity
+        or equity <= 0
+        or not quote_to_account
+        or quote_to_account <= 0
+    ):
         return 0.0
-    distance = atr(rows, period) * mult
-    # 0.99: keep float noise from tripping admission's `risk > 0.5% equity` check.
+    distance = atr(rows, period) * mult * float(quote_to_account)
     return risk_pct * 0.99 * equity / distance if distance > 0 else 0.0
+
 
 def snapshot_tick(targets, now):
     """Record the day's baseline once per account inside the 60s window after 00:00 UTC."""
@@ -75,9 +183,42 @@ def snapshot_tick(targets, now):
                 return True
     return False
 
+
 def startup(targets, now=None):
     for account in {(t.account, id(t.broker)): t for t in targets}.values():
         runner.recover(account.account, account.broker, now)
+
+
+def _advance_shadows(venue, symbol, tf, raw_rows):
+    from backend.app.db import Session
+
+    if not raw_rows:
+        return
+    try:
+        with Session.begin() as s:
+            if tf == 14400:
+                brain.advance_shadow_traces(
+                    s,
+                    market=venue,
+                    symbol=symbol,
+                    candles=raw_rows,
+                    timeframe=tf,
+                    max_hold_bars=30,
+                    strategies_filter=("donchian_ts_momentum", "ema_pullback", "bb_squeeze_breakout"),
+                )
+            else:
+                brain.advance_shadow_traces(
+                    s,
+                    market=venue,
+                    symbol=symbol,
+                    candles=raw_rows,
+                    timeframe=tf,
+                    max_hold_bars=5,
+                    strategies_filter=("rsi2_mean_reversion",),
+                )
+    except Exception:
+        log.exception("shadow advance failed %s %s %s", venue, symbol, tf)
+
 
 def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=None):
     now = int(time.time()) if now is None else int(now)
@@ -87,17 +228,25 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
         if got:
             runner.observe_daily_loss(got[0], now, t.caps.daily_loss if t.caps else 0.05, t.epoch_id)
     for t in {(t.account, id(t.broker)): t for t in targets}.values():
-        try:  # paper worker closes stops itself: adopt those exits so the pair/exposure are freed
+        try:
             runner.recover(t.account, t.broker, now)
         except Exception:
             log.exception("reconcile failed %s", t.account)
     results = []
+    shadow_done: set[tuple[str, str, int, int]] = set()
     for t in targets:
         quote = t.quote()
         quote_at = int(quote["time"]) if quote else None
         if quote:
-            results += runner.on_quote(account=t.account, symbol=t.symbol, bid=quote["bid"], ask=quote["ask"],
-                                       quote_at=quote_at, broker=t.broker, now=now)
+            results += runner.on_quote(
+                account=t.account,
+                symbol=t.symbol,
+                bid=quote["bid"],
+                ask=quote["ask"],
+                quote_at=quote_at,
+                broker=t.broker,
+                now=now,
+            )
         for tf in t.timeframes:
             close = now // tf * tf
             if close < t.start_at:
@@ -107,30 +256,89 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
             except Exception:
                 log.exception("candle fetch failed %s %s", t.symbol, tf)
                 rows = []
+            if rows is None:
+                runner.heartbeat(
+                    f"{worker}:{t.account}:{t.symbol}",
+                    now=now,
+                    timeframe=tf,
+                    last_candle_close=close,
+                    quote_at=quote_at,
+                    stop_capable=bool(getattr(t.broker, "stop_capable", False)),
+                )
+                t.done[tf] = close
+                continue
             last = rows[-1].time + tf if rows else t.done.get(tf)
-            issues = runner.heartbeat(f"{worker}:{t.account}:{t.symbol}", now=now, timeframe=tf,
-                                      last_candle_close=last, quote_at=quote_at,
-                                      stop_capable=bool(getattr(t.broker, "stop_capable", False)))
+            issues = runner.heartbeat(
+                f"{worker}:{t.account}:{t.symbol}",
+                now=now,
+                timeframe=tf,
+                last_candle_close=last,
+                quote_at=quote_at,
+                stop_capable=bool(getattr(t.broker, "stop_capable", False)),
+            )
             if t.done.get(tf) == close:
                 continue
+            s_key = (t.venue, t.symbol, tf, close)
+            if s_key not in shadow_done:
+                shadow_done.add(s_key)
+                raw = t.raw_candles(tf, close) if t.raw_candles else rows
+                _advance_shadows(t.venue, t.symbol, tf, raw or rows)
             try:
                 got = t.equity()
-                size = (risk_size(rows, got[0] if got else 0, t.risk_pct, t.config) if t.risk_pct else t.size)
+                q2a = t.quote_to_account() if callable(t.quote_to_account) else t.quote_to_account
+                local_issues = list(issues) + ([] if got else ["equity_unavailable"])
+                if not q2a or q2a <= 0:
+                    local_issues.append("conversion_unavailable")
+                    q2a_val = 1.0
+                    size = 0.0
+                else:
+                    q2a_val = float(q2a)
+                    size = (
+                        risk_size(rows, got[0] if got else 0, t.risk_pct, t.config, q2a_val)
+                        if t.risk_pct
+                        else t.size
+                    )
+                beta_map = t.beta(tf, close) if t.beta else None
+                features = t.features_fn(tf, close, rows, quote, beta_map) if t.features_fn else None
+                would_block = brain.evaluate_physical_gates(venue=t.venue, features=features) if features else None
                 res = runner.process_close(
-                    venue=t.venue, account=t.account, symbol=t.symbol, strategy=t.strategy, timeframe=tf,
-                    candle_close=close, candles=rows, mode=t.mode, broker=t.broker, size=size,
-                    config=t.config, label=t.label, daily_loss=t.daily_loss, pair_policy=t.pair_policy,
-                    beta_candles=t.beta(tf, close) if t.beta else None,
-                    equity=got[0] if got else 0, equity_at=datetime.fromtimestamp(got[1] if got else 0, timezone.utc),
-                    health_issues=issues + ([] if got else ["equity_unavailable"]),
-                    c6_passed=bool(c6_passed()), now=now, caps=t.caps, epoch_id=t.epoch_id, entry_from=t.entry_from)
-            except Exception:  # fail closed: next tick retries; the runner claim keeps this exactly-once
+                    venue=t.venue,
+                    account=t.account,
+                    symbol=t.symbol,
+                    strategy=t.strategy,
+                    timeframe=tf,
+                    candle_close=close,
+                    candles=rows,
+                    mode=t.mode,
+                    broker=t.broker,
+                    size=size,
+                    quote_to_account=q2a_val,
+                    config=t.config,
+                    label=t.label,
+                    daily_loss=t.daily_loss,
+                    pair_policy=t.pair_policy,
+                    beta_candles=beta_map,
+                    equity=got[0] if got else 0,
+                    equity_at=datetime.fromtimestamp(got[1] if got else 0, timezone.utc),
+                    health_issues=local_issues,
+                    c6_passed=bool(c6_passed()),
+                    now=now,
+                    caps=t.caps,
+                    epoch_id=t.epoch_id,
+                    entry_from=t.entry_from,
+                    cluster=t.cluster,
+                    features=features,
+                    would_block=would_block,
+                    gate_mode=t.gate_mode,
+                )
+            except Exception:
                 log.exception("process_close failed %s %s", t.symbol, tf)
                 continue
             if res["status"] not in ("retry", "busy"):
                 t.done[tf] = close
             results.append(res)
     return results
+
 
 def main(targets, interval=5, c6_passed=lambda: False, stop=None, run_id=None):
     startup(targets)
@@ -148,6 +356,7 @@ def main(targets, interval=5, c6_passed=lambda: False, stop=None, run_id=None):
 def c6_passed(account, now=None, max_age=300):
     """Real C6 gate: the executor recently verified this demo account AND broker stop modification works."""
     from backend.app.db import ExnessExecutionState, Session
+
     now = time.time() if now is None else now
     try:
         with Session() as s:
@@ -155,45 +364,110 @@ def c6_passed(account, now=None, max_age=300):
             snap = row.snapshot if row else {}
     except Exception:
         return False
-    return (snap.get("stop_management_available") is True and snap.get("account_mode") == "demo"
-            and 0 <= now - snap.get("verified_at", 0) <= max_age)
+    return (
+        snap.get("stop_management_available") is True
+        and snap.get("account_mode") == "demo"
+        and 0 <= now - snap.get("verified_at", 0) <= max_age
+    )
+
 
 def _stored(source, symbol, timeframe, price_type=None):
     from sqlalchemy import select
 
     from backend.app.db import MarketCandle, Session, WorkspaceCandle
+
     def read(tf, close, bars=400):
         with Session() as s:
             if price_type is None:
-                rows = s.execute(select(MarketCandle.time, MarketCandle.open, MarketCandle.high, MarketCandle.low,
-                                        MarketCandle.close, MarketCandle.volume).where(
-                    MarketCandle.source == source, MarketCandle.symbol == symbol, MarketCandle.timeframe == timeframe,
-                    MarketCandle.time < close).order_by(MarketCandle.time.desc()).limit(bars * tf // 900)).all()
+                rows = s.execute(
+                    select(
+                        MarketCandle.time,
+                        MarketCandle.open,
+                        MarketCandle.high,
+                        MarketCandle.low,
+                        MarketCandle.close,
+                        MarketCandle.volume,
+                    )
+                    .where(
+                        MarketCandle.source == source,
+                        MarketCandle.symbol == symbol,
+                        MarketCandle.timeframe == timeframe,
+                        MarketCandle.time < close,
+                    )
+                    .order_by(MarketCandle.time.desc())
+                    .limit(bars * tf // 900)
+                ).all()
             else:
-                rows = s.execute(select(WorkspaceCandle.time, WorkspaceCandle.open, WorkspaceCandle.high,
-                                        WorkspaceCandle.low, WorkspaceCandle.close, WorkspaceCandle.tick_volume).where(
-                    WorkspaceCandle.workspace_id == source, WorkspaceCandle.symbol == symbol,
-                    WorkspaceCandle.timeframe == timeframe, WorkspaceCandle.price_type == price_type,
-                    WorkspaceCandle.time < close).order_by(WorkspaceCandle.time.desc()).limit(400 * tf // 14400 + 6)).all()
+                rows = s.execute(
+                    select(
+                        WorkspaceCandle.time,
+                        WorkspaceCandle.open,
+                        WorkspaceCandle.high,
+                        WorkspaceCandle.low,
+                        WorkspaceCandle.close,
+                        WorkspaceCandle.tick_volume,
+                    )
+                    .where(
+                        WorkspaceCandle.workspace_id == source,
+                        WorkspaceCandle.symbol == symbol,
+                        WorkspaceCandle.timeframe == timeframe,
+                        WorkspaceCandle.price_type == price_type,
+                        WorkspaceCandle.time < close,
+                    )
+                    .order_by(WorkspaceCandle.time.desc())
+                    .limit(400 * tf // 14400 + 24)
+                ).all()
         return [Candle(t, o, h, lo, c, float(v or 0)) for t, o, h, lo, c, v in reversed(rows)]
+
     return read
 
+
 FWD1_LABEL = "exploratory/paper_only"
-# Locked FWD1 params = plugin v1.0.0 defaults, frozen here so a later plugin default change cannot move the study
-# (test_fwd1 asserts they still equal config_schema). Changing any value is a new study (FWD2).
 FWD1_CONFIGS = {
-    "donchian_ts_momentum": {"version": 1, "strategy": "donchian_ts_momentum", "entry_window": 20, "exit_window": 10,
-                             "atr_period": 14, "stop_atr": 2.0},
-    "ema_pullback": {"version": 1, "strategy": "ema_pullback", "fast": 50, "slow": 200, "atr_period": 14,
-                     "stop_atr": 2.0},
-    "bb_squeeze_breakout": {"version": 1, "strategy": "bb_squeeze_breakout", "bb_period": 20, "bb_std": 2.0,
-                            "squeeze_lookback": 100, "stop_atr": 2.0},
-    "rsi2_mean_reversion": {"version": 1, "strategy": "rsi2_mean_reversion", "rsi_period": 2, "rsi_low": 10,
-                            "trend_sma": 200, "exit_sma": 5, "max_hold": 5, "atr_period": 14, "stop_atr": 2.0},
+    "donchian_ts_momentum": {
+        "version": 1,
+        "strategy": "donchian_ts_momentum",
+        "entry_window": 20,
+        "exit_window": 10,
+        "atr_period": 14,
+        "stop_atr": 2.0,
+    },
+    "ema_pullback": {
+        "version": 1,
+        "strategy": "ema_pullback",
+        "fast": 50,
+        "slow": 200,
+        "atr_period": 14,
+        "stop_atr": 2.0,
+    },
+    "bb_squeeze_breakout": {
+        "version": 1,
+        "strategy": "bb_squeeze_breakout",
+        "bb_period": 20,
+        "bb_std": 2.0,
+        "squeeze_lookback": 100,
+        "stop_atr": 2.0,
+    },
+    "rsi2_mean_reversion": {
+        "version": 1,
+        "strategy": "rsi2_mean_reversion",
+        "rsi_period": 2,
+        "rsi_low": 10,
+        "trend_sma": 200,
+        "exit_sma": 5,
+        "max_hold": 5,
+        "atr_period": 14,
+        "stop_atr": 2.0,
+    },
 }
-FWD1_TIMEFRAMES = {"donchian_ts_momentum": (14400,), "ema_pullback": (14400,), "bb_squeeze_breakout": (14400,),
-                   "rsi2_mean_reversion": (86400,)}
-FWD1_RISK_PCT = 0.005  # epoch-1 default (risk_caps.DEFAULTS); the live value comes from the current epoch (UI1)
+FWD1_TIMEFRAMES = {
+    "donchian_ts_momentum": (14400,),
+    "ema_pullback": (14400,),
+    "bb_squeeze_breakout": (14400,),
+    "rsi2_mean_reversion": (86400,),
+}
+FWD1_RISK_PCT = 0.005
+
 
 def load_epoch(now=None):
     """Current risk cap epoch -> (RiskCaps, epoch_id). Read once at startup; caps change only while the bot is stopped."""
@@ -201,20 +475,23 @@ def load_epoch(now=None):
 
     from backend.app import risk_caps
     from backend.app.db import RiskCapEpoch, Session
+
     with Session() as s:
         e = s.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
         if e is None:
             raise SystemExit("No risk cap epoch: run migrations")
         return risk_caps.validate_caps(risk_caps.from_row(e)), e.id
 
+
 def study_spec_inputs():
     """The study's `start_at` = the env the runner boots with. Changing it moves spec_hash (new study, UI1)."""
-    import os
     return {"start_at": int(os.environ.get("RUNNER_FUTURES_START_AT", "0"))}
+
 
 def start_epoch_run(epoch_id, now):
     """Append a run interval (clock counts running time only). New caps apply from the next H4 close after `now`."""
     from backend.app.db import RiskCapEpochRuntime, Session
+
     h4 = runner.TIMEFRAMES[0]
     effective = (now // h4 + 1) * h4
     with Session.begin() as s:
@@ -223,36 +500,50 @@ def start_epoch_run(epoch_id, now):
         s.flush()
         return run.id, effective
 
+
 def touch_epoch_run(run_id, now):
     from backend.app.db import RiskCapEpochRuntime, Session
+
     with Session.begin() as s:
         s.get(RiskCapEpochRuntime, run_id).ended_at = now
 
+
 def fwd1_targets(symbols, start_at, caps=None, epoch_id=None, entry_from=0):
-    """All 4 plugins x symbols enter paper in ONE shared MEXC paper wallet (one position per pair across plugins).
-    Daily loss is observe-only (would_halt event, no latch). No Live/exchange path exists for these targets."""
+    """All 4 plugins x symbols enter paper in ONE shared MEXC paper wallet."""
     if start_at <= 0 or start_at % runner.TIMEFRAMES[0]:
         raise ValueError("RUNNER_FUTURES_START_AT must be an H4 boundary (UTC epoch)")
-    from backend.app.runner_broker import MexcPaperBroker
-    out, broker = [], MexcPaperBroker()
     from backend.app import risk_caps
+    from backend.app.runner_broker import MexcPaperBroker
+
+    out, broker = [], MexcPaperBroker()
     caps = caps or risk_caps.DEFAULTS
     for name, cfg in FWD1_CONFIGS.items():
-        out += futures_targets(symbols, 0.0, name, timeframes=FWD1_TIMEFRAMES[name], start_at=start_at,
-                               risk_pct=caps.risk_per_trade, config=cfg, label=FWD1_LABEL,
-                               daily_loss="observe" if caps.daily_loss_mode == "would_halt" else "halt",
-                               pair_policy="per_plugin", broker=broker)
+        out += futures_targets(
+            symbols,
+            0.0,
+            name,
+            timeframes=FWD1_TIMEFRAMES[name],
+            start_at=start_at,
+            risk_pct=caps.risk_per_trade,
+            config=cfg,
+            label=FWD1_LABEL,
+            daily_loss="observe" if caps.daily_loss_mode == "would_halt" else "halt",
+            pair_policy="per_plugin",
+            broker=broker,
+        )
     for t in out:
         t.caps, t.epoch_id, t.entry_from = caps, epoch_id, entry_from
-    out.sort(key=lambda t: (t.symbol, t.strategy))  # same admission order as the PORT harness (symbol, strategy)
+    out.sort(key=lambda t: (t.symbol, t.strategy))
     assert all(t.mode == "paper" and t.venue == "mexc" and t.account == "mexc_paper" for t in out)
     return out
 
+
 _BETA_CACHE = {}
 
+
 def beta_series(symbols, read_for):
-    """beta_candles for risk_admission.btc_beta: {symbol: [(close_ts, close)]}, 90d+1 closed bars at the target timeframe.
-    Cached per (timeframe, close) so every target of a bar shares one read; missing history => the cap treats it as beta."""
+    """beta_candles for risk_admission.btc_beta: {symbol: [(close_ts, close)]}, 90d+1 closed bars at the target timeframe."""
+
     def get(tf, close):
         key = (tf, close)
         if key not in _BETA_CACHE:
@@ -261,81 +552,372 @@ def beta_series(symbols, read_for):
             need = 90 * 86400 // tf + 1
             _BETA_CACHE[key] = {
                 sym: [(c.time + tf, c.close) for c in aggregate(read_for[sym](tf, close, bars=need + 1), 900, tf)[-need:]]
-                for sym in symbols}
+                for sym in symbols
+            }
         return _BETA_CACHE[key]
+
     return get
 
-def futures_targets(symbols, size, strategy="donchian_ts_momentum", *, mode="paper", timeframes=runner.TIMEFRAMES,
-                    start_at=0, risk_pct=0.0, config=None, label=None, daily_loss="halt", broker=None, pair_policy="one"):
+
+def _mexc_features(symbol, h4_read, fee_getter, funding_getter):
+    def build(tf, close, eval_rows, quote, beta_map):
+        h4_rows = eval_rows if tf == 14400 else aggregate(h4_read(14400, close), 900, 14400)
+        return brain.compute_brain_features(
+            venue="mexc",
+            symbol=symbol,
+            as_of=close,
+            timeframe=tf,
+            eval_candles=eval_rows or [],
+            h4_candles=h4_rows,
+            quote=quote,
+            funding=funding_getter(close),
+            fee_rate=fee_getter(),
+            beta_candles=beta_map,
+        )
+
+    return build
+
+
+def futures_targets(
+    symbols,
+    size,
+    strategy="donchian_ts_momentum",
+    *,
+    mode="paper",
+    timeframes=runner.TIMEFRAMES,
+    start_at=0,
+    risk_pct=0.0,
+    config=None,
+    label=None,
+    daily_loss="halt",
+    broker=None,
+    pair_policy="one",
+):
     from backend.app import paper
-    from backend.app.db import PaperWallet, Session
+    from backend.app.db import PaperFunding, PaperWallet, Session
     from backend.app.futures_symbols import SYMBOLS
     from backend.app.mexc import SOURCE, TIMEFRAME
     from backend.app.runner_broker import MexcPaperBroker
+
     broker, out, readers = broker or MexcPaperBroker(), [], {}
     beta = beta_series(list(symbols), readers) if "BTC_USDT" in symbols else None
+
     def equity():
         with Session() as s:
             cash, unrealized, _ = paper.portfolio(s)
         return cash + unrealized, int(time.time()), "mexc_paper_wallet"
+
     for symbol in symbols:
         if symbol not in SYMBOLS:
             raise ValueError(f"unsupported futures symbol {symbol}")
+
         def quote(symbol=symbol):
             with Session() as s:
                 q = (s.get(PaperWallet, SYMBOLS.index(symbol) + 1) or PaperWallet()).quote
             return {"bid": q["bid1"], "ask": q["ask1"], "time": q["time"]} if q else None
+
+        def fee_rate(symbol=symbol):
+            with Session() as s:
+                w = s.get(PaperWallet, 1)
+                return float(w.fee_bps) / 10000.0 if w else 0.0008
+
+        def funding_info(close, symbol=symbol):
+            with Session() as s:
+                w = s.get(PaperWallet, SYMBOLS.index(symbol) + 1)
+                q = w.quote if w else None
+                if q and q.get("fundingRate") is not None and q.get("time"):
+                    q_ts = min(int(q["time"]), close)
+                    if close - q_ts <= 8 * 3600:
+                        return {"value": float(q["fundingRate"]), "as_of": q_ts, "source": "mexc_quote"}
+                from sqlalchemy import select as sel
+
+                pf = s.scalar(sel(PaperFunding).where(PaperFunding.time <= close).order_by(PaperFunding.time.desc()).limit(1))
+                if pf:
+                    return {"value": float(pf.rate), "as_of": int(pf.time), "source": "paper_funding"}
+            return None
+
         read = _stored(SOURCE, symbol.replace("_", "/") + ":USDT", TIMEFRAME)
         readers[symbol] = read
-        out.append(Target("mexc", "mexc_paper", symbol, strategy, mode, broker,
-                          lambda tf, close, read=read: aggregate(read(tf, close), 900, tf), quote, equity, size,
-                          timeframes=timeframes, start_at=start_at, risk_pct=risk_pct, config=config, label=label,
-                          daily_loss=daily_loss, pair_policy=pair_policy, beta=beta))
+
+        def raw_fn(tf, close, read=read):
+            return aggregate(read(tf, close), 900, tf)
+
+        out.append(
+            Target(
+                "mexc",
+                "mexc_paper",
+                symbol,
+                strategy,
+                mode,
+                broker,
+                raw_fn,
+                quote,
+                equity,
+                size,
+                timeframes=timeframes,
+                start_at=start_at,
+                risk_pct=risk_pct,
+                config=config,
+                label=label,
+                daily_loss=daily_loss,
+                pair_policy=pair_policy,
+                beta=beta,
+                cluster="btc_beta",
+                features_fn=_mexc_features(symbol, read, fee_rate, funding_info),
+                raw_candles=raw_fn,
+            )
+        )
     return out
 
+
+def _exness_q2a_factory(symbol):
+    from backend.app.forex_conversion import conversion_to_usd
+
+    quote_ccy = "USD" if symbol.endswith("USD") else symbol[3:]
+
+    def q2a():
+        if quote_ccy == "USD":
+            return 1.0
+        try:
+            conv = conversion_to_usd(quote_ccy)
+        except Exception:
+            return None
+        if not conv.get("verified") or not conv.get("rate"):
+            return None
+        return float(conv["rate"])
+
+    return q2a
+
+
+def _exness_features_factory(symbol, h4_readers, q2a_fn):
+    def build(tf, close, eval_rows, quote, _beta):
+        fx_map = {}
+        for sym, r_fn in h4_readers.items():
+            prep = prepare_forex_candles(r_fn(14400, close), 14400, close, sym)
+            if prep:
+                fx_map[sym] = prep
+        h4_rows = eval_rows if tf == 14400 else fx_map.get(symbol, [])
+        q2a = q2a_fn() or 1.0
+        # Standard raw Exness commission ~ \$7/lot = 0.00007 USD/unit on 100k contract (zero on Raw zero/gold fallback)
+        comm_price = 0.00007 / q2a if symbol != "XAUUSD" and q2a > 0 else 0.0
+        return brain.compute_brain_features(
+            venue="exness",
+            symbol=symbol,
+            as_of=close,
+            timeframe=tf,
+            eval_candles=eval_rows or [],
+            h4_candles=h4_rows,
+            quote=quote,
+            commission_price=comm_price,
+            fee_rate=0.0,
+            slip_rate=0.0001,
+            fx_h4_by_symbol=fx_map,
+        )
+
+    return build
+
+
+def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry_from=0, mode="demo"):
+    """All 4 plugins x Exness Forex/Gold pairs with currency cluster, USD conversion & Brain sensors."""
+    from backend.app import risk_caps
+    from backend.app.db import WorkspaceCandle
+    from backend.app.exness_execution import execution_client, history, live_quote
+    from backend.app.forex_symbols import checked_symbol
+    from backend.app.runner_broker import ExnessDemoBroker
+
+    caps = caps or risk_caps.DEFAULTS
+    account = api.account_id if api is not None else "exness_shadow"
+    if api is not None:
+        client = execution_client(api)
+        broker = ExnessDemoBroker(client, live_quote, history)
+
+        def equity():
+            return float(client.snapshot()["account_state"]["equity"]), int(time.time()), "exness_snapshot"
+    else:
+        mode = "shadow"
+
+        class _ShadowBroker:
+            stop_capable = True
+
+            def find_order(self, key):
+                return None
+
+        broker = _ShadowBroker()
+
+        def equity():
+            return 10000.0, int(time.time()), "exness_shadow"
+
+    h4_readers = {checked_symbol(sym): _stored("exness_forex", checked_symbol(sym), "4h", "bid") for sym in symbols}
+    out = []
+    for sym in symbols:
+        sym = checked_symbol(sym)
+        read = h4_readers[sym]
+        q2a_fn = _exness_q2a_factory(sym)
+        feat_fn = _exness_features_factory(sym, h4_readers, q2a_fn)
+
+        def quote(symbol=sym):
+            if api is not None:
+                try:
+                    return live_quote(symbol)
+                except Exception:
+                    pass
+            from sqlalchemy import select as sel
+
+            from backend.app.db import Session
+
+            with Session() as s:
+                bid = s.scalar(
+                    sel(WorkspaceCandle)
+                    .where(
+                        WorkspaceCandle.workspace_id == "exness_forex",
+                        WorkspaceCandle.symbol == symbol,
+                        WorkspaceCandle.timeframe == "15m",
+                        WorkspaceCandle.price_type == "bid",
+                    )
+                    .order_by(WorkspaceCandle.time.desc())
+                    .limit(1)
+                )
+                ask = (
+                    s.scalar(
+                        sel(WorkspaceCandle)
+                        .where(
+                            WorkspaceCandle.workspace_id == "exness_forex",
+                            WorkspaceCandle.symbol == symbol,
+                            WorkspaceCandle.timeframe == "15m",
+                            WorkspaceCandle.price_type == "ask",
+                            WorkspaceCandle.time == bid.time,
+                        )
+                        .limit(1)
+                    )
+                    if bid
+                    else None
+                )
+            if bid and ask:
+                return {"bid": bid.close, "ask": ask.close, "time": bid.time + 900}
+            return None
+
+        def candles_for(tf, close, read=read, sym=sym):
+            return prepare_forex_candles(read(14400, close), tf, close, sym)
+
+        def raw_for(tf, close, read=read):
+            rows = read(14400, close)
+            return rows if tf == 14400 else aggregate(rows, 14400, tf)
+
+        for name, cfg in FWD1_CONFIGS.items():
+            out.append(
+                Target(
+                    "exness",
+                    account,
+                    sym,
+                    name,
+                    mode,
+                    broker,
+                    candles_for,
+                    quote,
+                    equity,
+                    0.0,
+                    timeframes=FWD1_TIMEFRAMES[name],
+                    start_at=start_at,
+                    risk_pct=caps.risk_per_trade,
+                    config=cfg,
+                    label=FWD1_LABEL,
+                    daily_loss="observe" if caps.daily_loss_mode == "would_halt" else "halt",
+                    pair_policy="per_plugin",
+                    caps=caps,
+                    epoch_id=epoch_id,
+                    entry_from=entry_from,
+                    cluster="currency",
+                    quote_to_account=q2a_fn,
+                    features_fn=feat_fn,
+                    raw_candles=raw_for,
+                )
+            )
+    out.sort(key=lambda t: (t.symbol, t.strategy))
+    return out
+
+
 def exness_targets(api, symbols, size, strategy="donchian_ts_momentum"):
-    """H4 from stored 4h bid candles; D1 aggregated from them. Missing/partial buckets fail closed in the runner."""
+    """Single-strategy Exness compatibility builder."""
     from backend.app.exness_execution import execution_client, history, live_quote
     from backend.app.runner_broker import ExnessDemoBroker
+
     client = execution_client(api)
     broker = ExnessDemoBroker(client, live_quote, history)
+
     def equity():
         return float(client.snapshot()["account_state"]["equity"]), int(time.time()), "exness_snapshot"
+
     out = []
     for symbol in symbols:
         read = _stored("exness_forex", symbol, "4h", "bid")
-        def candles(tf, close, read=read):
-            rows = read(14400, close)
-            return rows if tf == 14400 else aggregate(rows, 14400, tf)
-        out.append(Target("exness", api.account_id, symbol, strategy, "demo", broker, candles,
-                          lambda symbol=symbol: live_quote(symbol), equity, size))
+        q2a_fn = _exness_q2a_factory(symbol)
+
+        def candles(tf, close, read=read, symbol=symbol):
+            return prepare_forex_candles(read(14400, close), tf, close, symbol)
+
+        out.append(
+            Target(
+                "exness",
+                api.account_id,
+                symbol,
+                strategy,
+                "demo",
+                broker,
+                candles,
+                lambda symbol=symbol: live_quote(symbol),
+                equity,
+                size,
+                cluster="currency",
+                quote_to_account=q2a_fn,
+            )
+        )
     return out
 
+
 def run():
-    import os
     import signal
     import threading
+
     logging.basicConfig(level=logging.INFO)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     targets, accounts, run_id = [], set(), None
+    caps, epoch_id = load_epoch()
+    run_id, entry_from = start_epoch_run(epoch_id, int(time.time()))
     fsyms = [x for x in os.getenv("RUNNER_FUTURES_SYMBOLS", "").split(",") if x]
-    if fsyms and os.getenv("RUNNER_FUTURES_START_AT"):  # FWD1 forward study (4 plugins, shared paper wallet)
-        caps, epoch_id = load_epoch()
-        run_id, entry_from = start_epoch_run(epoch_id, int(time.time()))
+    if fsyms and os.getenv("RUNNER_FUTURES_START_AT"):
         targets += fwd1_targets(fsyms, int(os.environ["RUNNER_FUTURES_START_AT"]), caps, epoch_id, entry_from)
     elif fsyms:
         targets += futures_targets(fsyms, float(os.environ["RUNNER_FUTURES_SIZE"]))
     esyms = [x for x in os.getenv("RUNNER_EXNESS_SYMBOLS", "").split(",") if x]
     if esyms:
-        from backend.app.exness_feed import connect_exness
-        api = connect_exness()
-        targets += exness_targets(api, esyms, float(os.environ["RUNNER_EXNESS_SIZE"]))
-        accounts.add(api.account_id)
+        exness_mode = os.getenv("RUNNER_EXNESS_MODE", "demo")
+        if os.getenv("RUNNER_EXNESS_SIZE"):
+            from backend.app.exness_feed import connect_exness
+
+            api = connect_exness()
+            targets += exness_targets(api, esyms, float(os.environ["RUNNER_EXNESS_SIZE"]))
+            accounts.add(api.account_id)
+        else:
+            api = None
+            if exness_mode == "demo" and os.getenv("EXNESS_API_KEY") and os.getenv("EXNESS_ACCOUNT_ID"):
+                from backend.app.exness_feed import connect_exness
+
+                api = connect_exness()
+                accounts.add(api.account_id)
+            else:
+                exness_mode = "shadow"
+            targets += fwd_exness_targets(api, esyms, caps=caps, epoch_id=epoch_id, entry_from=entry_from, mode=exness_mode)
     if not targets:
-        raise SystemExit("No runner targets: set RUNNER_FUTURES_SYMBOLS and/or RUNNER_EXNESS_SYMBOLS (+ *_SIZE)")
-    main(targets, c6_passed=lambda: bool(accounts) and all(c6_passed(a) for a in accounts), stop=stop, run_id=run_id)
+        raise SystemExit("No runner targets: set RUNNER_FUTURES_SYMBOLS and/or RUNNER_EXNESS_SYMBOLS")
+    main(
+        targets,
+        c6_passed=lambda: bool(accounts) and all(c6_passed(a) for a in accounts),
+        stop=stop,
+        run_id=run_id,
+    )
+
 
 if __name__ == "__main__":
     run()

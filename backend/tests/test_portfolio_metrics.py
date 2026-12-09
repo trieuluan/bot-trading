@@ -2,11 +2,16 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
-
-from app.portfolio_metrics import (portfolio_metrics, paired_comparison, selection_statistics,
-                                   slippage_replays, evaluate_harness_gates, evaluate_research_gates)
-from app.research_validation import Decision, Trial, TrialLog
+from app.portfolio_metrics import (
+    evaluate_harness_gates,
+    evaluate_research_gates,
+    paired_comparison,
+    portfolio_metrics,
+    selection_statistics,
+    slippage_replays,
+)
 from app.portfolio_simulator import Bar
+from app.research_validation import Decision, Trial, TrialLog
 
 
 def result(values=(100, 80, 110)):

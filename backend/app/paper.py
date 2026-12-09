@@ -18,11 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_, select
 
 from .db import (
-    AutoPaperDecision,
-    AutoPaperState,
     Event,
-    FuturesLearningState,
-    FuturesOpenInterest,
     PaperCommand,
     PaperFunding,
     PaperTrade,
@@ -31,19 +27,9 @@ from .db import (
     utcnow,
 )
 from .feed import load_candles
-from .futures_exits import (
-    EXIT_POLICIES,
-    adaptive_target,
-    discretionary_exit,
-    exit_parameters,
-    has_target,
-    partial_size,
-    protective_stop,
-)
-from .futures_native import NATIVE_FRAMES, hold_seconds
 from .futures_symbols import SYMBOLS, current_symbol, state_id, symbol_scope
 from .mexc import MarketDataError, MexcFuturesAdapter
-from .notifications import notify_close, notify_open, notify_partial, notify_stop_update
+from .notifications import notify_close, notify_open
 
 router = APIRouter(prefix="/api/paper", tags=["Paper trading"])
 QUOTE_TTL = 20
@@ -229,9 +215,6 @@ def liquidate_cross(session, now):
         with symbol_scope(trade.symbol):
             market = lock_wallet(session)
             close_position(session, market, trade, "liquidation", now)
-    for state in session.scalars(select(AutoPaperState)):
-        state.enabled = False
-        state.status = "Đã dừng Auto Paper: thanh lý Cross giả lập; kiểm tra ví chung"
     session.add(Event(kind="paper", message="Thanh lý Cross giả lập toàn danh mục theo giá mark lấy mẫu"))
 
 
@@ -278,8 +261,11 @@ def apply_stops(session, wallet, now, reconcile=True, *, quote=None):
         # Executable side of the sampled book, not a candle high/low.
         price = quote["bid1"] if trade.side == "long" else quote["ask1"]
         stopped = price <= trade.stop if trade.side == "long" else price >= trade.stop
-        targeted = trade.target is not None and has_target(trade.monitoring or {}) and (
-            price >= trade.target if trade.side == "long" else price <= trade.target)
+        targeted = (
+            trade.target is not None
+            and (trade.monitoring or {}).get("exit_policy") != "runner"
+            and (price >= trade.target if trade.side == "long" else price <= trade.target)
+        )
         if stopped or targeted:
             fill = price * (1 - direction(trade) * wallet.slippage_bps / 10000)
             close_position(session, wallet, trade, "stop_loss" if stopped else "take_profit", now,
@@ -316,8 +302,11 @@ def reconcile_stops(session, wallet, trade, now):
         if candle.time != cursor:
             break
         stopped = candle.low <= trade.stop if trade.side == "long" else candle.high >= trade.stop
-        targeted = trade.target is not None and has_target(monitoring) and (
-            candle.high >= trade.target if trade.side == "long" else candle.low <= trade.target)
+        targeted = (
+            trade.target is not None
+            and (trade.monitoring or {}).get("exit_policy") != "runner"
+            and (candle.high >= trade.target if trade.side == "long" else candle.low <= trade.target)
+        )
         if stopped or targeted:
             hit, span, ambiguous, resolution = candle, 899, bool(stopped and targeted), "15m"
             if stopped and targeted:
@@ -359,92 +348,6 @@ def reconcile_stops(session, wallet, trade, now):
                 "Nếu vẫn cùng chạm cả SL và TP thì ưu tiên SL."
             )))
             return
-        max_hold = hold_seconds(monitoring.get("signal_frame"))
-        if monitoring.get("signal_frame") and candle.time + 900 >= monitoring.get("hold_until", trade.entry_time + max_hold):
-            fill = candle.close * (1 + (-1 if trade.side == "long" else 1) * wallet.slippage_bps / 10000)
-            exit_time = candle.time + 899
-            reversed_funding = []
-            for funding in session.scalars(select(PaperFunding).where(
-                PaperFunding.trade_id == trade.id, PaperFunding.time > exit_time,
-            )):
-                reversed_funding.append(dict(time=funding.time, cost=funding.cost))
-                master(session).balance = round(master(session).balance + funding.cost, 8)
-                trade.funding_cost = round(trade.funding_cost - funding.cost, 8)
-                funding.cost = 0
-            trade.monitoring = {**monitoring, "next_bar": candle.time + 900, "status": "recovered",
-                                "trigger_bar": candle.time, "recovered_at": int(now),
-                                "time_basis": "bar_end_proxy", "reversed_funding": reversed_funding}
-            close_position(session, wallet, trade, "timeout", now, price=fill, exit_time=exit_time)
-            return
-        policy = monitoring.get("exit_policy", "fixed")
-        if policy != "fixed":
-            history = load_candles(session, limit=1600, until=candle.time + 900)
-            settled_funding = sum(session.scalars(select(PaperFunding.cost).where(
-                PaperFunding.trade_id == trade.id, PaperFunding.time <= candle.time,
-            )))
-            risk = monitoring["risk"]
-            info = wallet.contract or {}
-            unit = float(info.get("contractSize") or 0) * float(info.get("volUnit") or 0)
-            position = dict(side=trade.side, entry=trade.entry, risk=risk, stop=trade.stop,
-                            target=trade.target, exit_policy=policy, quantity=trade.quantity,
-                            entry_fee=trade.entry_fee,
-                            funding_cost=settled_funding,
-                            partial_exits=monitoring.get("partial_exits"),
-                            exit_params=monitoring.get("exit_params"), exit_rule=monitoring.get("exit_rule"),
-                            entry_time=trade.entry_time,
-                            original_quantity=monitoring.get("original_quantity", trade.quantity))
-            why = discretionary_exit(position, history)
-            if why:
-                fill = candle.close * (1 + (-1 if trade.side == "long" else 1) * wallet.slippage_bps / 10000)
-                trade.monitoring = {**monitoring, "next_bar": cursor, "status": "recovered",
-                                    "trigger_bar": candle.time, "fill_basis": "bar_close",
-                                    "execution_model": "historical_levels_v1", "recovered_at": int(now),
-                                    "time_basis": "bar_end_proxy"}
-                close_position(session, wallet, trade, why, now, price=fill, exit_time=candle.time + 899)
-                return
-            minimum = float(info.get("contractSize") or 0) * float(info.get("minVol") or 0)
-            quantity = partial_size(position, history, unit, minimum) if unit > 0 else 0
-            if quantity:
-                original = trade.quantity
-                fill = candle.close * (1 - direction(trade) * wallet.slippage_bps / 10000)
-                fee = round(fill * quantity * wallet.fee_bps / 10000, 8)
-                gross = direction(trade) * quantity * (fill - trade.entry)
-                master(session).balance = round(master(session).balance + gross - fee, 8)
-                entry_fee = trade.entry_fee * quantity / trade.quantity
-                trade.entry_fee = round(trade.entry_fee - entry_fee, 8)
-                trade.quantity = float(Decimal(str(trade.quantity)) - Decimal(str(quantity)))
-                trade.contracts = float(Decimal(str(trade.quantity)) / Decimal(str(info["contractSize"])))
-                for funding in session.scalars(select(PaperFunding).where(
-                    PaperFunding.trade_id == trade.id, PaperFunding.time >= candle.time + 900,
-                )):
-                    refund = round(funding.cost * quantity / original, 8)
-                    funding.cost = round(funding.cost - refund, 8)
-                    trade.funding_cost = round(trade.funding_cost - refund, 8)
-                    master(session).balance = round(master(session).balance + refund, 8)
-                monitoring = {**monitoring, "realized_net": round(
-                    monitoring.get("realized_net", 0) + gross - fee - entry_fee, 8),
-                    "original_quantity": monitoring.get("original_quantity", original),
-                    "original_entry_fee": monitoring.get("original_entry_fee", trade.entry_fee + entry_fee),
-                    "partial_exits": [*(monitoring.get("partial_exits") or []),
-                                      dict(time=candle.time + 900, price=fill, quantity=quantity,
-                                           gross=gross, exit_fee=fee, entry_fee=entry_fee)]}
-                position.update(quantity=trade.quantity, entry_fee=trade.entry_fee,
-                                partial_exits=monitoring["partial_exits"])
-                session.add(Event(kind="paper", message=f"PAPER #{trade.id}: chốt {quantity:g} tại {fill:.4f}"))
-                notify_partial(session, trade, fill, quantity, gross - fee - entry_fee,
-                               trade.quantity, candle.time)
-            old_target = trade.target
-            if trade.target is not None and has_target(position):
-                trade.target = adaptive_target(position, history)
-            next_stop = protective_stop(
-                position, history, wallet.fee_bps / 10000, wallet.slippage_bps / 10000)
-            old_stop = trade.stop
-            if next_stop != old_stop:
-                monitoring = {**monitoring, "last_stop_update": candle.time + 900,
-                              "previous_stop": old_stop}
-                trade.stop = next_stop
-            if next_stop != old_stop or trade.target != old_target:
-                notify_stop_update(session, trade, old_stop, next_stop, candle.time, old_target, candle.close)
         cursor += 900
     status = "history_pending" if cursor < end else "watching"
     gap = status == "history_pending" and not (cursor + 900 == end and now - end < FEED_GRACE_SECONDS)
@@ -495,14 +398,6 @@ def persist_paper_quote(quote, contract=None, realtime=False):
         wallet.quote = {**quote, "source": "websocket" if realtime else "rest", "bar": bar}
         if settle and settle > quote["time"]:
             wallet.quote = {**wallet.quote, "nextFundingTime": settle}
-        if quote.get("holdVol"):
-            observed_at = math.ceil(max(quote["time"], quote["received_at"]))
-            latest = session.scalar(select(FuturesOpenInterest)
-                .where(FuturesOpenInterest.symbol == current_symbol())
-                .order_by(FuturesOpenInterest.time.desc()).limit(1))
-            if latest is None or observed_at // 300 > latest.time // 300:
-                session.add(FuturesOpenInterest(symbol=current_symbol(), time=observed_at,
-                                                hold_vol=quote["holdVol"]))
         wallet.error = None
         wallet.retry_at = None
         holding = session.scalar(select(PaperTrade.id).where(
@@ -730,7 +625,6 @@ def get_wallet():
     return wallet_snapshot()
 
 def wallet_snapshot(include_candles=True):
-    from .db import PaperPendingOrder
     with Session() as session:
         if session.get_bind().dialect.name == "postgresql":
             session.connection(execution_options={
@@ -743,21 +637,8 @@ def wallet_snapshot(include_candles=True):
         session.expunge(wallet)
         wallet.fee_bps = account.fee_bps
         wallet.slippage_bps = account.slippage_bps
-        learning_state = session.get(FuturesLearningState, state_id())
-        learning_payload = (learning_state.payload or {}) if learning_state else {}
-        candidates = {**learning_payload.get("rule_archive", {}), **learning_payload.get("candidates", {})}
         trades = session.scalars(select(PaperTrade).where(PaperTrade.symbol == current_symbol()).order_by(PaperTrade.id.desc()).limit(100)).all()
         positions = open_positions(session)
-        decisions = {
-            d.trade_id: d
-            for d in session.scalars(
-                select(AutoPaperDecision).where(
-                    AutoPaperDecision.trade_id.in_(
-                        {t.id for t in trades} | {t.id for t in positions}
-                    )
-                )
-            )
-        }
         quote = wallet.quote
         mark = quote["fairPrice"] if quote else None
         cash, unrealized, margin = portfolio(session)
@@ -795,17 +676,11 @@ def wallet_snapshot(include_candles=True):
             funding_error=wallet.funding_error,
             funding_cursor=wallet.funding_cursor,
             position=(
-                serialize_trade(positions[-1], decisions.get(positions[-1].id), candidates) if positions else None
+                serialize_trade(positions[-1]) if positions else None
             ),
-            positions=[serialize_trade(t, decisions.get(t.id), candidates) for t in positions],
-            pending_orders=[{
-                **{key: getattr(order, key) for key in (
-                    "id", "symbol", "signal_time", "created_at", "expires_at", "next_bar", "side",
-                    "entry_policy", "level", "stop", "target", "status", "reason", "trade_id")},
-                "strategy": order.snapshot["strategy"],
-            } for order in session.scalars(select(PaperPendingOrder).where(
-                PaperPendingOrder.symbol == current_symbol()).order_by(PaperPendingOrder.id.desc()).limit(100))],
-            trades=[serialize_trade(trade, decisions.get(trade.id), candidates) for trade in trades],
+            positions=[serialize_trade(t) for t in positions],
+            pending_orders=[],
+            trades=[serialize_trade(trade) for trade in trades],
             candles=candles,
         )
 
@@ -813,16 +688,7 @@ def wallet_snapshot(include_candles=True):
 def open_interest_context(session, quote):
     if not quote or not quote.get("holdVol"):
         return None
-    target = int(quote["time"]) - 86400
-    previous = session.scalar(select(FuturesOpenInterest)
-        .where(FuturesOpenInterest.symbol == current_symbol(),
-               FuturesOpenInterest.time <= target,
-               FuturesOpenInterest.time >= target - 300)
-        .order_by(FuturesOpenInterest.time.desc()).limit(1))
-    change = None
-    if previous and math.isfinite(previous.hold_vol) and previous.hold_vol > 0:
-        change = (quote["holdVol"] / previous.hold_vol - 1) * 100
-    return {"contracts": quote["holdVol"], "change_24h_pct": change}
+    return {"contracts": quote["holdVol"], "change_24h_pct": None}
 
 def replay_command(session, request_id, payload):
     existing = session.get(PaperCommand, str(request_id))
@@ -845,17 +711,6 @@ def create_position(
     from .risk_halt import require_entries_allowed
     # Bot-driven entries also need the DB runtime switch; manual paper trades only need HALT clear.
     require_entries_allowed(session, "futures_paper" if origin in ("auto", "runner") else None)
-    if exit_policy not in EXIT_POLICIES:
-        raise HTTPException(422, "Invalid futures exit policy")
-    if signal_frame is not None and (
-        not isinstance(signal_frame, str) or signal_frame not in NATIVE_FRAMES
-        or exit_policy not in ("fixed", "breakeven")
-    ):
-        raise HTTPException(422, "Invalid native-frame execution settings")
-    try:
-        exit_parameters(exit_policy, exit_params)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
     if cross_margin and leverage != 1:
         raise HTTPException(422, "cross_margin entries use no per-coin leverage")
     validate_leverage(wallet, leverage)
@@ -886,16 +741,6 @@ def create_position(
     free, needed = (cash + unrealized, fee) if cross_margin else (cash - margin, notional / leverage + fee)
     if needed > free:
         raise HTTPException(422, f"Không đủ ký quỹ khả dụng: cần {needed:.2f}, còn {free:.2f} USDT")
-    if origin == "auto":
-        capital, used_risk = portfolio_risk_limits(session)
-        if notional / leverage > capital * MAX_ORDER_MARGIN_PERCENT / 100 + 1e-8:
-            raise HTTPException(422, "Ký quỹ mỗi lệnh Auto Paper vượt 10% vốn ví chung")
-        risk = quantity * stop_risk_per_unit(side, price, stop, wallet.fee_bps, wallet.slippage_bps)
-        cap = session.get(AutoPaperState, 1).max_portfolio_risk_percent
-        if cap is not None and (
-            used_risk + risk > capital * cap / 100 + 1e-8
-        ):
-            raise HTTPException(422, f"Tổng rủi ro tới SL vượt {cap:g}% vốn ví chung; bỏ lệnh mới")
     trade = PaperTrade(
         symbol=current_symbol(),
         side=side,
@@ -939,9 +784,6 @@ def open_order(payload: OpenOrder):
             return previous
         fresh_quote(wallet)
         apply_stops(session, wallet, time.time())
-        auto = session.get(AutoPaperState, state_id())
-        if auto and auto.enabled:
-            raise HTTPException(409, "Dừng Auto Paper trước khi mở lệnh thủ công")
         trade = create_position(
             session, wallet, payload.side, payload.notional, payload.stop, payload.target
         )

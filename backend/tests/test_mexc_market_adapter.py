@@ -1,8 +1,8 @@
 from decimal import Decimal as D
 from types import SimpleNamespace
 
-from app.mexc_market_adapter import MexcMarketAdapter
 from app.market_adapter import SizeRequest
+from app.mexc_market_adapter import MexcMarketAdapter
 
 
 def test_mexc_as_of_and_costs():

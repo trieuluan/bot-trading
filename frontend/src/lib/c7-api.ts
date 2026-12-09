@@ -545,3 +545,49 @@ export async function postRiskCaps(payload: RiskCapsPayload): Promise<RiskCapsRe
   if (!res.ok) throw await capsError(res);
   return res.json();
 }
+
+export interface BrainStrategyVenueStats {
+  trades: number;
+  open?: number;
+  win_rate: number | null;
+  mean_r: number | null;
+}
+
+export interface BrainStrategyApiItem {
+  id: string;
+  version: string;
+  config_hash: string;
+  config_schema: Record<string, unknown>;
+  requires: string[];
+  timeframe: BrainTimeframe;
+  forward_days: number;
+  paper: BrainStrategyVenueStats;
+  demo: BrainStrategyVenueStats;
+  shadow_counterfactual: BrainStrategyVenueStats;
+  would_block_count: number;
+}
+
+export async function fetchBrainOverview(): Promise<{
+  as_of: number;
+  pairs: Parameters<typeof import('./brain-data').mapBrainOverviewResponse>[0];
+}> {
+  const res = await fetch('/api/brain/overview', {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được Bot Brain overview (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchBrainStrategies(): Promise<{
+  strategies: BrainStrategyApiItem[];
+}> {
+  const res = await fetch('/api/brain/strategies', {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được thống kê chiến thuật (${res.status})`);
+  }
+  return res.json();
+}

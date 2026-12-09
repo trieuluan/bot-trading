@@ -3,15 +3,11 @@
 from datetime import timedelta
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from .db import BotState, Event, MarketCandle, MarketState, Session, Signal, utcnow
+from .db import BotState, Event, MarketCandle, MarketState, Session, utcnow
 from .futures_symbols import market_symbol, state_id
-from .futures_wakeup import notify
 from .market import Candle
 from .mexc import INTERVAL_SECONDS, SOURCE, TIMEFRAME, MarketDataError, MexcFuturesAdapter
-from .strategy import breakout
 
 
 def load_candles(
@@ -55,20 +51,6 @@ def save_candles(session, candles: list[Candle]):
         )
 
 
-def save_market_signal(session, candle_time, setup):
-    """Both monitoring and auto entry can discover the same bar concurrently."""
-    insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
-    statement = insert(Signal).values(
-        source=SOURCE, symbol=market_symbol(), timeframe=TIMEFRAME, candle_time=candle_time, **setup.__dict__
-    )
-    result = session.execute(
-        statement.on_conflict_do_nothing(
-            index_elements=["source", "symbol", "timeframe", "candle_time"]
-        )
-    )
-    return result.rowcount == 1
-
-
 def sync_market(adapter: MexcFuturesAdapter | None = None) -> None:
     """Network outside transaction; cursor/analysis inside one locked transaction."""
     with Session() as session:
@@ -101,44 +83,14 @@ def sync_market(adapter: MexcFuturesAdapter | None = None) -> None:
             )
             if market.source != SOURCE:
                 return
-            previous_cursor = market.last_processed
             save_candles(session, candles)
             session.flush()
-            history = load_candles(
-                session,
-                since=market.last_processed - 20 * INTERVAL_SECONDS
-                if market.last_processed is not None
-                else None,
-                until=end,
-            )
-            if market.last_processed is None:
-                market.last_processed = candles[-1].time
-            elif bot.enabled:
-                for index, candle in enumerate(history):
-                    if candle.time <= market.last_processed:
-                        continue
-                    window = history[max(0, index - 20) : index + 1]
-                    if len(window) < 21 or any(
-                        b.time - a.time != INTERVAL_SECONDS for a, b in zip(window, window[1:])
-                    ):
-                        raise MarketDataError("Gap in stored candles; signal processing paused")
-                    setup = breakout(window, allow_short=True)
-                    if setup and save_market_signal(session, candle.time, setup):
-                        session.add(
-                            Event(
-                                kind="signal",
-                                message=f"MEXC Futures: breakout {setup.side.upper()}; không gửi lệnh",
-                            )
-                        )
-                    market.last_processed = candle.time
-            else:
-                # Do not replay bars that arrived while the user intentionally paused the bot.
-                market.last_processed = candles[-1].time
+            if candles:
+                market.last_processed = max(market.last_processed or 0, candles[-1].time)
+            _ = bot
             market.last_sync = utcnow()
             market.error = None
             market.retry_at = None
-            if market.last_processed != previous_cursor:
-                notify(session, "futures-learning")
     except MarketDataError as exc:
         with Session.begin() as session:
             market = session.scalar(

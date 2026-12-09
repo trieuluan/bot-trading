@@ -1,5 +1,4 @@
-import os, random, sqlite3
-import pytest
+import random
 
 from app import strategies
 from app.market import Candle
@@ -67,7 +66,8 @@ def test_signal_correlation_with_existing_plugins_below_0_9():
     d1 = [Candle(k * D, c.open, c.high, c.low, c.close, 1) for k, c in enumerate(d1)]
     mine = _daily_flags(NAME, d1, D, 1)
     days = range(300, len(d1))
-    vec = lambda f: [f.get(d, 0) for d in days]
+    def vec(f):
+        return [f.get(d, 0) for d in days]
     for other, candles, interval, per_day in (('donchian_ts_momentum', d1, D, 1), ('ema_pullback', h4, H4, 6), ('bb_squeeze_breakout', h4, H4, 6)):
         theirs = _daily_flags(other, candles, interval, per_day)
         a, b = vec(mine), vec(theirs)

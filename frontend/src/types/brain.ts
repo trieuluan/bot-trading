@@ -5,7 +5,21 @@ export type EvalState = 'ready' | 'no_signal' | 'unavailable' | 'invalid' | 'blo
 export type StrategyId =
   | 'donchian_ts_momentum'
   | 'ema_pullback'
-  | 'bb_squeeze_breakout';
+  | 'bb_squeeze_breakout'
+  | 'rsi2_mean_reversion';
+
+export interface BrainSensorSnapshot {
+  atr?: number | null;
+  atr_regime?: string | null;
+  er_h4?: number | null;
+  bandwidth?: number | null;
+  cost_to_risk?: number | null;
+  funding?: number | null;
+  currency_strength?: number | null;
+  utc_session?: string | null;
+  btc_correlation?: number | null;
+  macro_safe?: number | null;
+}
 
 export type BrainTimeframe = 'H4' | 'D1';
 
@@ -49,6 +63,7 @@ export interface EvaluationTraceItem {
   state: EvalState;
   blocked_reason: string | null;
   order_id: number | string | null;
+  would_block?: string[];
 }
 
 export interface StrategyEvaluation {
@@ -68,6 +83,8 @@ export interface StrategyEvaluation {
   traces: EvaluationTraceItem[];
   summary: string;
   blockedReason: string | null;
+  wouldBlock?: string[];
+  features?: BrainSensorSnapshot;
 }
 
 export interface PairBrainOverview {

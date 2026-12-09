@@ -1,9 +1,8 @@
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-
 from app.db import EvaluationTrace
 from app.evaluation_trace import label_closed_order, persist_evaluation
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 
 def test_trace_persistence_and_closed_order_label():

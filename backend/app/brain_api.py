@@ -1,0 +1,468 @@
+"""Bot Brain live API endpoints: 21-pair evaluation overview and 4-plugin validation telemetry."""
+
+import math
+import os
+import time
+from datetime import datetime, timezone
+
+from fastapi import APIRouter
+from sqlalchemy import select
+
+from . import risk_caps, strategies
+from .db import (
+    EvaluationTrace,
+    ExnessExecutionState,
+    ForexInstrumentState,
+    MarketCandle,
+    PaperWallet,
+    RiskCapEpoch,
+    RiskCapEpochRuntime,
+    RunnerPosition,
+    Session,
+    WorkspaceCandle,
+)
+from .exness_quotes import quotes
+from .forex_symbols import SYMBOLS as FOREX_SYMBOLS
+from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
+from .mexc import SOURCE as MEXC_SOURCE
+from .mexc import TIMEFRAME as MEXC_TIMEFRAME
+from .paper import portfolio as mexc_portfolio
+
+router = APIRouter(prefix="/api/brain", tags=["brain"])
+
+STRATEGY_IDS = (
+    "donchian_ts_momentum",
+    "ema_pullback",
+    "bb_squeeze_breakout",
+    "rsi2_mean_reversion",
+)
+
+STRATEGY_DEFAULTS = {
+    "donchian_ts_momentum": {
+        "version": 1,
+        "strategy": "donchian_ts_momentum",
+        "entry_window": 20,
+        "exit_window": 10,
+        "atr_period": 14,
+        "stop_atr": 2.0,
+    },
+    "ema_pullback": {
+        "version": 1,
+        "strategy": "ema_pullback",
+        "fast": 50,
+        "slow": 200,
+        "atr_period": 14,
+        "stop_atr": 2.0,
+    },
+    "bb_squeeze_breakout": {
+        "version": 1,
+        "strategy": "bb_squeeze_breakout",
+        "bb_period": 20,
+        "bb_std": 2.0,
+        "squeeze_lookback": 100,
+        "stop_atr": 2.0,
+    },
+    "rsi2_mean_reversion": {
+        "version": 1,
+        "strategy": "rsi2_mean_reversion",
+        "rsi_period": 2,
+        "rsi_low": 10,
+        "trend_sma": 200,
+        "exit_sma": 5,
+        "max_hold": 5,
+        "atr_period": 14,
+        "stop_atr": 2.0,
+    },
+}
+
+STRATEGY_TIMEFRAMES = {
+    "donchian_ts_momentum": "H4",
+    "ema_pullback": "H4",
+    "bb_squeeze_breakout": "H4",
+    "rsi2_mean_reversion": "D1",
+}
+
+
+def _iso_utc(ts: int | None) -> str:
+    if not ts:
+        return "unavailable"
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _unwrap_features(raw_features: dict | None) -> dict:
+    if not isinstance(raw_features, dict):
+        return {}
+    out = {}
+    for k, item in raw_features.items():
+        if isinstance(item, dict) and not item.get("missing"):
+            out[k] = item.get("value")
+        else:
+            out[k] = None
+    return out
+
+
+def _mexc_market_info(session, symbol: str, now: int) -> dict:
+    idx = FUTURES_SYMBOLS.index(symbol) + 1
+    wallet = session.get(PaperWallet, idx)
+    q = wallet.quote if wallet else None
+    price = None
+    spread = None
+    funding = None
+    if q:
+        bid, ask = q.get("bid1"), q.get("ask1")
+        price = q.get("lastPrice") or q.get("fairPrice") or bid
+        if bid and ask and bid > 0 and ask >= bid:
+            spread = ask - bid
+        if q.get("fundingRate") is not None:
+            funding = float(q["fundingRate"])
+
+    mexc_sym = symbol.replace("_", "/") + ":USDT"
+    recent = session.scalars(
+        select(MarketCandle)
+        .where(
+            MarketCandle.source == MEXC_SOURCE,
+            MarketCandle.symbol == mexc_sym,
+            MarketCandle.timeframe == MEXC_TIMEFRAME,
+        )
+        .order_by(MarketCandle.time.desc())
+        .limit(97)
+    ).all()
+    if price is None and recent:
+        price = recent[0].close
+    change_24h = None
+    if recent and price and len(recent) >= 2 and recent[-1].close > 0:
+        change_24h = (price - recent[-1].close) / recent[-1].close * 100.0
+    return {
+        "price": price,
+        "change_24h_pct": change_24h,
+        "spread": spread,
+        "funding_rate": funding,
+    }
+
+
+def _exness_market_info(session, symbol: str, now: int) -> dict:
+    stream = quotes.snapshot(symbol)
+    tick = stream.get("quote")
+    price = tick["bid"] if tick else None
+    spread = (tick["ask"] - tick["bid"]) if tick and tick.get("ask") and tick.get("bid") else None
+
+    recent = session.scalars(
+        select(WorkspaceCandle)
+        .where(
+            WorkspaceCandle.workspace_id == "exness_forex",
+            WorkspaceCandle.symbol == symbol,
+            WorkspaceCandle.timeframe == "15m",
+            WorkspaceCandle.price_type == "bid",
+        )
+        .order_by(WorkspaceCandle.time.desc())
+        .limit(97)
+    ).all()
+    if price is None and recent:
+        price = recent[0].close
+        ask_bar = session.scalar(
+            select(WorkspaceCandle)
+            .where(
+                WorkspaceCandle.workspace_id == "exness_forex",
+                WorkspaceCandle.symbol == symbol,
+                WorkspaceCandle.timeframe == "15m",
+                WorkspaceCandle.price_type == "ask",
+                WorkspaceCandle.time == recent[0].time,
+            )
+            .limit(1)
+        )
+        if ask_bar:
+            spread = max(0.0, ask_bar.close - recent[0].close)
+
+    change_24h = None
+    if recent and price and len(recent) >= 2 and recent[-1].close > 0:
+        change_24h = (price - recent[-1].close) / recent[-1].close * 100.0
+
+    _ = session.get(ForexInstrumentState, ("exness_forex", symbol))
+    return {
+        "price": price,
+        "change_24h_pct": change_24h,
+        "spread": spread,
+        "funding_rate": None,
+    }
+
+
+def _build_pair_entry(
+    *,
+    symbol: str,
+    market: str,
+    venue: str,
+    env: str,
+    market_info: dict,
+    traces_by_strat: dict[str, list[EvaluationTrace]],
+    active_positions: list[RunnerPosition],
+    caps: risk_caps.RiskCaps,
+    risk_used_pct: float | None,
+    registry: dict,
+) -> dict:
+    evaluations = {}
+    unit = symbol.split("_")[0] if market == "futures" else "lot"
+    for sid in STRATEGY_IDS:
+        mod = registry.get(sid)
+        version = f"v{mod.version}" if mod else "v1.0.0"
+        cfg_hash = strategies.config_hash(STRATEGY_DEFAULTS[sid])[:12]
+        rows = traces_by_strat.get(sid, [])
+        tf = STRATEGY_TIMEFRAMES[sid]
+        if not rows:
+            evaluations[sid] = {
+                "strategy_id": sid,
+                "timeframe": tf,
+                "state": "unavailable",
+                "side": None,
+                "entry": None,
+                "stop": None,
+                "target": None,
+                "size": None,
+                "size_unit": unit,
+                "checklist": [],
+                "would_block": [],
+                "features": {},
+                "blocked_reason": "Chưa có evaluation_trace từ runner",
+                "summary": "Chưa có bản ghi evaluation_trace từ runner H4/D1",
+                "traces": [],
+            }
+            continue
+        latest = rows[0]
+        snap = latest.snapshot or {}
+        state = snap.get("state") or "unavailable"
+        planned = snap.get("planned") or {}
+        side = snap.get("side") or planned.get("side")
+        entry = snap.get("entry") if snap.get("entry") is not None else planned.get("entry")
+        stop = snap.get("stop") if snap.get("stop") is not None else planned.get("stop")
+        target = snap.get("target") if snap.get("target") is not None else planned.get("target")
+        would_block = list(snap.get("would_block") or [])
+        feats = _unwrap_features(snap.get("features"))
+        checklist = [
+            {
+                "id": blk.get("id", "check"),
+                "passed": blk.get("passed"),
+                "observed": str(blk.get("observed", "—")),
+                "expected": str(blk.get("expected", "—")),
+                "reason": str(blk.get("reason", "—")),
+                "as_of": _iso_utc(blk.get("as_of") or latest.as_of),
+            }
+            for blk in (snap.get("checklist") or [])
+        ]
+        blocked_reason = snap.get("blocked_reason")
+        if state == "ready":
+            summary = f"{side.upper()} Entry {entry} · SL {stop}" if side and entry is not None else "READY"
+        elif state == "blocked":
+            summary = f"Bị chặn: {blocked_reason or ', '.join(would_block) or 'risk gate'}"
+        elif state == "no_signal":
+            summary = f"Nến {_iso_utc(latest.as_of)}: chưa có điểm vào ({len(checklist)} checks)"
+        else:
+            summary = blocked_reason or f"Trạng thái {state}"
+
+        evaluations[sid] = {
+            "strategy_id": sid,
+            "timeframe": tf,
+            "state": state,
+            "side": side,
+            "entry": entry,
+            "stop": stop,
+            "target": target,
+            "size": snap.get("size"),
+            "size_unit": unit,
+            "checklist": checklist,
+            "would_block": would_block,
+            "features": feats,
+            "blocked_reason": blocked_reason,
+            "summary": summary,
+            "traces": [
+                {
+                    "evaluation_id": tr.id[:12],
+                    "as_of": _iso_utc(tr.as_of),
+                    "strategy": tr.strategy or sid,
+                    "strategy_version": tr.strategy_version or version,
+                    "config_hash": (tr.config_hash or cfg_hash)[:12],
+                    "state": (tr.snapshot or {}).get("state", "unavailable"),
+                    "blocked_reason": (tr.snapshot or {}).get("blocked_reason"),
+                    "order_id": tr.order_id,
+                    "would_block": list((tr.snapshot or {}).get("would_block") or []),
+                }
+                for tr in rows[:5]
+            ],
+        }
+
+    # Priority: ready > blocked > open position strategy > no_signal > donchian
+    open_strats = {p.strategy for p in active_positions}
+    primary = (
+        next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "ready"), None)
+        or next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "blocked"), None)
+        or next((sid for sid in STRATEGY_IDS if sid in open_strats), None)
+        or next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "no_signal"), None)
+        or "donchian_ts_momentum"
+    )
+    prim_eval = evaluations[primary]
+    pending_order = next((p.broker_order_id or p.id[:8] for p in active_positions if p.strategy == primary), None)
+    return {
+        "symbol": symbol,
+        "market": market,
+        "venue": venue,
+        "env": env,
+        **market_info,
+        "primary_strategy_id": primary,
+        "primary_timeframe": prim_eval["timeframe"],
+        "eval_state": prim_eval["state"],
+        "summary_text": prim_eval["summary"],
+        "risk_used_pct": risk_used_pct,
+        "risk_cap_pct": round(caps.risk_total * 100.0, 2),
+        "order_risk_pct": round(caps.risk_per_trade * 100.0, 2),
+        "pending_order_id": pending_order,
+        "evaluations": evaluations,
+    }
+
+
+@router.get("/overview")
+def brain_overview():
+    now = int(time.time())
+    registry = strategies.discover()
+    with Session() as session:
+        ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+        caps = risk_caps.from_row(ep) if ep else risk_caps.DEFAULTS
+
+        try:
+            cash, unrealized, _ = mexc_portfolio(session)
+            mexc_equity = cash + unrealized
+        except Exception:
+            mexc_equity = 10000.0
+
+        exness_acc = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+        exness_state = session.get(ExnessExecutionState, exness_acc) if exness_acc else None
+        exness_broker_eq = (
+            (((exness_state.snapshot if exness_state else None) or {}).get("broker") or {}).get("account_state") or {}
+        ).get("equity")
+        try:
+            exness_equity = float(exness_broker_eq) if exness_broker_eq else 10000.0
+        except (TypeError, ValueError):
+            exness_equity = 10000.0
+
+        active_pos = session.scalars(
+            select(RunnerPosition).where(RunnerPosition.status.in_(("pending", "open", "closing")))
+        ).all()
+        pos_by_key: dict[tuple[str, str], list[RunnerPosition]] = {}
+        risk_sum_by_venue = {"mexc": 0.0, "exness": 0.0}
+        for p in active_pos:
+            pos_by_key.setdefault((p.venue, p.symbol), []).append(p)
+            if p.venue in risk_sum_by_venue and p.risk and math.isfinite(p.risk):
+                risk_sum_by_venue[p.venue] += float(p.risk)
+
+        mexc_risk_pct = (risk_sum_by_venue["mexc"] / mexc_equity * 100.0) if mexc_equity > 0 else None
+        exness_risk_pct = (risk_sum_by_venue["exness"] / exness_equity * 100.0) if exness_equity > 0 else None
+
+        all_traces = session.scalars(
+            select(EvaluationTrace)
+            .where(EvaluationTrace.strategy.in_(STRATEGY_IDS))
+            .order_by(EvaluationTrace.as_of.desc())
+            .limit(800)
+        ).all()
+        traces_map: dict[tuple[str, str, str], list[EvaluationTrace]] = {}
+        for tr in all_traces:
+            bucket = traces_map.setdefault((tr.market, tr.symbol, tr.strategy), [])
+            if len(bucket) < 5:
+                bucket.append(tr)
+
+        pairs = []
+        for sym in FUTURES_SYMBOLS:
+            per_strat = {sid: traces_map.get(("mexc", sym, sid), []) for sid in STRATEGY_IDS}
+            pairs.append(
+                _build_pair_entry(
+                    symbol=sym,
+                    market="futures",
+                    venue="MEXC",
+                    env="paper",
+                    market_info=_mexc_market_info(session, sym, now),
+                    traces_by_strat=per_strat,
+                    active_positions=pos_by_key.get(("mexc", sym), []),
+                    caps=caps,
+                    risk_used_pct=round(mexc_risk_pct, 2) if mexc_risk_pct is not None else None,
+                    registry=registry,
+                )
+            )
+        for sym in FOREX_SYMBOLS:
+            per_strat = {sid: traces_map.get(("exness", sym, sid), []) for sid in STRATEGY_IDS}
+            pairs.append(
+                _build_pair_entry(
+                    symbol=sym,
+                    market="forex",
+                    venue="Exness",
+                    env="demo",
+                    market_info=_exness_market_info(session, sym, now),
+                    traces_by_strat=per_strat,
+                    active_positions=pos_by_key.get(("exness", sym), []),
+                    caps=caps,
+                    risk_used_pct=round(exness_risk_pct, 2) if exness_risk_pct is not None else None,
+                    registry=registry,
+                )
+            )
+    return {"as_of": now, "pairs": pairs}
+
+
+@router.get("/strategies")
+def brain_strategies():
+    registry = strategies.discover()
+    with Session() as session:
+        ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+        epoch_id = ep.id if ep else 1
+        runs = session.scalars(select(RiskCapEpochRuntime).where(RiskCapEpochRuntime.epoch_id == epoch_id)).all()
+        run_sec = sum(max(0, r.ended_at - r.started_at) for r in runs)
+        forward_days = round(run_sec / 86400.0, 2)
+
+        positions = session.scalars(
+            select(RunnerPosition).where(RunnerPosition.strategy.in_(STRATEGY_IDS))
+        ).all()
+        traces = session.scalars(
+            select(EvaluationTrace).where(EvaluationTrace.strategy.in_(STRATEGY_IDS))
+        ).all()
+
+    items = []
+    for sid in STRATEGY_IDS:
+        mod = registry[sid]
+        cfg = STRATEGY_DEFAULTS[sid]
+        cfg_hash = strategies.config_hash(cfg)
+        strat_pos = [p for p in positions if p.strategy == sid]
+        strat_traces = [t for t in traces if t.strategy == sid]
+
+        def _stats_for_positions(venue: str):
+            closed = [p for p in strat_pos if p.venue == venue and p.status == "closed" and p.net_pnl is not None]
+            rs = [float(p.net_pnl) / float(p.risk) for p in closed if p.risk and p.risk > 0]
+            return {
+                "trades": len(closed),
+                "open": sum(1 for p in strat_pos if p.venue == venue and p.status in ("open", "pending", "closing")),
+                "win_rate": (sum(1 for p in closed if p.net_pnl > 0) / len(closed)) if closed else None,
+                "mean_r": (sum(rs) / len(rs)) if rs else None,
+            }
+
+        shadow_labels = [
+            t.label
+            for t in strat_traces
+            if isinstance(t.label, dict) and t.label.get("source") == "shadow_counterfactual" and t.label.get("r_multiple") is not None
+        ]
+        shadow_rs = [float(lbl["r_multiple"]) for lbl in shadow_labels]
+        would_block_cnt = sum(
+            1 for t in strat_traces if isinstance(t.snapshot, dict) and (t.snapshot.get("would_block") or [])
+        )
+        items.append(
+            {
+                "id": sid,
+                "version": mod.version,
+                "config_hash": cfg_hash,
+                "config_schema": mod.config_schema,
+                "requires": list(mod.requires),
+                "timeframe": STRATEGY_TIMEFRAMES[sid],
+                "forward_days": forward_days,
+                "paper": _stats_for_positions("mexc"),
+                "demo": _stats_for_positions("exness"),
+                "shadow_counterfactual": {
+                    "trades": len(shadow_rs),
+                    "win_rate": (sum(1 for r in shadow_rs if r > 0) / len(shadow_rs)) if shadow_rs else None,
+                    "mean_r": (sum(shadow_rs) / len(shadow_rs)) if shadow_rs else None,
+                },
+                "would_block_count": would_block_cnt,
+            }
+        )
+    return {"strategies": items}

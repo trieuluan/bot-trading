@@ -71,8 +71,8 @@ def parse_rows(rows, start, end, step):
             if any(isinstance(x, bool) for x in v):
                 raise ValueError('bad price')
             v = tuple(float(x) for x in v)
-            o, h, l, c = v
-            if not all(math.isfinite(x) and x > 0 for x in v) or l > min(o, c) or h < max(o, c):
+            o, h, low, c = v
+            if not all(math.isfinite(x) and x > 0 for x in v) or low > min(o, c) or h < max(o, c):
                 raise ValueError('invalid OHLC')
             sides[side] = v
         if any(a < b for a, b in zip(sides['ask'], sides['bid'])):
@@ -109,7 +109,7 @@ def ingest(db, symbol, tf, record, account='exness-demo'):
     digest = hashlib.sha256(json.dumps(record['rows'], sort_keys=True).encode()).hexdigest()
     with db:
         db.executemany('INSERT OR IGNORE INTO candles VALUES (?,?,?,?,?,?,?,?,?)',
-                       ((symbol, tf, side, t, o, h, l, c, v) for t, side, o, h, l, c, v in parsed))
+                       ((symbol, tf, side, t, o, h, low, c, v) for t, side, o, h, low, c, v in parsed))
         db.execute('INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?)',
                    (account, symbol, tf, start, end, record['queried_at'], len(parsed) // 2, digest))
     return len(parsed) // 2

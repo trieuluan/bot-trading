@@ -52,12 +52,17 @@ def real_preflight():
 
 
 def verify_demo_cutover():
+    from backend.app.forex_entry_intents import RESERVED, cancel_waiting
     from sqlalchemy import select
 
-    from backend.app.db import ExnessEntryIntent, ExnessExecutionState, ExnessExecutionTrade, Session
+    from backend.app.db import (
+        ExnessEntryIntent,
+        ExnessExecutionState,
+        ExnessExecutionTrade,
+        Session,
+    )
     from backend.app.exness_demo_client import ExnessDemoClient
     from backend.app.exness_execution import ACTIVE, leg_records
-    from backend.app.forex_entry_intents import RESERVED, cancel_waiting
 
     api = ExnessReadOnly.from_env()
     try:

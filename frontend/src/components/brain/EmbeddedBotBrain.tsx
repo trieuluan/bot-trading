@@ -138,7 +138,7 @@ export function EmbeddedBotBrain({
                 <span className="font-mono text-[11px]">Pure fn</span>
               </div>
               <div className="mt-1 text-[11px] text-text-muted">
-                3 chiến thuật độc lập
+                4 chiến thuật độc lập
               </div>
             </div>
 
@@ -207,7 +207,7 @@ export function EmbeddedBotBrain({
             </div>
           </div>
 
-          {/* 3-strategy selector tabs */}
+          {/* 4-strategy selector tabs */}
           <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Chọn chiến thuật đánh giá">
             {STRATEGY_ORDER.map((id) => {
               const sMeta = STRATEGIES[id];
@@ -394,6 +394,57 @@ export function EmbeddedBotBrain({
                   </tbody>
                 </table>
               </div>
+
+              {/* Brain Sensors & Physical Guard Nấc 1 */}
+              {((evaluation.features && Object.keys(evaluation.features).length > 0) ||
+                (evaluation.wouldBlock && evaluation.wouldBlock.length > 0)) && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border-base bg-surface-2/50 p-2.5 text-[11px] font-mono">
+                  {evaluation.features?.atr_regime && (
+                    <span className="rounded border border-border-base bg-surface-1 px-2 py-0.5 text-text-secondary">
+                      Regime: <strong className="text-text-primary">{String(evaluation.features.atr_regime)}</strong>
+                    </span>
+                  )}
+                  {typeof evaluation.features?.er_h4 === 'number' && (
+                    <span className="rounded border border-border-base bg-surface-1 px-2 py-0.5 text-text-secondary">
+                      ER(20): <strong className="text-text-primary">{evaluation.features.er_h4.toFixed(2)}</strong>
+                    </span>
+                  )}
+                  {typeof evaluation.features?.cost_to_risk === 'number' && (
+                    <span className="rounded border border-border-base bg-surface-1 px-2 py-0.5 text-text-secondary">
+                      Cost/R: <strong className="text-text-primary">{(evaluation.features.cost_to_risk * 100).toFixed(1)}%</strong>
+                    </span>
+                  )}
+                  {evaluation.features?.utc_session && (
+                    <span className="rounded border border-border-base bg-surface-1 px-2 py-0.5 text-text-secondary">
+                      Session: <strong className="text-text-primary">{String(evaluation.features.utc_session)}</strong>
+                    </span>
+                  )}
+                  {typeof evaluation.features?.macro_safe === 'number' && (
+                    <span
+                      className={`rounded border px-2 py-0.5 font-semibold ${
+                        evaluation.features.macro_safe === 1
+                          ? 'border-bull-border bg-bull-bg text-bull'
+                          : 'border-bear-border bg-bear-bg text-[var(--bear-text)]'
+                      }`}
+                    >
+                      Macro ±4h: {evaluation.features.macro_safe === 1 ? 'SAFE' : 'BLOCK'}
+                    </span>
+                  )}
+                  {typeof evaluation.features?.currency_strength === 'number' && (
+                    <span className="rounded border border-border-base bg-surface-1 px-2 py-0.5 text-text-secondary">
+                      CCY Δ: <strong className="text-text-primary">{evaluation.features.currency_strength.toFixed(4)}</strong>
+                    </span>
+                  )}
+                  {(evaluation.wouldBlock ?? []).map((wb) => (
+                    <span
+                      key={wb}
+                      className="rounded border border-warn-border bg-warn-bg px-2 py-0.5 font-semibold text-[var(--warn-text)]"
+                    >
+                      would_block: {wb}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {/* LLM & ML "Sắp có" placeholders */}
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">

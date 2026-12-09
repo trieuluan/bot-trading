@@ -23,35 +23,25 @@ def database(monkeypatch):
     from alembic.config import Config
 
     from backend.app.db import (
-        AutoPaperDecision,
-        AutoPaperState,
-        BacktestRun,
         BotState,
+        EquitySnapshot,
+        EvaluationTrace,
         Event,
         ExnessDeal,
-        ExnessEntryIntent,
         ExnessExecutionState,
-        ExnessExecutionTrade,
         ForexGapAudit,
         ForexInstrumentState,
-        ForexObservation,
-        ForexPaperAccount,
-        ForexPaperTrade,
-        FuturesLearningState,
-        FuturesOpenInterest,
         MarketCandle,
         MarketState,
-        MtfObservationEvent,
-        MtfObservationState,
-        MtfResearchSample,
         PaperCommand,
         PaperFunding,
         PaperNotification,
-        PaperPendingOrder,
         PaperTrade,
         PaperWallet,
+        RunnerEvaluation,
+        RunnerHeartbeat,
+        RunnerPosition,
         Session,
-        Signal,
         WorkspaceCandle,
         WorkspaceFeedState,
     )
@@ -59,29 +49,22 @@ def database(monkeypatch):
     command.upgrade(Config("alembic.ini"), "head")
     with Session.begin() as session:
         for model in (
-            ExnessExecutionTrade,
-            ExnessEntryIntent,
+            EvaluationTrace,
+            RunnerEvaluation,
+            RunnerPosition,
+            EquitySnapshot,
+            RunnerHeartbeat,
             ExnessExecutionState,
             ExnessDeal,
             ForexGapAudit,
-            ForexPaperTrade,
-            ForexPaperAccount,
             ForexInstrumentState,
-            ForexObservation,
             WorkspaceCandle,
-            MtfResearchSample,
-            MtfObservationEvent,
-            FuturesOpenInterest,
-            AutoPaperDecision,
             PaperFunding,
             PaperCommand,
             PaperNotification,
-            PaperPendingOrder,
             PaperTrade,
-            Signal,
             Event,
             MarketCandle,
-            BacktestRun,
         ):
             session.query(model).delete()
         # Migration seeds HALT=true (fail closed); tests start rearmed and restore a singleton row deleted by risk tests.
@@ -98,10 +81,6 @@ def database(monkeypatch):
             control.enabled, control.mode = True, "open"
         from backend.app.db import Workspace
         session.query(Workspace).filter(Workspace.id == "coverage").delete()  # leaked by test_status_api
-        session.get(FuturesLearningState, 1).payload = {}
-        observer = session.get(MtfObservationState, 1)
-        observer.started_at = observer.last_candle = observer.snapshot = None
-        observer.error = observer.retry_at = None
         state = session.get(BotState, 1)
         state.enabled = False
         state.last_bar = 60
@@ -126,15 +105,3 @@ def database(monkeypatch):
         wallet.error = wallet.retry_at = wallet.funding_error = None
         wallet.funding_cursor = 0
         wallet.funding_synced_at = 0
-
-        auto = session.get(AutoPaperState, 1)
-        auto.enabled = False
-        auto.leverage = 1
-        auto.risk_percent = 1
-        auto.max_daily_trades = 5
-        auto.daily_loss_percent = 3
-        auto.max_portfolio_risk_percent = None
-        auto.last_candle = None
-        auto.day = ""
-        auto.day_start_equity = 10000
-        auto.status = "Auto Paper đang tắt"

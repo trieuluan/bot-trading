@@ -1,4 +1,4 @@
-from app.portfolio_research import run_portfolio, run_trials, selected, BetaView
+from app.portfolio_research import BetaView, run_portfolio
 from app.portfolio_simulator import Bar, Carry, Signal, simulate_portfolio
 
 

@@ -8,9 +8,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import sqlite3
 import time
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -34,7 +34,7 @@ def fetch(path, params, retries=5, delay=0.2):
         except HTTPError as exc:
             if exc.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
                 raise
-        except (URLError, TimeoutError) as exc:
+        except (URLError, TimeoutError):
             if attempt == retries - 1:
                 raise
     raise RuntimeError('retry loop exhausted')

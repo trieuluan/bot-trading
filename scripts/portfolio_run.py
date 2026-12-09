@@ -3,7 +3,16 @@
 
 Exploratory / paper_only. Development window only (time < CUTOFF). No orders, no Live, no LLM.
 """
-import argparse, gzip, hashlib, json, os, resource, sqlite3, statistics, subprocess, sys, time
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import resource
+import sqlite3
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,14 +23,28 @@ except ImportError:  # ponytail: admission imports `text` only for its DB lock; 
     _stub = type(sys)('sqlalchemy')
     _stub.text = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('DB unavailable offline'))
     sys.modules['sqlalchemy'] = _stub
-from app import research_candles
-from app.market import Candle
-from app.portfolio_metrics import (evaluate_harness_gates, evaluate_research_gates, paired_comparison,
-                                   portfolio_metrics, selection_statistics)
-from app.portfolio_research import (RISK, TRADERS, TRIAL_CONFIGS, BetaView, decisions, plugin_pnl, run_portfolio, trial_spec)
-from app.portfolio_simulator import Bar, Carry, _validate_bar
-from app.research_validation import Trial, TrialLog
-from app.strategies import discover
+from app import research_candles  # noqa: E402
+from app.market import Candle  # noqa: E402
+from app.portfolio_metrics import (  # noqa: E402
+    evaluate_harness_gates,
+    evaluate_research_gates,
+    paired_comparison,
+    portfolio_metrics,
+    selection_statistics,
+)
+from app.portfolio_research import (  # noqa: E402
+    RISK,
+    TRADERS,
+    TRIAL_CONFIGS,
+    BetaView,
+    decisions,
+    plugin_pnl,
+    run_portfolio,
+    trial_spec,
+)
+from app.portfolio_simulator import Bar, Carry, _validate_bar  # noqa: E402
+from app.research_validation import Trial, TrialLog  # noqa: E402
+from app.strategies import discover  # noqa: E402
 
 CUTOFF = 1768694400  # 2026-01-18T00:00:00Z; consumed holdout (>= CUTOFF) never read
 H4, D1 = 14400, 86400
@@ -105,7 +128,9 @@ def snapshot():
     with gzip.GzipFile(out, 'wb', mtime=0) as gz:
         def emit(row):
             line = (json.dumps(row, separators=(',', ':')) + '\n').encode()
-            digest.update(line); gz.write(line); counts[row[0]] = counts.get(row[0], 0) + 1
+            digest.update(line)
+            gz.write(line)
+            counts[row[0]] = counts.get(row[0], 0) + 1
         with sqlite3.connect(f'file:{base / "mexc-public.sqlite"}?mode=ro', uri=True) as db:
             for r in db.execute('SELECT symbol,interval,time,open,high,low,close FROM candles WHERE time<? ORDER BY symbol,interval,time', (CUTOFF,)):
                 emit(['mc', *r])
@@ -126,7 +151,8 @@ def load_snapshot(verify=True):
     rows, digest = [], hashlib.sha256()
     with gzip.open(ART / b['snapshot_file'], 'rb') as f:
         for line in f:
-            digest.update(line); rows.append(json.loads(line))
+            digest.update(line)
+            rows.append(json.loads(line))
     if verify and digest.hexdigest() != b['snapshot_stream_sha256']:
         raise SystemExit('snapshot hash mismatch')
     return rows, b
@@ -146,16 +172,18 @@ def build_mexc(rows):
     half = spec['spread_total'] / 2
     for sym, items in raw.items():
         listing[sym] = items[0][0]
-        for t, o, h, l, c in items:
-            ohlc = (o, h, l, c)
+        for t, o, h, low, c in items:
+            ohlc = (o, h, low, c)
             try:
                 bar = Bar(t, sym, tuple(v * (1 - half) for v in ohlc), tuple(v * (1 + half) for v in ohlc), 1, spec['contract_size'],
                           spec['steps'][sym.split('_')[0]], spec['steps'][sym.split('_')[0]], 1e12, spec['fee_one_way'],
                           spec['slippage_one_way'], spec['margin_rate'], 'futures')
                 _validate_bar(bar)
             except (ValueError, TypeError):
-                dropped += 1; continue
-            bars.append(bar); close_px[(sym, t + H4)] = c
+                dropped += 1
+                continue
+            bars.append(bar)
+            close_px[(sym, t + H4)] = c
     first_funding = {}
     for sym, items in funding.items():
         first_funding[sym] = items[0][0]
@@ -171,7 +199,8 @@ def build_mexc(rows):
             if px is not None:
                 stress.append(Carry(t, sym, -.0001 * px))
     bars.sort(key=lambda b: (b.timestamp, b.symbol))
-    carry.sort(key=lambda c: (c.timestamp, c.symbol)); stress.sort(key=lambda c: (c.timestamp, c.symbol))
+    carry.sort(key=lambda c: (c.timestamp, c.symbol))
+    stress.sort(key=lambda c: (c.timestamp, c.symbol))
     return {'bars': bars, 'carry': carry, 'stress_carry': carry + stress, 'dropped': dropped, 'listing': listing,
             'complete_from': first_funding, 'regime': d1, 'beta': {s: [(t + H4, p) for (ss, t), p in sorted(close_px.items()) if ss == s] for s in listing}}
 
@@ -188,13 +217,15 @@ def build_exness(rows):
         for t in sorted(side['bid'][sym]):
             ask = side['ask'].get(sym, {}).get(t)
             if ask is None:
-                dropped += 1; continue
+                dropped += 1
+                continue
             conv = 1.0
             pair = FX_QUOTE[sym]
             if pair:
                 rate = mid.get(pair[0], {}).get(t)
                 if rate is None:
-                    dropped += 1; continue
+                    dropped += 1
+                    continue
                 conv = 1 / rate if pair[1] else rate
             gold = sym == 'XAUUSD'
             try:
@@ -202,8 +233,10 @@ def build_exness(rows):
                           spec['max_size'], spec['fee_one_way'], spec['slippage_one_way'], spec['margin_rate']['XAUUSD' if gold else 'fx'], 'forex')
                 _validate_bar(bar)
             except (ValueError, TypeError):
-                dropped += 1; continue
-            bars.append(bar); listing.setdefault(sym, t)
+                dropped += 1
+                continue
+            bars.append(bar)
+            listing.setdefault(sym, t)
     bars.sort(key=lambda b: (b.timestamp, b.symbol))
     swap = []  # stress only: 1 bp/day of notional (per unit price) at 00:00 UTC
     last = {}
@@ -237,7 +270,6 @@ def run_venue(name, data, regime):
     fx = name == 'exness'
     kw = dict(bar_seconds=H4, listing_start=data['listing'], grid='events' if fx else 'full', halt_on_missing_mark=False,
               session_tolerance=SESSION_TOLERANCE if fx else 0, regime_daily=regime, max_age=FX_MAX_AGE if fx else 0, cluster=CLUSTER[name])
-    beta = BetaView(data['beta']) if data['beta'] else None
     bars, carry, cache = data['bars'], data['carry'], {}
     path = ART / f'portfolio2-results-{name}.json'
     prior = json.loads(path.read_text()) if path.exists() else {}
@@ -295,7 +327,8 @@ def run_all():
             tid, digest = trial_spec(selector, seed, CLUSTER[name])
             r = results[tid]
             if r['status'] != 'ok':
-                log.add(Trial(tid, digest, status='failed', notes=r['error'])); continue
+                log.add(Trial(tid, digest, status='failed', notes=r['error']))
+                continue
             wk = r['weekly']
             log.add(Trial(tid, digest, oos_returns=tuple(w['return'] for w in wk) if wk and all(w['status'] == 'ok' for w in wk) else (),
                           periods_per_year=52, notes='development only; not independent OOS'))
@@ -323,7 +356,8 @@ def run_all():
             entry.update(metrics=met, comparison=cmp, harness_gates=harness, research_gates=research)
         out['venues'][name] = entry
         del data, special
-    out['peak_rss_mb'] = rss_mb(); out['seconds'] = time.time() - t0
+    out['peak_rss_mb'] = rss_mb()
+    out['seconds'] = time.time() - t0
     (ART / 'portfolio2-summary.json').write_text(json.dumps(out, indent=1, default=str))
     print('peak RSS MB', out['peak_rss_mb'], 'seconds', out['seconds'])
 
@@ -335,7 +369,8 @@ def pnl_mexc():
     rows, digest = [], hashlib.sha256()
     with gzip.open(src / b['snapshot_file'], 'rb') as f:
         for line in f:
-            digest.update(line); rows.append(json.loads(line))
+            digest.update(line)
+            rows.append(json.loads(line))
     if digest.hexdigest() != b['snapshot_stream_sha256']:
         raise SystemExit('snapshot hash mismatch')
     data = build_mexc(rows)
@@ -372,7 +407,8 @@ def report():
         L += [f'## Venue: {name}', '']
         m = v.get('metrics')
         if not m:
-            L += ['Equal/regime trial failed; no metrics.', '']; continue
+            L += ['Equal/regime trial failed; no metrics.', '']
+            continue
         L += ['| series | net return | MaxDD | net 2x slip | net 3x slip | weeks ok | clusters total/countable (cost-complete) | trades |', '|---|---|---|---|---|---|---|---|']
         for tid in ('equal:0', 'regime:0'):
             x = m[tid]

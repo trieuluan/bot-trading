@@ -15,7 +15,6 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-
 INTERVALS = {"1m": 60, "15m": 900, "1h": 3600, "4h": 14400}
 TABLES = {
     "market_candles": ("source", "symbol", "timeframe"),

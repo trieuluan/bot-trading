@@ -3,8 +3,8 @@
 Candle timestamps are UTC opening seconds. Inputs must contain only closed,
 contiguous candles; 21 are needed for both 14-period true-range averages.
 """
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 from ._common import atr
 
