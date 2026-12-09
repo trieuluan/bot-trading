@@ -1,5 +1,4 @@
 import type { Candle } from './trading';
-import type { Genome } from '../lib/futures-strategy-info';
 
 export type PaperTrade = {
   monitoring: {
@@ -35,7 +34,7 @@ export type PaperTrade = {
     range_low?: number;
     risk_percent: number;
     risk_budget: number;
-    genome?: Genome | null;
+    genome?: Record<string, unknown> | null;
     generation?: number;
     parents?: string[];
     exit_policy?: string;
