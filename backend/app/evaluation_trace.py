@@ -51,7 +51,7 @@ def persist_evaluation(session, *, as_of, market, mode, symbol, evaluation, feat
     snapshot = {"version": 1, "state": evaluation["state"], "input_as_of": input_as_of,
                 "checklist": checklist, "entry": evaluation.get("entry"), "stop": evaluation.get("SL"),
                 "target": evaluation.get("TP"), "size": evaluation.get("size"),
-                "side": evaluation.get("side"), "blocked_reason": blocked_reason,
+                "side": evaluation.get("side"), "blocked_reason": blocked_reason, "label": evaluation.get("label"),
                 "features": feature_snapshot(as_of, features or {})}
     # Reject non-JSON and non-finite data before it reaches storage.
     json.dumps(snapshot, allow_nan=False)

@@ -74,7 +74,8 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                        risk_fraction=0.005, risk_cap=0.04, max_age=0,
                        beta_candles=None, beta_timeframe=14400, beta_limit=3,
                        notional_limit=2.0, pending_exposures=(), daily_loss_limit=0.05,
-                       on_close=None, bar_duration=None, halt_on_missing_mark=True, cluster="btc_beta"):
+                       on_close=None, bar_duration=None, halt_on_missing_mark=True, cluster="btc_beta",
+                       per_plugin=False):
     """Replay one account. Signal fills at its symbol's next available open.
 
     max_age is seconds permitted for marks; default requires synchronized bars.
@@ -90,6 +91,11 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
     halt_on_missing_mark=False keeps entries blocked while equity is unavailable but does
     not latch the loss halt; only a real loss-limit breach latches (research replays).
     cluster 'btc_beta' (default) or 'currency' (forex: same-direction cap per base/quote currency).
+    per_plugin=True (FWD1): positions are keyed (symbol, strategy), so several strategies may hold the same
+    symbol (even opposite sides); every position still counts toward the risk/beta/gross caps. `positions` in the
+    result and in the on_close callback are then keyed by (symbol, strategy); exit requests use that key.
+    result['rejected_detail'] (per_plugin only, so legacy results stay byte-identical) holds
+    (timestamp, symbol, strategy, reason) for per-plugin attribution.
     """
     if (not _positive(initial_equity) or not 0 < risk_fraction <= 0.005 or not risk_fraction <= risk_cap <= 0.04
             or not isinstance(max_age, int) or max_age < 0 or not 0 < daily_loss_limit <= 1
@@ -144,7 +150,15 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
     pending_exits = {}
     trades = []
     rejected = []
+    rejected_detail = []
     curve = []
+
+    def reject(timestamp, symbol, reason, strategy=""):
+        rejected.append((timestamp, symbol, reason))
+        rejected_detail.append((timestamp, symbol, strategy, reason))
+
+    def pkey(symbol, strategy):
+        return (symbol, strategy) if per_plugin else symbol
     costs = 0.0
     halted = False
     day = None
@@ -169,8 +183,8 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
 
     def equity(now):
         total = cash
-        for symbol, p in positions.items():
-            b = marks.get(symbol)
+        for p in positions.values():
+            b = marks.get(p['symbol'])
             if b is None or now - b.timestamp > max_age:
                 return None
             price = b.bid[3] if p['side'] == 1 else b.ask[3]
@@ -201,8 +215,8 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             close(symbol, bar, p['target'], 'target')
 
     def process_close(timestamp, closed):
-        for symbol in sorted(set(positions) & set(closed)):
-            exits(symbol, closed[symbol])
+        for key in sorted(k for k, p in positions.items() if p['symbol'] in closed):
+            exits(key, closed[positions[key]['symbol']])
         marks.update(closed)
         check_daily(timestamp)
         generated = []
@@ -213,29 +227,30 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                 validate_signal(s)
                 if s.timestamp != timestamp:
                     raise ValueError("callback signal timestamp must equal close timestamp")
-            for symbol in requested_exits:
-                if symbol in positions:
-                    pending_exits.setdefault(symbol, timestamp)
+            for key in requested_exits:
+                if key in positions:
+                    pending_exits.setdefault(key, timestamp)
         for s in sorted(signal_events.get(timestamp, []) + generated, key=lambda x: (x.symbol, x.strategy, x.side)):
             b = marks.get(s.symbol)
             eq = equity(timestamp)
             if halted:
-                rejected.append((timestamp, s.symbol, 'daily_halt'))
+                reject(timestamp, s.symbol, 'daily_halt', s.strategy)
                 continue
             if b is None or timestamp - b.timestamp > max_age or eq is None or eq <= 0:
-                rejected.append((timestamp, s.symbol, 'overlap_or_stale_equity'))
+                reject(timestamp, s.symbol, 'overlap_or_stale_equity', s.strategy)
                 continue
-            if s.symbol in positions or any(item[0].symbol == s.symbol for item in pending):
-                rejected.append((timestamp, s.symbol, 'overlap_or_stale_equity'))
+            key = pkey(s.symbol, s.strategy)
+            if key in positions or any(pkey(item[0].symbol, item[0].strategy) == key for item in pending):
+                reject(timestamp, s.symbol, 'overlap_or_stale_equity', s.strategy)
                 continue
             entry = (b.ask[3] if s.side == 1 else b.bid[3]) * (1 + s.side * b.slippage)
             stop_fill = s.stop * (1 - s.side * b.slippage)
             if s.side * (entry - s.stop) <= 0 or (s.target is not None and s.side * (s.target - entry) <= 0):
-                rejected.append((timestamp, s.symbol, 'invalid_stop_or_target'))
+                reject(timestamp, s.symbol, 'invalid_stop_or_target', s.strategy)
                 continue
             if any(not isinstance(p, Exposure) or not _positive(p.risk) or not _positive(p.notional)
                    for p in pending_exposures):
-                rejected.append((timestamp, s.symbol, 'invalid pending exposure'))
+                reject(timestamp, s.symbol, 'invalid pending exposure', s.strategy)
                 continue
             unit_risk = (abs(entry - stop_fill) + b.fee_rate * (entry + stop_fill)) * b.contract_size * b.conversion
             remaining = max(0, eq * risk_cap - sum(p['risk'] for p in positions.values())
@@ -244,22 +259,23 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             size = float((Decimal(str(min(raw, b.max_size))) / Decimal(str(b.step))).to_integral_value(rounding=ROUND_DOWN) * Decimal(str(b.step)))
             margin = size * entry * b.contract_size * b.conversion * b.margin_rate
             if size < b.min_size or margin + sum(p['margin'] for p in positions.values()) + sum(item[3] for item in pending) > eq:
-                rejected.append((timestamp, s.symbol, 'risk_size_or_margin'))
+                reject(timestamp, s.symbol, 'risk_size_or_margin', s.strategy)
                 continue
             exposures = list(pending_exposures) + [item[2] for item in pending]
-            for symbol, position in positions.items():
-                mark = marks[symbol]
+            for position in positions.values():
+                mark = marks[position['symbol']]
                 price = mark.bid[3] if position['side'] == 1 else mark.ask[3]
-                exposures.append(Exposure(symbol, 'long' if position['side'] == 1 else 'short', position['risk'],
+                exposures.append(Exposure(position['symbol'], 'long' if position['side'] == 1 else 'short', position['risk'],
                                           price * position['size'] * position['contract'] * mark.conversion))
             candidate = Exposure(s.symbol, 'long' if s.side == 1 else 'short', size * unit_risk,
                                  size * entry * b.contract_size * b.conversion)
             try:
                 check_admission(eq, exposures, candidate, beta_candles, timestamp, beta_timeframe,
                                 portfolio_limit=risk_cap, order_limit=risk_fraction,
-                                beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster)
+                                beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster,
+                                allow_same_pair=per_plugin)
             except AdmissionRejected as exc:
-                rejected.append((timestamp, s.symbol, str(exc)))
+                reject(timestamp, s.symbol, str(exc), s.strategy)
                 continue
             pending.append((s, size, candidate, margin))
 
@@ -269,20 +285,22 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             process_close(timestamp, close_times.get(timestamp, {}))
         # Existing positions pay scheduled carry before any fills at this time.
         for c in carry_events.get(timestamp, []):
-            if c.symbol in positions:
-                amount = c.amount_per_unit * positions[c.symbol]['size'] * (positions[c.symbol]['side'] if c.per_side else 1)
-                positions[c.symbol]['carry'] += amount
+            for position in positions.values():
+                if position['symbol'] != c.symbol:
+                    continue
+                amount = c.amount_per_unit * position['size'] * (position['side'] if c.per_side else 1)
+                position['carry'] += amount
                 cash += amount
         # Only opening gaps are known before new orders; intrabar exits follow.
-        for symbol in sorted(set(positions) & set(current)):
-            exits(symbol, current[symbol], opening_only=True)
-        for symbol, requested_at in list(pending_exits.items()):
-            if symbol not in positions:
-                del pending_exits[symbol]
-            elif timestamp > requested_at and symbol in current:
-                b = current[symbol]
-                close(symbol, b, b.bid[0] if positions[symbol]['side'] == 1 else b.ask[0], 'exit_signal')
-                del pending_exits[symbol]
+        for key in sorted(k for k, p in positions.items() if p['symbol'] in current):
+            exits(key, current[positions[key]['symbol']], opening_only=True)
+        for key, requested_at in list(pending_exits.items()):
+            if key not in positions:
+                del pending_exits[key]
+            elif timestamp > requested_at and positions[key]['symbol'] in current:
+                b = current[positions[key]['symbol']]
+                close(key, b, b.bid[0] if positions[key]['side'] == 1 else b.ask[0], 'exit_signal')
+                del pending_exits[key]
         # Current opens are known; current highs, lows and closes are not.
         for symbol, bar in current.items():
             marks[symbol] = replace(bar, bid=(bar.bid[0],) * 4, ask=(bar.ask[0],) * 4)
@@ -293,24 +311,24 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
         for index, (s, reserved_size, reserved_exposure, reserved_margin) in enumerate(filling):
             b = current.get(s.symbol)
             if b is None:
-                rejected.append((timestamp, s.symbol, 'missing_next_bar'))
+                reject(timestamp, s.symbol, 'missing_next_bar', s.strategy)
                 continue
             eq = equity(timestamp)
             if halted:
-                rejected.append((timestamp, s.symbol, 'daily_halt'))
+                reject(timestamp, s.symbol, 'daily_halt', s.strategy)
                 continue
-            if s.symbol in positions or eq is None or eq <= 0:
-                rejected.append((timestamp, s.symbol, 'overlap_or_stale_equity'))
+            if pkey(s.symbol, s.strategy) in positions or eq is None or eq <= 0:
+                reject(timestamp, s.symbol, 'overlap_or_stale_equity', s.strategy)
                 continue
             entry = (b.ask[0] if s.side == 1 else b.bid[0]) * (1 + s.side * b.slippage)
             stop_fill = s.stop * (1 - s.side * b.slippage)
             if s.side * (entry - s.stop) <= 0 or (s.target is not None and s.side * (s.target - entry) <= 0):
-                rejected.append((timestamp, s.symbol, 'invalid_stop_or_target'))
+                reject(timestamp, s.symbol, 'invalid_stop_or_target', s.strategy)
                 continue
             unit_risk = (abs(entry - stop_fill) + b.fee_rate * (entry + stop_fill)) * b.contract_size * b.conversion
             if any(not isinstance(p, Exposure) or not _positive(p.risk) or not _positive(p.notional)
                    for p in pending_exposures):
-                rejected.append((timestamp, s.symbol, 'invalid pending exposure'))
+                reject(timestamp, s.symbol, 'invalid pending exposure', s.strategy)
                 continue
             other_reservations = filling[index + 1:] + pending
             remaining = max(0, eq * risk_cap - sum(p['risk'] for p in positions.values())
@@ -321,30 +339,31 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             margin = size * entry * b.contract_size * b.conversion * b.margin_rate
             used_margin = sum(p['margin'] for p in positions.values()) + sum(item[3] for item in other_reservations)
             if size < b.min_size or margin + used_margin > eq:
-                rejected.append((timestamp, s.symbol, 'risk_size_or_margin'))
+                reject(timestamp, s.symbol, 'risk_size_or_margin', s.strategy)
                 continue
             exposures = list(pending_exposures) + [item[2] for item in other_reservations]
-            for symbol, position in positions.items():
-                mark = marks[symbol]
+            for position in positions.values():
+                mark = marks[position['symbol']]
                 price = mark.bid[3] if position['side'] == 1 else mark.ask[3]
                 notional = price * position['size'] * position['contract'] * mark.conversion
-                exposures.append(Exposure(symbol, 'long' if position['side'] == 1 else 'short', position['risk'], notional))
+                exposures.append(Exposure(position['symbol'], 'long' if position['side'] == 1 else 'short', position['risk'], notional))
             candidate = Exposure(s.symbol, 'long' if s.side == 1 else 'short', size * unit_risk,
                                  size * entry * b.contract_size * b.conversion)
             try:
                 check_admission(eq, exposures, candidate, beta_candles, timestamp, beta_timeframe,
                                 portfolio_limit=risk_cap, order_limit=risk_fraction,
-                                beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster)
+                                beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster,
+                                allow_same_pair=per_plugin)
             except AdmissionRejected as exc:
-                rejected.append((timestamp, s.symbol, str(exc)))
+                reject(timestamp, s.symbol, str(exc), s.strategy)
                 continue
             fee = size * entry * b.contract_size * b.conversion * b.fee_rate
             cash -= fee
             costs += fee
-            positions[s.symbol] = {'symbol': s.symbol, 'side': s.side, 'entry': entry, 'stop': s.stop, 'target': s.target, 'size': size, 'contract': b.contract_size, 'risk': size * unit_risk, 'margin': margin, 'entry_fee': fee, 'carry': 0.0, 'opened_at': timestamp, 'strategy': s.strategy, 'venue': b.venue}
+            positions[pkey(s.symbol, s.strategy)] = {'symbol': s.symbol, 'side': s.side, 'entry': entry, 'stop': s.stop, 'target': s.target, 'size': size, 'contract': b.contract_size, 'risk': size * unit_risk, 'margin': margin, 'entry_fee': fee, 'carry': 0.0, 'opened_at': timestamp, 'strategy': s.strategy, 'venue': b.venue}
         if bar_duration is None:
             process_close(timestamp, current)
         curve.append({'timestamp': timestamp, 'equity': equity(timestamp), 'cash': cash, 'margin': sum(p['margin'] for p in positions.values()), 'risk': sum(p['risk'] for p in positions.values()) + sum(item[2].risk for item in pending)})
     for s, _, _, _ in pending:
-        rejected.append((s.timestamp, s.symbol, 'no_next_bar'))
-    return {'cash': cash, 'equity': equity(events[-1]) if events else cash, 'positions': positions, 'trades': trades, 'rejected': rejected, 'curve': curve, 'fees': costs, 'halted': halted, 'assumptions': ['no volume limits or partial fills', 'no liquidation', 'missing marks make equity unavailable', 'historical carry must be supplied explicitly']}
+        reject(s.timestamp, s.symbol, 'no_next_bar', s.strategy)
+    return {'cash': cash, 'equity': equity(events[-1]) if events else cash, 'positions': positions, 'trades': trades, 'rejected': rejected, 'curve': curve, 'fees': costs, 'halted': halted, 'assumptions': ['no volume limits or partial fills', 'no liquidation', 'missing marks make equity unavailable', 'historical carry must be supplied explicitly'], **({'rejected_detail': rejected_detail} if per_plugin else {})}

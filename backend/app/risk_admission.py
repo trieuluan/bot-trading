@@ -75,7 +75,7 @@ def _positive(value):
 
 def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
                     portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0,
-                    cluster="btc_beta"):
+                    cluster="btc_beta", allow_same_pair=False):
     """Reject invalid/incomplete snapshots and limits; exposure includes pending orders."""
     if (not _positive(equity) or not _positive(portfolio_limit) or portfolio_limit > 0.04
             or not _positive(order_limit) or order_limit > 0.005
@@ -86,7 +86,8 @@ def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
         if (not isinstance(row.symbol, str) or not row.symbol.strip() or row.side not in ("long", "short")
                 or not _positive(row.risk) or not _positive(row.notional)):
             raise AdmissionRejected("missing or invalid exposure")
-    if any(row.symbol == candidate.symbol for row in exposures):
+    # allow_same_pair (FWD1 per-plugin positions): same-pair rows are separate positions; they still add to every cap below.
+    if not allow_same_pair and any(row.symbol == candidate.symbol for row in exposures):
         raise AdmissionRejected("pair already occupied")
     if candidate.risk > equity * order_limit:
         raise AdmissionRejected("order risk limit")
@@ -121,7 +122,7 @@ def account_lock_key(account):
     return int.from_bytes(hashlib.sha256(account.encode()).digest()[:8], "big", signed=True)
 
 def admit(engine, account, candidate, read_snapshot, write_reservation, *,
-          portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0):
+          portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0, allow_same_pair=False):
     """Lock account, read (equity, exposures, candles, as_of, timeframe), then reserve.
 
     Both callbacks receive the same connection. The writer must persist the
@@ -141,7 +142,7 @@ def admit(engine, account, candidate, read_snapshot, write_reservation, *,
             equity, exposures, candles, as_of, timeframe = read_snapshot(connection)
             check_admission(equity, exposures, candidate, candles, as_of, timeframe,
                             portfolio_limit=portfolio_limit, order_limit=order_limit,
-                            beta_limit=beta_limit, notional_limit=notional_limit)
+                            beta_limit=beta_limit, notional_limit=notional_limit, allow_same_pair=allow_same_pair)
             result = write_reservation(connection, candidate)
             connection.commit()
             return result

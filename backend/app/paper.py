@@ -278,7 +278,7 @@ def apply_stops(session, wallet, now, reconcile=True, *, quote=None):
         # Executable side of the sampled book, not a candle high/low.
         price = quote["bid1"] if trade.side == "long" else quote["ask1"]
         stopped = price <= trade.stop if trade.side == "long" else price >= trade.stop
-        targeted = has_target(trade.monitoring or {}) and (
+        targeted = trade.target is not None and has_target(trade.monitoring or {}) and (
             price >= trade.target if trade.side == "long" else price <= trade.target)
         if stopped or targeted:
             fill = price * (1 - direction(trade) * wallet.slippage_bps / 10000)
@@ -301,7 +301,8 @@ def resolve_with_m1(trade, candle):
         return None
     for bar in bars:
         stop = bar.low <= trade.stop if trade.side == "long" else bar.high >= trade.stop
-        target = bar.high >= trade.target if trade.side == "long" else bar.low <= trade.target
+        target = trade.target is not None and (
+            bar.high >= trade.target if trade.side == "long" else bar.low <= trade.target)
         if stop or target:
             return ("stop" if stop else "target"), bar, stop and target
     return None
@@ -315,7 +316,7 @@ def reconcile_stops(session, wallet, trade, now):
         if candle.time != cursor:
             break
         stopped = candle.low <= trade.stop if trade.side == "long" else candle.high >= trade.stop
-        targeted = has_target(monitoring) and (
+        targeted = trade.target is not None and has_target(monitoring) and (
             candle.high >= trade.target if trade.side == "long" else candle.low <= trade.target)
         if stopped or targeted:
             hit, span, ambiguous, resolution = candle, 899, bool(stopped and targeted), "15m"
@@ -433,7 +434,7 @@ def reconcile_stops(session, wallet, trade, now):
                 notify_partial(session, trade, fill, quantity, gross - fee - entry_fee,
                                trade.quantity, candle.time)
             old_target = trade.target
-            if has_target(position):
+            if trade.target is not None and has_target(position):
                 trade.target = adaptive_target(position, history)
             next_stop = protective_stop(
                 position, history, wallet.fee_bps / 10000, wallet.slippage_bps / 10000)
@@ -835,7 +836,7 @@ def replay_command(session, request_id, payload):
 def create_position(
     session, wallet, side, requested_notional, stop, target, origin="manual", signal_time=None,
     exit_policy="fixed", leverage=1, exit_params=None, exit_rule=None,
-    fill_price=None, signal_frame=None,
+    fill_price=None, signal_frame=None, cross_margin=False,
 ):
     """Shared sizing/fill/accounting for manual and automatic paper entries.
 
@@ -855,15 +856,19 @@ def create_position(
         exit_parameters(exit_policy, exit_params)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    if cross_margin and leverage != 1:
+        raise HTTPException(422, "cross_margin entries use no per-coin leverage")
     validate_leverage(wallet, leverage)
     fresh_quote(wallet)
-    cash, _, margin = portfolio(session, require_fresh=True)
+    cash, unrealized, margin = portfolio(session, require_fresh=True)
     if not wallet.contract:
         raise HTTPException(409, "Đang chờ thông số hợp đồng MEXC")
     price = execution_price(wallet, side, opening=True) if fill_price is None else fill_price
     if not math.isfinite(price) or price <= 0:
         raise HTTPException(422, "Invalid paper fill price")
-    valid = stop < price < target if side == "long" else target < price < stop
+    # ponytail: target=None = stop-only entry (Donchian channel exit); no TP is simulated.
+    valid = (stop < price if side == "long" else price < stop) if target is None else (
+        stop < price < target if side == "long" else target < price < stop)
     if not valid:
         raise HTTPException(422, "SL/TP phải nằm hai phía entry theo chiều Long/Short")
     info = wallet.contract
@@ -876,8 +881,9 @@ def create_position(
     quantity = float(contracts * size)
     notional = quantity * price
     fee = round(notional * wallet.fee_bps / 10000, 8)
-    free = cash - margin
-    needed = notional / leverage + fee
+    # ponytail: cross_margin = margin drawn from wallet equity (no per-position initial margin; exposure caps live in
+    # risk_admission). Needs leverage=1 so liquidate_cross never fires: no liquidation is simulated for these entries.
+    free, needed = (cash + unrealized, fee) if cross_margin else (cash - margin, notional / leverage + fee)
     if needed > free:
         raise HTTPException(422, f"Không đủ ký quỹ khả dụng: cần {needed:.2f}, còn {free:.2f} USDT")
     if origin == "auto":

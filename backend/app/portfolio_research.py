@@ -42,6 +42,10 @@ def selected(selector, timestamp, daily_btc, seed=0):
     """Select entries once per UTC week using only candles closed at decision time."""
     if selector == 'equal':
         return frozenset(TRADERS)
+    if selector.startswith('only:'):  # FWD1 baseline: a single plugin alone in the account
+        if selector[5:] not in TRADERS:
+            raise ValueError('unknown plugin')
+        return frozenset((selector[5:],))
     week = (timestamp + 3 * 86400) // (7 * 86400)
     if selector == 'random':
         # Derive each week's seed independently; no dependence on callback count.
@@ -143,7 +147,8 @@ def decisions(result, bar_seconds=900, costs_complete_from=None):
 
 def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *, bar_seconds=900,
                   listing_start=None, grid='full', halt_on_missing_mark=True, plugin_cache=None,
-                  session_tolerance=0, regime_daily=None, max_age=0, cluster='btc_beta'):
+                  session_tolerance=0, regime_daily=None, max_age=0, cluster='btc_beta',
+                  per_plugin=False, risk=None, daily_loss_limit=0.05):
     """Replay closed bars with all registered plugins sharing one C3 account.
 
     bar_seconds 900 builds H4/D1 from M15; 14400 uses H4 bars directly and builds D1 from
@@ -154,6 +159,9 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
     closures: plugin history is re-timed contiguous (closures removed, never bridged with prices)
     and D1 uses UTC days holding >=3 H4 bars. 0 keeps strict contiguity (24/7 markets).
     regime_daily: optional closed D1 BTC candles used by the regime selector instead of own feed.
+    per_plugin=True (FWD1): one position per (symbol, plugin), opposite sides allowed, all counted in the caps.
+    risk: per-signal risk fraction of equity (default RISK = 0.005 / 4, the locked PORT1 value; FWD1 uses 0.005).
+    daily_loss_limit: in-memory daily latch (default 0.05 as PORT1); 1.0 never latches (FWD1 paper is observe-only).
     """
     if bar_seconds not in (900, 14400):
         raise ValueError('bar_seconds must be 900 or 14400')
@@ -259,7 +267,7 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
                 if not history or history[-1].time + seconds != as_of:
                     audit[name]['missing_candle'] += 1
                     continue
-                position = positions.get(symbol)
+                position = positions.get((symbol, name) if per_plugin else symbol)
                 side = ('long' if position['side'] == 1 else 'short') if position else 'flat'
                 held = max(0, (timestamp - position['opened_at']) // seconds) if position else 0
                 hit = None
@@ -281,24 +289,27 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
                 state, pside, stop, target, exit_signal = hit
                 audit[name][state] += 1
                 if position and position['strategy'] == name and exit_signal:
-                    exits.append(symbol)
+                    exits.append((symbol, name) if per_plugin else symbol)
                 if state == 'ready':
                     if enabled is None:
                         enabled = selected(selector, timestamp, regime_daily if regime_daily is not None else higher[('BTC_USDT', 86400)], seed)
                     if name in enabled:
                         signals.append(Signal(timestamp, symbol, 1 if pside == 'long' else -1,
-                                              stop, target, name, risk_fraction=RISK))
+                                              stop, target, name, risk_fraction=RISK if risk is None else risk))
                         submitted[(timestamp, symbol)].append(name)
         return signals, exits
 
     result = simulate_portfolio(bars, (), carry, beta_candles=beta_candles, on_close=on_close,
                                 bar_duration=bar_seconds, halt_on_missing_mark=halt_on_missing_mark,
-                                max_age=max_age, cluster=cluster)
+                                max_age=max_age, cluster=cluster, per_plugin=per_plugin,
+                                daily_loss_limit=daily_loss_limit)
     # C3 rejections do not identify strategy; preserve ambiguity rather than invent attribution.
     rejected = defaultdict(lambda: defaultdict(int))
-    for timestamp, symbol, reason in result['rejected']:
+    for timestamp, symbol, strategy, reason in (result['rejected_detail'] if per_plugin else
+                                                 ((t, sy, '', why) for t, sy, why in result['rejected'])):
         candidates = submitted.get((timestamp, symbol), [])
-        name = candidates[0] if len(candidates) == 1 else 'unattributed'
+        # per_plugin: the rejected signal carries its own strategy; otherwise attribute only when unambiguous.
+        name = strategy if per_plugin and strategy else candidates[0] if len(candidates) == 1 else 'unattributed'
         rejected[name][reason] += 1
     result['rejections_by_plugin'] = {name: dict(rejected[name]) for name in (*names, 'unattributed')}
     result['plugin_audit'] = {name: dict(audit[name]) for name in names}

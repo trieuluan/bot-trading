@@ -41,7 +41,7 @@ class MexcPaperBroker:
             paper.fresh_quote(wallet)
             price = paper.execution_price(wallet, side, opening=True)
             trade = paper.create_position(s, wallet, side, size * price, stop, target, origin="runner",
-                                          fill_price=price)
+                                          fill_price=price, cross_margin=True)
             tid = trade.id
             s.add(PaperCommand(id=_cmd_id(key), payload=payload, result={"trade_id": tid}))
         return {"status": "accepted", "broker_order_id": str(tid), "stop_attached": True}

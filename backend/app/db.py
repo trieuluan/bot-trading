@@ -73,9 +73,12 @@ class RunnerEvaluation(Base):
     outcome: Mapped[str | None] = mapped_column(String(300), nullable=True)
 
 class RunnerPosition(Base):
-    """Pending reservation and open position share one row; one active row per account/symbol."""
+    """Pending reservation and open position share one row; one active row per account/symbol/plugin (0034).
+
+    Runner pair_policy "one" (default) still enforces one position per pair under the account lock; FWD1 uses
+    "per_plugin": several plugins may each hold their own position on a pair."""
     __tablename__ = "runner_positions"
-    __table_args__ = (Index("uq_runner_active_pair", "account", "symbol", unique=True,
+    __table_args__ = (Index("uq_runner_active_plugin_pair", "account", "symbol", "strategy", unique=True,
                             postgresql_where=text("status IN ('pending','open','closing')"),
                             sqlite_where=text("status IN ('pending','open','closing')")),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -381,7 +384,7 @@ class PaperTrade(Base):
     contracts: Mapped[float] = mapped_column(Float)
     leverage: Mapped[int] = mapped_column(Integer, default=1)
     stop: Mapped[float] = mapped_column(Float)
-    target: Mapped[float] = mapped_column(Float)
+    target: Mapped[float | None] = mapped_column(Float, nullable=True)
     entry_fee: Mapped[float] = mapped_column(Float)
     exit_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
     exit: Mapped[float | None] = mapped_column(Float, nullable=True)

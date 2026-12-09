@@ -20,7 +20,14 @@ from sqlalchemy.orm import Session as OrmSession
 
 from . import db, strategies
 from .daily_loss import evaluate_daily_loss
-from .db import EquitySnapshot, EvaluationTrace, RunnerEvaluation, RunnerHeartbeat, RunnerPosition
+from .db import (
+    EquitySnapshot,
+    EvaluationTrace,
+    Event,
+    RunnerEvaluation,
+    RunnerHeartbeat,
+    RunnerPosition,
+)
 from .evaluation_trace import label_closed_order, persist_evaluation
 from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit
 from .risk_halt import require_entries_allowed
@@ -56,9 +63,12 @@ def _locked(account):
 def _now(now):
     return int(time.time()) if now is None else int(now)
 
-def _active(conn, account, symbol):
-    return conn.execute(select(POS).where(POS.c.account == account, POS.c.symbol == symbol,
-                                          POS.c.status.in_(ACTIVE))).mappings().first()
+def _active(conn, account, symbol, strategy=None):
+    """Active row on the pair; with `strategy`, only that plugin's own row."""
+    q = select(POS).where(POS.c.account == account, POS.c.symbol == symbol, POS.c.status.in_(ACTIVE))
+    if strategy is not None:
+        q = q.where(POS.c.strategy == strategy)
+    return conn.execute(q).mappings().first()
 
 # --- exactly-once claim -------------------------------------------------------------------
 def _claim(venue, account, symbol, strategy, timeframe, candle_close, now, lease):
@@ -129,6 +139,24 @@ def _daily_loss_blocker(equity, equity_at, now):
         return "daily loss or HALT blocks entries"
     return None
 
+def observe_daily_loss(equity, now):
+    """Paper study: never latch HALT or block. Record `would_halt` (equity <= 95% of the UTC-midnight baseline)
+    or `daily_loss_nobase` (baseline missing) once per UTC day, with timestamp."""
+    when = datetime.fromtimestamp(now, timezone.utc)
+    day = when.date().isoformat()
+    with db.Session.begin() as s:
+        snap = s.get(EquitySnapshot, day)
+        if snap is None:
+            kind, msg = "daily_loss_nobase", f"{day} opening snapshot missing at={when.isoformat()}"
+        elif float(equity) <= float(snap.equity) * 0.95:
+            kind = "would_halt"
+            msg = f"{day} at={when.isoformat()} equity={float(equity):.2f} opening={float(snap.equity):.2f}"
+        else:
+            return None
+        if s.scalar(select(Event.id).where(Event.kind == kind, Event.message.like(f"{day} %")).limit(1)) is None:
+            s.add(Event(kind=kind, message=msg[:500]))
+    return None
+
 def find_gaps(candles, timeframe, candle_close):
     """Open times missing from the whole window up to `candle_close`; -1 marks misaligned/duplicate rows."""
     times = [c.time for c in candles]
@@ -162,7 +190,8 @@ def heartbeat(worker, *, now, timeframe, last_candle_close, quote_at, stop_capab
 # --- main entry ----------------------------------------------------------------------------
 def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, candles, mode, broker, size,
                   equity, equity_at, health_issues=(), c6_passed=False, quote_to_account=1.0, beta_candles=None,
-                  config=None, features=None, now=None, lease=60):
+                  config=None, features=None, now=None, lease=60, label=None, daily_loss="halt",
+                  pair_policy="one"):
     """Evaluate one closed candle at most once. Returns {"status": ...}."""
     if mode not in MODES or timeframe not in TIMEFRAMES or candle_close % timeframe:
         raise ValueError("invalid mode, timeframe or candle close")
@@ -173,19 +202,26 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     if ev["position_id"]:  # resumed after a crash between reservation and submit
         return _submit(ev, broker, now)
     with _locked(account) as conn:
-        held = _active(conn, account, symbol) if mode != "shadow" else None
-    position = held["side"] if held and held["status"] == "open" else "flat"
+        held = _active(conn, account, symbol, strategy if pair_policy == "per_plugin" else None) if mode != "shadow" else None
+    # pair_policy "one": one position per pair; only the owning plugin sees/exits it, others are blocked "pair occupied".
+    # pair_policy "per_plugin" (FWD1): each plugin holds its own position on a pair; `held` is already that plugin's row.
+    own = bool(held and held["strategy"] == strategy)
+    position = held["side"] if own and held["status"] == "open" else "flat"
+    bars_held = max(0, (candle_close - held["opened_at"] + timeframe // 2) // timeframe) if (
+        own and held["status"] == "open" and held["opened_at"]) else 0
     gaps = find_gaps(candles, timeframe, candle_close) if candles else []
     if not candles or candles[-1].time + timeframe != candle_close or gaps:
         evaluation = {"state": "unavailable", "checklist": []}
         blocked = "missing_candle" + (f" gaps={gaps[:5]}" if gaps else "")
     else:
-        ctx = {"as_of": candle_close, "interval": timeframe, "position": position, "size": size,
+        ctx = {"as_of": candle_close, "interval": timeframe, "position": position, "size": size, "bars_held": bars_held,
                "config": config or {"version": 1, "strategy": strategy}}
         evaluation = strategies.evaluate(candles, ctx)
+        if label:  # e.g. "exploratory/paper_only": kept in the trace snapshot
+            evaluation = {**evaluation, "label": label}
         blocked = None
     # Exit first: channel exit on candle close, never gated by HALT/health.
-    if held and held["status"] == "open" and evaluation.get("exit_signal"):
+    if own and held["status"] == "open" and evaluation.get("exit_signal"):
         with _locked(account) as conn:
             _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None, order_id=held["order_id"])
         _done(ev["id"], "exit_signal")
@@ -197,10 +233,11 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     elif entry:
         blocked = (("C6 not passed" if mode == "demo" and not c6_passed else None)
                    or ("health: " + ",".join(health_issues) if health_issues else None)
-                   or _daily_loss_blocker(equity, equity_at, now))
+                   or (_daily_loss_blocker(equity, equity_at, now) if daily_loss == "halt" else None))
     if entry and not blocked:
         try:
-            return _reserve(ev, evaluation, mode, features, equity, quote_to_account, beta_candles, broker, now)
+            return _reserve(ev, evaluation, mode, features, equity, quote_to_account, beta_candles, broker, now,
+                            pair_policy)
         except (AdmissionRejected, RuntimeError) as exc:
             blocked = str(exc)
     if blocked and evaluation.get("state") == "ready":
@@ -212,7 +249,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     return {"status": "shadow" if mode == "shadow" and state == "ready" else
             "blocked" if blocked and state == "blocked" else state, "reason": blocked}
 
-def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now):
+def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now, pair_policy="one"):
     side = evaluation["side"]
     risk = abs(evaluation["entry"] - evaluation["SL"]) * evaluation["size"] * q
     notional = evaluation["entry"] * evaluation["size"] * q
@@ -227,6 +264,8 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
     def write(conn, _candidate):
         with OrmSession(bind=conn) as s:
             require_entries_allowed(s, entry_environment(ev["venue"]))  # HALT, then DB switch, under the account lock
+        if pair_policy != "per_plugin" and _active(conn, ev["account"], ev["symbol"]) is not None:
+            raise AdmissionRejected("pair already occupied")  # one position per pair (account lock held)
         try:
             conn.execute(insert(POS).values(
                 id=pid, venue=ev["venue"], account=ev["account"], symbol=ev["symbol"], strategy=ev["strategy"],
@@ -234,11 +273,11 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
                 stop=evaluation["SL"], target=evaluation["TP"], risk=risk, notional=notional,
                 stop_on_broker=False, order_id=key, trace_id=ev["id"]))
         except IntegrityError:
-            raise AdmissionRejected("pair already occupied")
+            raise AdmissionRejected("plugin already holds this pair")
         conn.execute(update(EV).where(EV.c.id == ev["id"]).values(position_id=pid))
         _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None, order_id=key)
 
-    admit(db.engine, ev["account"], candidate, read, write)
+    admit(db.engine, ev["account"], candidate, read, write, allow_same_pair=pair_policy == "per_plugin")
     return _submit({**ev, "position_id": pid}, broker, now)
 
 def _submit(ev, broker, now):
