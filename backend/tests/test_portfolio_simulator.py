@@ -101,3 +101,129 @@ def test_signal_without_fresh_symbol_mark_cannot_reserve():
     result = simulate_portfolio([bar(10, 'A'), bar(20, 'B')], [Signal(20, 'A', 1, 90)])
     assert (20, 'A', 'overlap_or_stale_equity') in result['rejected']
     assert not result['positions']
+
+
+def test_causal_callback_exit_and_signal_budget():
+    seen = []
+    def callback(timestamp, bars, positions):
+        seen.append((timestamp, bars['EURUSD'].bid[3], dict(positions)))
+        if timestamp == 20:
+            return [Signal(timestamp, 'EURUSD', 1, 90, strategy='owner', risk_fraction=0.00125)], []
+        return [], ['EURUSD'] if timestamp >= 40 and positions else []
+
+    bars = [bar(t) for t in (10, 20, 30, 40, 50)]
+    result = simulate_portfolio(bars, [], on_close=callback, bar_duration=10)
+    trade = result['trades'][0]
+    assert seen[0][0] == 20
+    assert not seen[1][2]
+    assert seen[2][2]['EURUSD']['strategy'] == 'owner'
+    assert trade['opened_at'] == 30
+    assert trade['closed_at'] == 50
+    assert trade['reason'] == 'exit_signal'
+    assert trade['risk'] <= 12.5
+    assert result['cash'] == pytest.approx(10000 + trade['pnl'])
+
+
+def test_causal_close_cannot_see_future_ohlc():
+    bars = [bar(10), bar(20, bid=(100, 120, 99, 120), ask=(100, 120, 99, 120)), bar(30)]
+    result = simulate_portfolio(bars, [Signal(20, 'EURUSD', 1, 90)], bar_duration=10)
+    assert result['positions']['EURUSD']['opened_at'] == 30
+    assert result['positions']['EURUSD']['size'] == 4
+
+
+@pytest.mark.parametrize('strategy', ['donchian_ts_momentum', 'rsi2_mean_reversion'])
+def test_plugin_exit_uses_position_snapshot(strategy):
+    from backend.app.market import Candle
+    from backend.app.strategies import donchian_ts_momentum, rsi2_mean_reversion
+    plugin = {'donchian_ts_momentum': donchian_ts_momentum, 'rsi2_mean_reversion': rsi2_mean_reversion}[strategy]
+    candles = [Candle(i * 86400, 100, 101, 99, 100, 1) for i in range(200)]
+    candles[-1] = Candle(199 * 86400, 100, 101, 79, 80, 1)
+    snapshots = []
+    def callback(timestamp, closed, positions):
+        if timestamp == 20:
+            return [Signal(timestamp, 'EURUSD', 1, 70, strategy=strategy)], []
+        if positions:
+            position = positions['EURUSD']
+            held = (timestamp - position['opened_at']) // 10
+            snapshots.append(held)
+            context = {'interval': 86400, 'config': plugin.config_schema,
+                       'position': 'long', 'bars_held': held, 'size': 1, 'as_of': timestamp}
+            return [], ['EURUSD'] if plugin.evaluate(candles, context)['exit_signal'] else []
+        return [], []
+    result = simulate_portfolio([bar(t) for t in range(10, 150, 10)], [], on_close=callback, bar_duration=10)
+    assert snapshots
+    assert result['trades'][0]['strategy'] == strategy
+    assert result['trades'][0]['reason'] == 'exit_signal'
+    assert result['trades'][0]['closed_at'] > result['trades'][0]['opened_at']
+    assert result['cash'] == pytest.approx(10000 + result['trades'][0]['pnl'])
+
+
+def test_legacy_matches_original_simulator_without_callback():
+    import subprocess
+    import types
+    import sys
+    source = subprocess.check_output(['git', 'show', 'ab519bd:backend/app/portfolio_simulator.py'], text=True)
+    name = 'backend.app._portfolio_simulator_before_port1'
+    module = types.ModuleType(name)
+    module.__package__ = 'backend.app'
+    sys.modules[name] = module
+    try:
+        exec(compile(source, name, 'exec'), module.__dict__)
+        old_bars = [module.Bar(**b.__dict__) for b in (bar(10), bar(20), bar(30))]
+        old = module.simulate_portfolio(old_bars, [module.Signal(10, 'EURUSD', 1, 95)])
+        new = simulate_portfolio([bar(10), bar(20), bar(30)], [Signal(10, 'EURUSD', 1, 95)])
+        assert old == new
+    finally:
+        del sys.modules[name]
+
+
+def test_new_reservation_counts_when_old_reservation_fills():
+    def callback(t, closed, positions):
+        if t == 20:
+            return [Signal(t, 'A', 1, 90)], []
+        if t == 30:
+            return [Signal(t, 'B', 1, 90)], []
+        return [], []
+    bars = [bar(t, symbol) for t in (10, 20, 30, 40) for symbol in ('A', 'B')]
+    result = simulate_portfolio(bars, [], on_close=callback, bar_duration=10, beta_limit=1)
+    assert len(result['positions']) == 1
+    assert any(reason == 'BTC-beta direction limit' for _, _, reason in result['rejected'])
+
+
+def test_callback_halt_and_double_slippage_reconcile():
+    def callback(t, closed, positions):
+        if t == 20:
+            return [Signal(t, 'EURUSD', 1, 90, strategy='test')], []
+        return [], []
+    bars = [replace(bar(t), slippage=.002) for t in (10, 20, 30, 40, 50)]
+    result = simulate_portfolio(bars, [], [Carry(40, 'EURUSD', -200)], on_close=callback, bar_duration=10)
+    assert result['halted']
+    assert result['positions']['EURUSD']['entry'] == pytest.approx(100.2)
+    assert result['cash'] == pytest.approx(10000 - result['fees'] - 200 * result['positions']['EURUSD']['size'])
+    gap = replace(bar(40, bid=(80, 81, 79, 80), ask=(80, 81, 79, 80)), slippage=.002)
+    stopped = simulate_portfolio(bars[:3] + [gap], [], on_close=callback, bar_duration=10)
+    assert stopped['trades'][0]['exit'] == pytest.approx(80 * (1 - .002))
+    assert stopped['cash'] == pytest.approx(10000 + stopped['trades'][0]['pnl'])
+
+
+def test_callback_same_symbol_priority_and_shared_budget():
+    def callback(timestamp, closed, positions):
+        if timestamp == 20:
+            return [Signal(20, 'A', 1, 90, strategy='z', risk_fraction=.00125),
+                    Signal(20, 'A', 1, 90, strategy='a', risk_fraction=.00125),
+                    Signal(20, 'B', -1, 110, strategy='b', risk_fraction=.00125)], []
+        return [], []
+    result = simulate_portfolio([bar(t, s) for t in (10, 20, 30) for s in ('A', 'B')], [], on_close=callback, bar_duration=10)
+    assert result['positions']['A']['strategy'] == 'a'
+    assert sum(p['risk'] for p in result['positions'].values()) <= 25
+    assert any(reason == 'overlap_or_stale_equity' for _, _, reason in result['rejected'])
+
+
+def test_callback_validation_and_signal_cap():
+    with pytest.raises(ValueError):
+        simulate_portfolio([bar(10)], [], on_close=lambda *args: ([], []))
+    with pytest.raises(ValueError):
+        simulate_portfolio([bar(10)], [Signal(10, 'EURUSD', 1, 90, risk_fraction=0.006)])
+    with pytest.raises(ValueError):
+        simulate_portfolio([bar(10)], [], bar_duration=10,
+                           on_close=lambda *args: ([Signal(10, 'EURUSD', 1, 90)], []))
