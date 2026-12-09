@@ -34,6 +34,9 @@ class Target:
     beta: Callable = None          # (timeframe, close) -> {symbol: [(close_ts, close)]} for the BTC-beta cap; None = all beta
     pair_policy: str = "one"       # "per_plugin" (FWD1): every plugin holds its own position on a pair
     daily_loss: str = "halt"       # "observe" (FWD1 paper): log would_halt, never latch/block
+    caps: object = None            # UI1: risk_caps.RiskCaps of the loaded epoch; None = admission defaults
+    epoch_id: int = None           # UI1: epoch the caps came from (tags positions/traces/events)
+    entry_from: int = 0            # UI1: first H4 close new entries may use after (re)start
     done: dict = field(default_factory=dict)  # timeframe -> last candle_close handed to the runner
 
 def aggregate(candles, step, frame):
@@ -82,7 +85,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
     for t in {id(t.broker): t for t in targets if t.daily_loss == "observe"}.values():
         got = t.equity()
         if got:
-            runner.observe_daily_loss(got[0], now)
+            runner.observe_daily_loss(got[0], now, t.caps.daily_loss if t.caps else 0.05, t.epoch_id)
     for t in {(t.account, id(t.broker)): t for t in targets}.values():
         try:  # paper worker closes stops itself: adopt those exits so the pair/exposure are freed
             runner.recover(t.account, t.broker, now)
@@ -120,7 +123,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                     beta_candles=t.beta(tf, close) if t.beta else None,
                     equity=got[0] if got else 0, equity_at=datetime.fromtimestamp(got[1] if got else 0, timezone.utc),
                     health_issues=issues + ([] if got else ["equity_unavailable"]),
-                    c6_passed=bool(c6_passed()), now=now)
+                    c6_passed=bool(c6_passed()), now=now, caps=t.caps, epoch_id=t.epoch_id, entry_from=t.entry_from)
             except Exception:  # fail closed: next tick retries; the runner claim keeps this exactly-once
                 log.exception("process_close failed %s %s", t.symbol, tf)
                 continue
@@ -129,11 +132,13 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
             results.append(res)
     return results
 
-def main(targets, interval=5, c6_passed=lambda: False, stop=None):
+def main(targets, interval=5, c6_passed=lambda: False, stop=None, run_id=None):
     startup(targets)
     while not (stop and stop.is_set()):
         try:
             tick(targets, c6_passed=c6_passed)
+            if run_id is not None:
+                touch_epoch_run(run_id, int(time.time()))
         except Exception:
             log.exception("runner tick failed")
         time.sleep(interval)
@@ -188,19 +193,57 @@ FWD1_CONFIGS = {
 }
 FWD1_TIMEFRAMES = {"donchian_ts_momentum": (14400,), "ema_pullback": (14400,), "bb_squeeze_breakout": (14400,),
                    "rsi2_mean_reversion": (86400,)}
-FWD1_RISK_PCT = 0.005  # 0,5%/trade by stop distance (NOT the PORT harness RISK = 0.005 / 4); 4% total / gross 2x / beta 3 = risk_admission defaults
+FWD1_RISK_PCT = 0.005  # epoch-1 default (risk_caps.DEFAULTS); the live value comes from the current epoch (UI1)
 
-def fwd1_targets(symbols, start_at):
+def load_epoch(now=None):
+    """Current risk cap epoch -> (RiskCaps, epoch_id). Read once at startup; caps change only while the bot is stopped."""
+    from sqlalchemy import select
+
+    from backend.app import risk_caps
+    from backend.app.db import RiskCapEpoch, Session
+    with Session() as s:
+        e = s.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+        if e is None:
+            raise SystemExit("No risk cap epoch: run migrations")
+        return risk_caps.validate_caps(risk_caps.from_row(e)), e.id
+
+def study_spec_inputs():
+    """The study's `start_at` = the env the runner boots with. Changing it moves spec_hash (new study, UI1)."""
+    import os
+    return {"start_at": int(os.environ.get("RUNNER_FUTURES_START_AT", "0"))}
+
+def start_epoch_run(epoch_id, now):
+    """Append a run interval (clock counts running time only). New caps apply from the next H4 close after `now`."""
+    from backend.app.db import RiskCapEpochRuntime, Session
+    h4 = runner.TIMEFRAMES[0]
+    effective = (now // h4 + 1) * h4
+    with Session.begin() as s:
+        run = RiskCapEpochRuntime(epoch_id=epoch_id, started_at=now, effective_from=effective, ended_at=now)
+        s.add(run)
+        s.flush()
+        return run.id, effective
+
+def touch_epoch_run(run_id, now):
+    from backend.app.db import RiskCapEpochRuntime, Session
+    with Session.begin() as s:
+        s.get(RiskCapEpochRuntime, run_id).ended_at = now
+
+def fwd1_targets(symbols, start_at, caps=None, epoch_id=None, entry_from=0):
     """All 4 plugins x symbols enter paper in ONE shared MEXC paper wallet (one position per pair across plugins).
     Daily loss is observe-only (would_halt event, no latch). No Live/exchange path exists for these targets."""
     if start_at <= 0 or start_at % runner.TIMEFRAMES[0]:
         raise ValueError("RUNNER_FUTURES_START_AT must be an H4 boundary (UTC epoch)")
     from backend.app.runner_broker import MexcPaperBroker
     out, broker = [], MexcPaperBroker()
+    from backend.app import risk_caps
+    caps = caps or risk_caps.DEFAULTS
     for name, cfg in FWD1_CONFIGS.items():
         out += futures_targets(symbols, 0.0, name, timeframes=FWD1_TIMEFRAMES[name], start_at=start_at,
-                               risk_pct=FWD1_RISK_PCT, config=cfg, label=FWD1_LABEL, daily_loss="observe",
+                               risk_pct=caps.risk_per_trade, config=cfg, label=FWD1_LABEL,
+                               daily_loss="observe" if caps.daily_loss_mode == "would_halt" else "halt",
                                pair_policy="per_plugin", broker=broker)
+    for t in out:
+        t.caps, t.epoch_id, t.entry_from = caps, epoch_id, entry_from
     out.sort(key=lambda t: (t.symbol, t.strategy))  # same admission order as the PORT harness (symbol, strategy)
     assert all(t.mode == "paper" and t.venue == "mexc" and t.account == "mexc_paper" for t in out)
     return out
@@ -276,10 +319,12 @@ def run():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    targets, accounts = [], set()
+    targets, accounts, run_id = [], set(), None
     fsyms = [x for x in os.getenv("RUNNER_FUTURES_SYMBOLS", "").split(",") if x]
     if fsyms and os.getenv("RUNNER_FUTURES_START_AT"):  # FWD1 forward study (4 plugins, shared paper wallet)
-        targets += fwd1_targets(fsyms, int(os.environ["RUNNER_FUTURES_START_AT"]))
+        caps, epoch_id = load_epoch()
+        run_id, entry_from = start_epoch_run(epoch_id, int(time.time()))
+        targets += fwd1_targets(fsyms, int(os.environ["RUNNER_FUTURES_START_AT"]), caps, epoch_id, entry_from)
     elif fsyms:
         targets += futures_targets(fsyms, float(os.environ["RUNNER_FUTURES_SIZE"]))
     esyms = [x for x in os.getenv("RUNNER_EXNESS_SYMBOLS", "").split(",") if x]
@@ -290,7 +335,7 @@ def run():
         accounts.add(api.account_id)
     if not targets:
         raise SystemExit("No runner targets: set RUNNER_FUTURES_SYMBOLS and/or RUNNER_EXNESS_SYMBOLS (+ *_SIZE)")
-    main(targets, c6_passed=lambda: bool(accounts) and all(c6_passed(a) for a in accounts), stop=stop)
+    main(targets, c6_passed=lambda: bool(accounts) and all(c6_passed(a) for a in accounts), stop=stop, run_id=run_id)
 
 if __name__ == "__main__":
     run()

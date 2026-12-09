@@ -8,7 +8,7 @@ from .db import Session
 from .risk_halt import latch_halt
 
 
-def evaluate_daily_loss(*, opening_equity, opening_at, equity, equity_at, now=None):
+def evaluate_daily_loss(*, opening_equity, opening_at, equity, equity_at, now=None, limit=0.05):
     """Evaluate net equity, including realized/unrealized P&L and all costs.
 
     Opening snapshot must be exactly UTC midnight. Current snapshot must be at
@@ -55,7 +55,7 @@ def evaluate_daily_loss(*, opening_equity, opening_at, equity, equity_at, now=No
         elif Decimal(str(row)) != start:
             latch_halt(session, "daily loss opening equity mismatch")
             return False
-        if current <= start * Decimal("0.95"):
+        if current <= start * (1 - Decimal(str(limit))):
             latch_halt(session, "daily loss limit reached")
             return False
         return not bool(state)

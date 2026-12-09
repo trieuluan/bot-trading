@@ -1,4 +1,5 @@
 import type { UnifiedPair } from './shell-config';
+import type { RiskCaps } from './risk-caps';
 import type { Candle } from '../types/trading';
 import type {
   AnalyticsSummaryResponse,
@@ -482,5 +483,65 @@ export async function postRuntimeControlAction(
     const detail = body?.detail ? `: ${body.detail}` : '';
     throw new Error(`HTTP ${res.status}${detail}`);
   }
+  return res.json();
+}
+
+// --- Paper-futures risk caps (UI1): epochs, edit only while futures_paper is stopped ----------------------
+export interface RiskCapEpoch {
+  id: number;
+  created_at: string;
+  created_by: string;
+  reason: string | null;
+  caps: RiskCaps;
+  above_default: boolean;
+  prev_epoch_id: number | null;
+  run_seconds: number;
+}
+
+export interface RiskCapsState {
+  defaults: RiskCaps;
+  current: RiskCapEpoch;
+  history: RiskCapEpoch[];
+  locked: boolean;
+}
+
+export interface RiskCapsPayload extends RiskCaps {
+  reason?: string;
+  confirmation_token?: string;
+  idempotency_key?: string;
+  confirm_above_default?: boolean;
+  confirm_environment?: string;
+  revert_to_epoch?: number;
+}
+
+export interface RiskCapsResponse {
+  confirmation_required: boolean;
+  confirmation_token?: string;
+  expires_in_seconds?: number;
+  above_default?: string[];
+  requires_typed_environment?: boolean;
+  replayed?: boolean;
+  epoch?: RiskCapEpoch;
+}
+
+async function capsError(res: Response): Promise<Error> {
+  const body = (await res.json().catch(() => null)) as { detail?: string } | null;
+  return new Error(`HTTP ${res.status}${body?.detail ? `: ${body.detail}` : ''}`);
+}
+
+export async function fetchRiskCaps(): Promise<RiskCapsState> {
+  const res = await fetch('/api/controls/futures_paper/caps', { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  if (!res.ok) throw await capsError(res);
+  return res.json();
+}
+
+export async function postRiskCaps(payload: RiskCapsPayload): Promise<RiskCapsResponse> {
+  const res = await fetch('/api/controls/futures_paper/caps', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw await capsError(res);
   return res.json();
 }

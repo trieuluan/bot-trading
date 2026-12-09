@@ -276,3 +276,128 @@ def test_cross_margin_rejects_per_coin_leverage():
             paper.create_position(s, paper.lock_wallet(s), "long", 1000, 90, None, origin="runner", fill_price=100.0,
                                   leverage=3, cross_margin=True)
     assert e.value.status_code == 422 and "no per-coin leverage" in e.value.detail
+
+# --- UI1: risk cap epochs --------------------------------------------------------------------------------
+def _epoch_call(epoch_id, caps, close, strategy="donchian_ts_momentum", entry_from=0, broker=None, symbol="BTC_USDT"):
+    from datetime import datetime, timezone
+
+    from backend.app import runner as r
+    return r.process_close(venue="mexc", account="a", symbol=symbol, strategy=strategy, timeframe=H4,
+                           candle_close=close, candles=bars(), mode="paper", broker=broker or Broker(), size=0.001,
+                           equity=10000, equity_at=datetime.fromtimestamp(close, timezone.utc), now=close + 10,
+                           config=w.FWD1_CONFIGS[strategy], pair_policy="per_plugin", caps=caps, epoch_id=epoch_id,
+                           entry_from=entry_from)
+
+def _with_ready(fn):
+    from backend.app import strategies as st
+    mp = _ready_for(pytest.MonkeyPatch, st)
+    try:
+        return fn()
+    finally:
+        mp.undo()
+
+def test_epoch_tags_position_and_trace_and_old_position_keeps_epoch():
+    from backend.app import risk_caps
+    t, close = tgt()
+    seed(close)
+    caps = risk_caps.DEFAULTS
+    with db.Session() as s:
+        cur = s.execute(text("SELECT max(id) FROM risk_cap_epochs")).scalar()  # shared DB: other test files append epochs
+    assert _with_ready(lambda: _epoch_call(cur, caps, close, broker=t.broker))["status"] == "opened"
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition.epoch_id)).scalar_one() == cur
+        assert s.execute(select(EvaluationTrace.epoch_id)).scalar_one() == cur
+    # new epoch created later: the open position is NOT retagged / resized / closed
+    with db.Session.begin() as s:
+        s.add(db.RiskCapEpoch(created_at=db.utcnow(), created_by="t", reason="r", above_default=False, prev_epoch_id=cur,
+                              idempotency_key="k-epoch-2", token_hash="x", payload_hash="y",
+                              **risk_caps.as_dict(risk_caps.RiskCaps(risk_per_trade=0.004))))
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition.epoch_id, RunnerPosition.status)).one() == (cur, "open")
+
+def test_entry_blocked_on_stale_epoch_and_before_entry_from_but_exit_never():
+    from backend.app import risk_caps
+    t, close = tgt()
+    seed(close)
+    caps = risk_caps.DEFAULTS
+    with db.Session.begin() as s:
+        s.add(db.RiskCapEpoch(created_at=db.utcnow(), created_by="t", reason="r", above_default=False, prev_epoch_id=1,
+                              idempotency_key="k-epoch-3", token_hash="x", payload_hash="y", **risk_caps.as_dict(caps)))
+    with db.Session() as s:
+        latest = s.execute(text("SELECT max(id) FROM risk_cap_epochs")).scalar()
+    r = _with_ready(lambda: _epoch_call(latest - 1, caps, close, broker=t.broker, strategy="rsi2_mean_reversion"))  # stale
+    assert r["status"] == "blocked" and "epoch_mismatch" in r["reason"]
+    r = _with_ready(lambda: _epoch_call(latest, caps, close, entry_from=close + H4, broker=t.broker,
+                                        strategy="bb_squeeze_breakout"))
+    assert r["status"] == "blocked" and "epoch pending" in r["reason"]
+    ok = _with_ready(lambda: _epoch_call(latest, caps, close, entry_from=close, broker=t.broker, strategy="ema_pullback"))
+    assert ok["status"] == "opened", ok
+
+def test_lowered_cap_blocks_new_entry_only_exposure_stays():
+    from backend.app import risk_caps
+    t, close = tgt()
+    seed(close)
+    with db.Session() as s:
+        latest = s.execute(text("SELECT max(id) FROM risk_cap_epochs")).scalar()
+    big = risk_caps.RiskCaps(risk_per_trade=0.005, risk_per_pair=0.02, risk_total=0.04)
+    assert _with_ready(lambda: _epoch_call(latest, big, close, broker=t.broker))["status"] == "opened"
+    # one position risks 0.003; total cap 0.0045 < two positions: next entry blocked, old one stays open
+    tiny = risk_caps.RiskCaps(risk_per_trade=4e-7, risk_per_pair=4.5e-7, risk_total=4.5e-7, beta_max=3)  # 0.004/0.0045 on 10k
+    r = _with_ready(lambda: _epoch_call(latest, tiny, close, broker=t.broker, strategy="ema_pullback"))
+    assert r["status"] == "blocked"
+    with db.Session() as s:
+        assert s.execute(select(RunnerPosition.status)).scalars().all() == ["open"]
+
+def test_fwd1_targets_carry_caps_and_mode():
+    from backend.app import risk_caps
+    caps = risk_caps.RiskCaps(risk_per_trade=0.004, daily_loss_mode="halt", daily_loss=0.03)
+    out = w.fwd1_targets(["BTC_USDT"], 40 * H4, caps, 7, 41 * H4)
+    assert {(t.risk_pct, t.daily_loss, t.epoch_id, t.entry_from) for t in out} == {(0.004, "halt", 7, 41 * H4)}
+
+def test_observe_uses_epoch_threshold_and_tags_event():
+    t, close = tgt()
+    seed(close)
+    runner.observe_daily_loss(9400, close + 5, limit=0.10, epoch_id=2)   # -6% < 10% limit: no event
+    runner.observe_daily_loss(9400, close + 5, limit=0.05, epoch_id=2)   # -6% >= 5%: would_halt tagged epoch 2
+    with db.Session() as s:
+        assert s.execute(text("SELECT epoch_id FROM events WHERE kind = 'would_halt'")).scalars().all() == [2]
+
+def test_epoch_run_clock_and_effective_from():
+    run_id, eff = w.start_epoch_run(1, 40 * H4 + 100)
+    assert eff == 41 * H4
+    w.touch_epoch_run(run_id, 40 * H4 + 700)
+    from backend.app.runtime_controls import run_seconds_by_epoch
+    with db.Session() as s:
+        assert run_seconds_by_epoch(s)[1] >= 600
+
+def test_report_splits_by_epoch_run_days_and_trials():
+    def pos(i, pnl, epoch):
+        return dict(strategy="donchian_ts_momentum", symbol="BTC_USDT", side="long", status="closed", epoch_id=epoch,
+                    opened_at=1000 + i * 100000, closed_at=1000 + i * 100000 + 50000, risk=50.0, net_pnl=pnl,
+                    trade_net_pnl=pnl)
+    positions = [pos(0, 100.0, 1), pos(1, -50.0, 1), pos(2, 30.0, 2)]
+    epochs = [{"id": 1}, {"id": 2}]
+    r = rep.report(positions, [("ema_pullback", "blocked", "x", 2)], [("would_halt", "d", 2)], start_at=0,
+                   now=10**9, epochs=epochs, run_seconds={1: 40 * 86400, 2: 5 * 86400})
+    assert r["n_trials"] == 2 and r["current_epoch"] == 2 and r["forward_days"] == 5  # running time only, gate on epoch 2
+    assert [e["wallet"]["trades"] for e in r["epochs"]] == [2, 1] and [e["forward_days"] for e in r["epochs"]] == [40, 5]
+    assert r["epochs"][1]["would_halt"]["days"] == 1 and r["epochs"][0]["would_halt"]["days"] == 0
+    assert r["gate"]["n_trials"] == 2 and r["gate"]["execution_authorized"] is False
+
+
+def test_report_filters_would_halt_by_day_and_checks_spec_hash():
+    def pos(i, pnl, epoch):
+        return dict(strategy="donchian_ts_momentum", symbol="BTC_USDT", side="long", status="closed", epoch_id=epoch,
+                    opened_at=1000 + i * 100000, closed_at=1000 + i * 100000 + 50000, risk=50.0, net_pnl=pnl,
+                    trade_net_pnl=pnl)
+    start = 1700000000
+    day_old = "1970-01-01"       # before start_at -> dropped
+    day_new = "2050-01-02"       # after start_at -> counted
+    events = [("would_halt", f"{day_old} at=x", 1), ("would_halt", f"{day_new} at=x", 1),
+              ("daily_loss_nobase", f"{day_old} opening", 1)]
+    epochs = [{"id": 1, "spec_hash_at_create": "deadbeef"}]
+    r = rep.report([pos(0, 10.0, 1)], [], events, start_at=start, now=start + 86400,
+                   epochs=epochs, run_seconds={1: 86400})
+    assert r["would_halt"]["days"] == 1 and r["would_halt"]["no_baseline_days"] == 0  # old-day events filtered out
+    assert r["spec_hash_check"]["moved_epochs"] == [1] and "spec_hash moved" in r["spec_hash_check"]["warning"]
+    assert len(r["spec_hash"]) == 64

@@ -160,8 +160,8 @@ def test_plugin_exit_uses_position_snapshot(strategy):
 
 def test_legacy_matches_original_simulator_without_callback():
     import subprocess
-    import types
     import sys
+    import types
     source = subprocess.check_output(['git', 'show', 'ab519bd:backend/app/portfolio_simulator.py'], text=True)
     name = 'backend.app._portfolio_simulator_before_port1'
     module = types.ModuleType(name)
@@ -218,6 +218,13 @@ def test_callback_same_symbol_priority_and_shared_budget():
     assert sum(p['risk'] for p in result['positions'].values()) <= 25
     assert any(reason == 'overlap_or_stale_equity' for _, _, reason in result['rejected'])
 
+
+def test_strict_defaults_toggle():
+    with pytest.raises(ValueError):
+        simulate_portfolio([bar(10)], [], risk_fraction=0.006, strict_defaults=True)  # locked PORT: old ceilings
+    with pytest.raises(ValueError):
+        simulate_portfolio([bar(10)], [], risk_fraction=0.006, beta_limit=1.5)  # absurd values still rejected
+    simulate_portfolio([bar(10)], [], risk_fraction=0.006, risk_cap=0.05, beta_limit=5, notional_limit=4)  # UI mode
 
 def test_callback_validation_and_signal_cap():
     with pytest.raises(ValueError):

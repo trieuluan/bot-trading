@@ -11,8 +11,17 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
+from . import risk_caps
 from .app_auth import COOKIE
-from .db import RiskHaltState, RuntimeControl, RuntimeControlAudit, RuntimeControlChallenge, Session
+from .db import (
+    RiskCapEpoch,
+    RiskCapEpochRuntime,
+    RiskHaltState,
+    RuntimeControl,
+    RuntimeControlAudit,
+    RuntimeControlChallenge,
+    Session,
+)
 
 ENVIRONMENTS = ("futures_paper", "forex_demo", "forex_live")
 CHALLENGE_TTL = 300
@@ -132,3 +141,124 @@ def start(environment: str, payload: ControlAction, request: Request):
 @router.post("/{environment}/stop")
 def stop(environment: str, payload: ControlAction, request: Request):
     return _apply(environment, "stop", payload, request)
+
+
+# --- paper-futures risk caps (UI1): epochs are append-only; edit only while futures_paper is OFF ---------------
+CAPS_ENV = "futures_paper"
+
+class CapsAction(ControlAction):
+    risk_per_trade: float
+    risk_per_pair: float
+    risk_total: float
+    beta_max: int
+    gross_max: float
+    daily_loss: float
+    daily_loss_mode: str
+    confirm_above_default: bool = False
+    revert_to_epoch: int | None = None  # informational; the caps above are what is stored
+
+def _epoch_view(e, run_seconds=0):
+    return {"id": e.id, "created_at": e.created_at.isoformat(), "created_by": e.created_by, "reason": e.reason,
+            "caps": risk_caps.as_dict(risk_caps.from_row(e)), "above_default": e.above_default,
+            "prev_epoch_id": e.prev_epoch_id, "run_seconds": run_seconds,
+            "spec_hash_at_create": e.spec_hash_at_create}
+
+def current_epoch(session):
+    return session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+
+def run_seconds_by_epoch(session):
+    out = {}
+    for r in session.scalars(select(RiskCapEpochRuntime)):
+        out[r.epoch_id] = out.get(r.epoch_id, 0) + max(0, r.ended_at - r.started_at)
+    return out
+
+@router.get("/futures_paper/caps")
+def get_caps():
+    with Session() as session:
+        runs = run_seconds_by_epoch(session)
+        epochs = list(session.scalars(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc())))
+        row = session.get(RuntimeControl, CAPS_ENV)
+        if not epochs:
+            raise HTTPException(503, "Risk cap epoch missing; run migrations")
+        return {"defaults": risk_caps.as_dict(risk_caps.DEFAULTS), "current": _epoch_view(epochs[0], runs.get(epochs[0].id, 0)),
+                "history": [_epoch_view(e, runs.get(e.id, 0)) for e in epochs],
+                "locked": True if row is None else bool(row.enabled)}  # missing row => locked (fail closed)
+
+def study_hash():
+    """Study identity (NO caps/epochs, UI1): plugin params, universe, timeframes, first start_at, commit code.
+
+    Stored once per epoch (`spec_hash_at_create`); scripts/fwd1_report warns when it moves."""
+    import subprocess
+
+    from bot.runner_worker import FWD1_CONFIGS, FWD1_TIMEFRAMES, study_spec_inputs
+    spec = study_spec_inputs()
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=5).strip()
+    except Exception:
+        commit = "unknown"
+    return risk_caps.study_spec_hash(configs=FWD1_CONFIGS, universe="MEXC 10 perp, 4 plugins, shared wallet",
+                                     timeframes=FWD1_TIMEFRAMES, start_at=spec["start_at"], commit=commit)
+
+def _payload_hash(p: CapsAction):
+    body = "|".join(repr(x) for x in (p.risk_per_trade, p.risk_per_pair, p.risk_total, p.beta_max, p.gross_max,
+                                      p.daily_loss, p.daily_loss_mode, p.reason))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+@router.post("/futures_paper/caps")
+def set_caps(payload: CapsAction, request: Request):
+    if not os.getenv("APP_PASSWORD"):
+        raise HTTPException(503, "Runtime controls require configured authentication")
+    try:
+        caps = risk_caps.validate_caps(risk_caps.RiskCaps(
+            payload.risk_per_trade, payload.risk_per_pair, payload.risk_total, payload.beta_max,
+            payload.gross_max, payload.daily_loss, payload.daily_loss_mode))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    above, ph = risk_caps.above_default(caps), _payload_hash(payload)
+    principal, now = _principal(request), datetime.now(timezone.utc)
+    with Session.begin() as session:
+        # Same row lock as start/stop (_apply): enabling the bot and creating an epoch serialize here.
+        row = session.scalar(select(RuntimeControl).where(RuntimeControl.environment == CAPS_ENV).with_for_update())
+        if row is None:
+            raise HTTPException(503, "Runtime control row missing; run migrations")
+        if payload.confirmation_token is None:
+            if row.enabled:
+                raise HTTPException(409, "bot_running: stop futures_paper before editing caps")
+            if not (payload.reason or "").strip():
+                raise HTTPException(422, "reason required")
+            token = secrets.token_urlsafe(32)
+            session.add(RuntimeControlChallenge(
+                token_hash=hashlib.sha256(token.encode()).hexdigest(), environment=CAPS_ENV, action="set_caps",
+                principal=principal, expires_at=now + timedelta(seconds=CHALLENGE_TTL), consumed=False,
+                payload_hash=ph))
+            return {"confirmation_required": True, "confirmation_token": token, "expires_in_seconds": CHALLENGE_TTL,
+                    "above_default": above, "requires_typed_environment": bool(above),
+                    "current": _epoch_view(current_epoch(session))}
+        if not payload.idempotency_key:
+            raise HTTPException(422, "idempotency_key required")
+        done = session.scalar(select(RiskCapEpoch).where(RiskCapEpoch.idempotency_key == payload.idempotency_key))
+        if done is not None:  # replay before the running check: the epoch already exists
+            if (done.created_by, done.payload_hash) != (principal, ph):
+                raise HTTPException(409, "Idempotency key already used for another request")
+            return {"confirmation_required": False, "replayed": True, "epoch": _epoch_view(done)}
+        if row.enabled:
+            raise HTTPException(409, "bot_running: stop futures_paper before editing caps")
+        if above and (not payload.confirm_above_default or not hmac.compare_digest(
+                (payload.confirm_environment or "").encode(), CAPS_ENV.encode())):
+            raise HTTPException(422, "Above-default caps need confirm_above_default and the typed environment name")
+        digest = hashlib.sha256(payload.confirmation_token.encode()).hexdigest()
+        challenge = session.scalar(select(RuntimeControlChallenge).where(
+            RuntimeControlChallenge.token_hash == digest).with_for_update())
+        if (challenge is None or challenge.consumed or (challenge.environment, challenge.action, challenge.principal)
+                != (CAPS_ENV, "set_caps", principal) or _aware(challenge.expires_at) <= now
+                or challenge.payload_hash != ph):
+            raise HTTPException(409, "Invalid, used, expired or mismatched confirmation token")
+        challenge.consumed = True
+        prev = current_epoch(session)
+        epoch = RiskCapEpoch(created_at=now, created_by=principal, reason=payload.reason, above_default=bool(above),
+                             prev_epoch_id=prev.id if prev else None, idempotency_key=payload.idempotency_key,
+                             token_hash=digest, payload_hash=ph, spec_hash_at_create=study_hash(),
+                             **risk_caps.as_dict(caps))
+        session.add(epoch)
+        session.flush()
+        return {"confirmation_required": False, "replayed": False, "epoch": _epoch_view(epoch)}

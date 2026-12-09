@@ -111,6 +111,8 @@ def _trace(conn, ev, evaluation, *, mode, features, blocked, order_id):
                                evaluation=evaluation, features=features, strategy=ev["strategy"],
                                blocked_reason=blocked, order_id=order_id, evaluation_id=ev["id"])
             s.flush()
+            if ev.get("epoch_id") is not None:
+                s.execute(update(EvaluationTrace).where(EvaluationTrace.id == ev["id"]).values(epoch_id=ev["epoch_id"]))
 
 # --- entry gates ---------------------------------------------------------------------------
 def snapshot_opening_equity(equity, sampled_at, source, tolerance=60):
@@ -127,7 +129,7 @@ def snapshot_opening_equity(equity, sampled_at, source, tolerance=60):
         return False
     return True
 
-def _daily_loss_blocker(equity, equity_at, now):
+def _daily_loss_blocker(equity, equity_at, now, limit=0.05):
     when = datetime.fromtimestamp(now, timezone.utc)
     midnight = when.replace(hour=0, minute=0, second=0, microsecond=0)
     with db.Session() as s:
@@ -135,12 +137,12 @@ def _daily_loss_blocker(equity, equity_at, now):
     if snap is None:
         return "daily loss opening equity unavailable"
     if not evaluate_daily_loss(opening_equity=snap.equity, opening_at=midnight, equity=equity,
-                               equity_at=equity_at, now=when):
+                               equity_at=equity_at, now=when, limit=limit):
         return "daily loss or HALT blocks entries"
     return None
 
-def observe_daily_loss(equity, now):
-    """Paper study: never latch HALT or block. Record `would_halt` (equity <= 95% of the UTC-midnight baseline)
+def observe_daily_loss(equity, now, limit=0.05, epoch_id=None):
+    """Paper study: never latch HALT or block. Record `would_halt` (equity <= (1-limit) of the UTC-midnight baseline)
     or `daily_loss_nobase` (baseline missing) once per UTC day, with timestamp."""
     when = datetime.fromtimestamp(now, timezone.utc)
     day = when.date().isoformat()
@@ -148,13 +150,13 @@ def observe_daily_loss(equity, now):
         snap = s.get(EquitySnapshot, day)
         if snap is None:
             kind, msg = "daily_loss_nobase", f"{day} opening snapshot missing at={when.isoformat()}"
-        elif float(equity) <= float(snap.equity) * 0.95:
+        elif float(equity) <= float(snap.equity) * (1 - limit):
             kind = "would_halt"
             msg = f"{day} at={when.isoformat()} equity={float(equity):.2f} opening={float(snap.equity):.2f}"
         else:
             return None
         if s.scalar(select(Event.id).where(Event.kind == kind, Event.message.like(f"{day} %")).limit(1)) is None:
-            s.add(Event(kind=kind, message=msg[:500]))
+            s.add(Event(kind=kind, message=msg[:500], epoch_id=epoch_id))
     return None
 
 def find_gaps(candles, timeframe, candle_close):
@@ -191,14 +193,18 @@ def heartbeat(worker, *, now, timeframe, last_candle_close, quote_at, stop_capab
 def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, candles, mode, broker, size,
                   equity, equity_at, health_issues=(), c6_passed=False, quote_to_account=1.0, beta_candles=None,
                   config=None, features=None, now=None, lease=60, label=None, daily_loss="halt",
-                  pair_policy="one"):
-    """Evaluate one closed candle at most once. Returns {"status": ...}."""
+                  pair_policy="one", caps=None, epoch_id=None, entry_from=0):
+    """Evaluate one closed candle at most once. Returns {"status": ...}.
+
+    caps (risk_caps.RiskCaps) + epoch_id: UI1 epoch caps, None = admission defaults. entry_from: entries on closes
+    before it are blocked ("epoch pending"); exits are never gated by caps/epochs."""
     if mode not in MODES or timeframe not in TIMEFRAMES or candle_close % timeframe:
         raise ValueError("invalid mode, timeframe or candle close")
     now = _now(now)
     ev = _claim(venue, account, symbol, strategy, timeframe, candle_close, now, lease)
     if isinstance(ev, str):
         return {"status": ev}
+    ev = {**ev, "epoch_id": epoch_id}
     if ev["position_id"]:  # resumed after a crash between reservation and submit
         return _submit(ev, broker, now)
     with _locked(account) as conn:
@@ -233,11 +239,13 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     elif entry:
         blocked = (("C6 not passed" if mode == "demo" and not c6_passed else None)
                    or ("health: " + ",".join(health_issues) if health_issues else None)
-                   or (_daily_loss_blocker(equity, equity_at, now) if daily_loss == "halt" else None))
+                   or (_epoch_blocker(epoch_id, candle_close, entry_from) if epoch_id is not None else None)
+                   or (_daily_loss_blocker(equity, equity_at, now, caps.daily_loss if caps else 0.05)
+                       if daily_loss == "halt" else None))
     if entry and not blocked:
         try:
             return _reserve(ev, evaluation, mode, features, equity, quote_to_account, beta_candles, broker, now,
-                            pair_policy)
+                            pair_policy, caps)
         except (AdmissionRejected, RuntimeError) as exc:
             blocked = str(exc)
     if blocked and evaluation.get("state") == "ready":
@@ -249,7 +257,15 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     return {"status": "shadow" if mode == "shadow" and state == "ready" else
             "blocked" if blocked and state == "blocked" else state, "reason": blocked}
 
-def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now, pair_policy="one"):
+def _epoch_blocker(epoch_id, candle_close, entry_from):
+    """New entries only under the CURRENT epoch and from the first H4 close after (re)start. Exits skip this."""
+    if candle_close < entry_from:
+        return "epoch pending: new caps apply from the next H4 bar"
+    with db.Session() as s:
+        latest = s.scalar(select(db.RiskCapEpoch.id).order_by(db.RiskCapEpoch.id.desc()).limit(1))
+    return None if latest == epoch_id else "epoch_mismatch: restart the runner to load the current caps"
+
+def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now, pair_policy="one", caps=None):
     side = evaluation["side"]
     risk = abs(evaluation["entry"] - evaluation["SL"]) * evaluation["size"] * q
     notional = evaluation["entry"] * evaluation["size"] * q
@@ -271,13 +287,16 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
                 id=pid, venue=ev["venue"], account=ev["account"], symbol=ev["symbol"], strategy=ev["strategy"],
                 side=side, status="pending", size=evaluation["size"], entry=evaluation["entry"],
                 stop=evaluation["SL"], target=evaluation["TP"], risk=risk, notional=notional,
-                stop_on_broker=False, order_id=key, trace_id=ev["id"]))
+                stop_on_broker=False, order_id=key, trace_id=ev["id"], epoch_id=ev.get("epoch_id")))
         except IntegrityError:
             raise AdmissionRejected("plugin already holds this pair")
         conn.execute(update(EV).where(EV.c.id == ev["id"]).values(position_id=pid))
         _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None, order_id=key)
 
-    admit(db.engine, ev["account"], candidate, read, write, allow_same_pair=pair_policy == "per_plugin")
+    limits = {} if caps is None else dict(
+        portfolio_limit=caps.risk_total, order_limit=caps.risk_per_trade, beta_limit=caps.beta_max,
+        notional_limit=caps.gross_max, pair_limit=caps.risk_per_pair)
+    admit(db.engine, ev["account"], candidate, read, write, allow_same_pair=pair_policy == "per_plugin", **limits)
     return _submit({**ev, "position_id": pid}, broker, now)
 
 def _submit(ev, broker, now):

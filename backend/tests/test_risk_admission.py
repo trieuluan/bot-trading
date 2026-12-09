@@ -29,8 +29,9 @@ def test_limits_and_pending_exposures():
     with pytest.raises(AdmissionRejected, match="notional"):
         check([exposure("A", notional=19500)], exposure("B"))
     check([exposure("A", notional=29000)], exposure("B"), notional_limit=3)
-    with pytest.raises(AdmissionRejected, match="invalid limits"):
-        check([], exposure("A"), notional_limit=3.01)
+    with pytest.raises(AdmissionRejected, match="invalid limits"):  # locked PORT runs keep the default ceilings
+        check([], exposure("A"), notional_limit=3.01, strict_defaults=True)
+    check([], exposure("A"), notional_limit=3.01)  # UI1: above default is allowed, only absurd values rejected
     with pytest.raises(AdmissionRejected, match="invalid exposure"):
         check([exposure("A", risk=None)], exposure("B"))
 
@@ -68,3 +69,19 @@ def test_concurrent_admission_serializes_reservations(tmp_path):
         assert sorted(pool.map(run, ["A", "B"])) == [False, True]
     with engine.connect() as conn:
         assert conn.scalar(text("SELECT count(*) FROM reservations")) == 1
+
+@pytest.mark.parametrize("kw", [dict(notional_limit=0), dict(notional_limit=float("nan")), dict(order_limit=0),
+                                dict(order_limit=1.5), dict(order_limit=0.05, portfolio_limit=0.04), dict(beta_limit=0),
+                                dict(beta_limit=1.5), dict(beta_limit=True), dict(portfolio_limit=float("inf")),
+                                dict(portfolio_limit=1.01, order_limit=0.5), dict(pair_limit=0.001)])
+def test_absurd_limits_rejected(kw):
+    with pytest.raises(AdmissionRejected, match="invalid limits"):
+        check([], exposure("A"), **kw)
+
+def test_above_default_limits_and_pair_limit():
+    check([exposure(str(i), risk=100) for i in range(8)], exposure("A", risk=100), order_limit=0.01,
+          portfolio_limit=0.09, beta_limit=20, notional_limit=5)
+    with pytest.raises(AdmissionRejected, match="pair risk"):  # per-plugin: same pair, summed risk > pair cap
+        check([exposure("A", risk=40)], exposure("A", "short", risk=40), allow_same_pair=True, pair_limit=0.005 * 1.5,
+              order_limit=0.005, portfolio_limit=0.04)
+    check([exposure("A", risk=40)], exposure("A", "short", risk=40), allow_same_pair=True, pair_limit=0.02)

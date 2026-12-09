@@ -302,7 +302,7 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
     result = simulate_portfolio(bars, (), carry, beta_candles=beta_candles, on_close=on_close,
                                 bar_duration=bar_seconds, halt_on_missing_mark=halt_on_missing_mark,
                                 max_age=max_age, cluster=cluster, per_plugin=per_plugin,
-                                daily_loss_limit=daily_loss_limit)
+                                daily_loss_limit=daily_loss_limit, strict_defaults=True)  # locked PORT: old ceilings
     # C3 rejections do not identify strategy; preserve ambiguity rather than invent attribution.
     rejected = defaultdict(lambda: defaultdict(int))
     for timestamp, symbol, strategy, reason in (result['rejected_detail'] if per_plugin else

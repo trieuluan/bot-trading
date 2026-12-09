@@ -40,6 +40,7 @@ class EvaluationTrace(Base):
     snapshot: Mapped[dict] = mapped_column(JSON)
     order_id: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
     label: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    epoch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # risk cap epoch (0035)
 
 
 class RiskHaltState(Base):
@@ -101,6 +102,7 @@ class RunnerPosition(Base):
     opened_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     closed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epoch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # risk cap epoch at open (0035)
 
 class EquitySnapshot(Base):
     """UTC-midnight equity with provenance; the daily-loss baseline source."""
@@ -157,10 +159,43 @@ class RuntimeControlChallenge(Base):
     __tablename__ = "runtime_control_challenges"
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     environment: Mapped[str] = mapped_column(String(20), nullable=False)
-    action: Mapped[str] = mapped_column(String(5), nullable=False)
+    action: Mapped[str] = mapped_column(String(12), nullable=False)
     principal: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     consumed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    payload_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)  # set_caps: binds step 2 to step 1
+
+class RiskCapEpoch(Base):
+    """Immutable paper-futures risk cap set (append-only, 0035). Revert = new epoch copying old caps."""
+    __tablename__ = "risk_cap_epochs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(200))
+    risk_per_trade: Mapped[float] = mapped_column(Float, nullable=False)
+    risk_per_pair: Mapped[float] = mapped_column(Float, nullable=False)
+    risk_total: Mapped[float] = mapped_column(Float, nullable=False)
+    beta_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    gross_max: Mapped[float] = mapped_column(Float, nullable=False)
+    daily_loss: Mapped[float] = mapped_column(Float, nullable=False)
+    daily_loss_mode: Mapped[str] = mapped_column(String(12), nullable=False)
+    above_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    prev_epoch_id: Mapped[int | None] = mapped_column(Integer)
+    spec_hash_at_create: Mapped[str | None] = mapped_column(String(64), nullable=True)  # study hash (no caps)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+class RiskCapEpochRuntime(Base):
+    """Append-only run intervals per epoch: 30/90-day clocks count only time the runner ran.
+
+    `ended_at` is a heartbeat (refreshed every tick) so a crashed runner still closes its interval."""
+    __tablename__ = "risk_cap_epoch_runtime"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    epoch_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    started_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    effective_from: Mapped[int] = mapped_column(BigInteger, nullable=False)  # first H4 close new entries may use
+    ended_at: Mapped[int] = mapped_column(BigInteger, nullable=False)  # heartbeat; run length = ended_at - started_at
 
 class Workspace(Base):
     __tablename__ = "workspaces"
@@ -279,6 +314,7 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     kind: Mapped[str] = mapped_column(String(30))
     message: Mapped[str] = mapped_column(String(500))
+    epoch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # would_halt/daily_loss_nobase (0035)
 
 
 class Signal(Base):

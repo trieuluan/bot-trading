@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 from sqlalchemy import text
 
+from .risk_caps import validate_limits
+
 
 @dataclass(frozen=True)
 class Exposure:
@@ -75,11 +77,24 @@ def _positive(value):
 
 def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
                     portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0,
-                    cluster="btc_beta", allow_same_pair=False):
-    """Reject invalid/incomplete snapshots and limits; exposure includes pending orders."""
-    if (not _positive(equity) or not _positive(portfolio_limit) or portfolio_limit > 0.04
-            or not _positive(order_limit) or order_limit > 0.005
-            or beta_limit not in (1, 2, 3) or not _positive(notional_limit) or notional_limit > 3):
+                    cluster="btc_beta", allow_same_pair=False, pair_limit=0.02, strict_defaults=False):
+    """Reject invalid/incomplete snapshots and limits; exposure includes pending orders.
+
+    strict_defaults=True keeps the locked PORT behaviour (limits may not exceed the defaults). Otherwise limits
+    are only validated for absurd values (risk_caps.validate_limits); pair_limit caps one symbol's summed risk."""
+    if strict_defaults:
+        bad = (not _positive(portfolio_limit) or portfolio_limit > 0.04 or not _positive(order_limit)
+               or order_limit > 0.005 or beta_limit not in (1, 2, 3) or not _positive(notional_limit)
+               or notional_limit > 3)
+    else:
+        try:
+            # pair cap can never bind above the total cap; clamp keeps small portfolio_limit callers valid.
+            validate_limits(order_limit, None if pair_limit is None else min(pair_limit, portfolio_limit),
+                            portfolio_limit, beta_limit, notional_limit)
+            bad = False
+        except ValueError:
+            bad = True
+    if not _positive(equity) or bad:
         raise AdmissionRejected("invalid limits or equity")
     rows = [*exposures, candidate]
     for row in rows:
@@ -93,6 +108,9 @@ def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
         raise AdmissionRejected("order risk limit")
     if sum(row.risk for row in rows) > equity * portfolio_limit:
         raise AdmissionRejected("portfolio risk limit")
+    if (pair_limit is not None and not strict_defaults
+            and sum(r.risk for r in rows if r.symbol == candidate.symbol) > equity * pair_limit * (1 + 1e-9)):
+        raise AdmissionRejected("pair risk limit")  # UI1 per-pair cap; strict/locked PORT runs never see it
     if sum(row.notional for row in rows) > equity * notional_limit:
         raise AdmissionRejected("gross notional limit")
     if cluster == "currency":
@@ -122,7 +140,8 @@ def account_lock_key(account):
     return int.from_bytes(hashlib.sha256(account.encode()).digest()[:8], "big", signed=True)
 
 def admit(engine, account, candidate, read_snapshot, write_reservation, *,
-          portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0, allow_same_pair=False):
+          portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0, allow_same_pair=False,
+          pair_limit=0.02, cluster="btc_beta"):
     """Lock account, read (equity, exposures, candles, as_of, timeframe), then reserve.
 
     Both callbacks receive the same connection. The writer must persist the
@@ -142,7 +161,8 @@ def admit(engine, account, candidate, read_snapshot, write_reservation, *,
             equity, exposures, candles, as_of, timeframe = read_snapshot(connection)
             check_admission(equity, exposures, candidate, candles, as_of, timeframe,
                             portfolio_limit=portfolio_limit, order_limit=order_limit,
-                            beta_limit=beta_limit, notional_limit=notional_limit, allow_same_pair=allow_same_pair)
+                            beta_limit=beta_limit, notional_limit=notional_limit, allow_same_pair=allow_same_pair,
+                            pair_limit=pair_limit, cluster=cluster)
             result = write_reservation(connection, candidate)
             connection.commit()
             return result

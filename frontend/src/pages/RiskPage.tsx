@@ -12,6 +12,7 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EnvironmentControlPanel } from '../components/shell/EnvironmentControlPanel';
+import { RiskCapsPanel } from '../components/shell/RiskCapsPanel';
 import {
   fetchDemoHealth,
   fetchRiskStatus,
@@ -333,6 +334,9 @@ export function RiskPage({
         error={controlsError}
         onRefresh={onRefreshControls}
       />
+
+      {/* Paper-futures risk caps by epoch (UI1): locked while futures_paper runs */}
+      <RiskCapsPanel />
 
       {/* Row 1: 3 Portfolio Risk Gate Cards */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">

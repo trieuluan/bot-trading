@@ -9,6 +9,7 @@ from decimal import ROUND_DOWN, Decimal
 from math import isfinite
 
 from .risk_admission import AdmissionRejected, Exposure, check_admission
+from .risk_caps import validate_limits
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,7 @@ def _validate_bar(bar):
 def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                        risk_fraction=0.005, risk_cap=0.04, max_age=0,
                        beta_candles=None, beta_timeframe=14400, beta_limit=3,
-                       notional_limit=2.0, pending_exposures=(), daily_loss_limit=0.05,
+                       notional_limit=2.0, pending_exposures=(), daily_loss_limit=0.05, strict_defaults=False,
                        on_close=None, bar_duration=None, halt_on_missing_mark=True, cluster="btc_beta",
                        per_plugin=False):
     """Replay one account. Signal fills at its symbol's next available open.
@@ -97,9 +98,19 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
     result['rejected_detail'] (per_plugin only, so legacy results stay byte-identical) holds
     (timestamp, symbol, strategy, reason) for per-plugin attribution.
     """
-    if (not _positive(initial_equity) or not 0 < risk_fraction <= 0.005 or not risk_fraction <= risk_cap <= 0.04
-            or not isinstance(max_age, int) or max_age < 0 or not 0 < daily_loss_limit <= 1
-            or beta_limit not in (1, 2, 3) or not 0 < notional_limit <= 3):
+    # strict_defaults=True (locked PORT runs, via run_portfolio): limits may not exceed the defaults, byte-identical
+    # results. Default False (UI/runner mode): absurd-value check only.
+    if strict_defaults:
+        bad = (not 0 < risk_fraction <= 0.005 or not risk_fraction <= risk_cap <= 0.04
+               or beta_limit not in (1, 2, 3) or not 0 < notional_limit <= 3)
+    else:
+        try:
+            validate_limits(risk_fraction, None, risk_cap, beta_limit, notional_limit)
+            bad = False
+        except ValueError:
+            bad = True
+    if (not _positive(initial_equity) or bad or not isinstance(max_age, int) or max_age < 0
+            or not 0 < daily_loss_limit <= 1):
         raise ValueError("invalid account configuration")
     if on_close is not None and bar_duration is None:
         raise ValueError("on_close requires bar_duration")
@@ -273,7 +284,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                 check_admission(eq, exposures, candidate, beta_candles, timestamp, beta_timeframe,
                                 portfolio_limit=risk_cap, order_limit=risk_fraction,
                                 beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster,
-                                allow_same_pair=per_plugin)
+                                allow_same_pair=per_plugin, strict_defaults=strict_defaults)
             except AdmissionRejected as exc:
                 reject(timestamp, s.symbol, str(exc), s.strategy)
                 continue
@@ -353,7 +364,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                 check_admission(eq, exposures, candidate, beta_candles, timestamp, beta_timeframe,
                                 portfolio_limit=risk_cap, order_limit=risk_fraction,
                                 beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster,
-                                allow_same_pair=per_plugin)
+                                allow_same_pair=per_plugin, strict_defaults=strict_defaults)
             except AdmissionRejected as exc:
                 reject(timestamp, s.symbol, str(exc), s.strategy)
                 continue
