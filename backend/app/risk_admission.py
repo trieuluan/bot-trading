@@ -63,12 +63,19 @@ def btc_beta(symbol, candles, as_of, timeframe):
     return not math.isfinite(correlation) or correlation >= 0.7
 
 
+def currency_legs(symbol):
+    """Forex/metal symbol -> ((base, +1), (quote, -1)): long EURUSD = long EUR, short USD. Unknown => None."""
+    if not isinstance(symbol, str) or len(symbol) != 6 or not symbol.isalpha() or not symbol.isupper():
+        return None
+    return (symbol[:3], 1), (symbol[3:], -1)
+
 def _positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
 def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
-                    portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0):
+                    portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0,
+                    cluster="btc_beta"):
     """Reject invalid/incomplete snapshots and limits; exposure includes pending orders."""
     if (not _positive(equity) or not _positive(portfolio_limit) or portfolio_limit > 0.04
             or not _positive(order_limit) or order_limit > 0.005
@@ -87,7 +94,24 @@ def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
         raise AdmissionRejected("portfolio risk limit")
     if sum(row.notional for row in rows) > equity * notional_limit:
         raise AdmissionRejected("gross notional limit")
-    if btc_beta(candidate.symbol, candles, as_of, timeframe):
+    if cluster == "currency":
+        # PORT2 forex rule: at most beta_limit same-direction positions (candidate included) per currency.
+        legs = currency_legs(candidate.symbol)
+        if legs is None:
+            raise AdmissionRejected("unknown currency symbol")
+        sign = 1 if candidate.side == "long" else -1
+        for ccy, leg in legs:
+            count = 0
+            for row in rows:
+                row_legs = currency_legs(row.symbol)
+                if row_legs is None:
+                    raise AdmissionRejected("unknown currency symbol")
+                count += any(c == ccy and l * (1 if row.side == "long" else -1) == leg * sign for c, l in row_legs)
+            if count > beta_limit:
+                raise AdmissionRejected("currency direction limit")
+    elif cluster != "btc_beta":
+        raise AdmissionRejected("invalid cluster mode")
+    elif btc_beta(candidate.symbol, candles, as_of, timeframe):
         count = sum(row.side == candidate.side and btc_beta(row.symbol, candles, as_of, timeframe) for row in rows)
         if count > beta_limit:
             raise AdmissionRejected("BTC-beta direction limit")

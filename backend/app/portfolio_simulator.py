@@ -74,7 +74,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                        risk_fraction=0.005, risk_cap=0.04, max_age=0,
                        beta_candles=None, beta_timeframe=14400, beta_limit=3,
                        notional_limit=2.0, pending_exposures=(), daily_loss_limit=0.05,
-                       on_close=None, bar_duration=None, halt_on_missing_mark=True):
+                       on_close=None, bar_duration=None, halt_on_missing_mark=True, cluster="btc_beta"):
     """Replay one account. Signal fills at its symbol's next available open.
 
     max_age is seconds permitted for marks; default requires synchronized bars.
@@ -89,6 +89,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
     Without bar_duration, legacy bars are treated as already closed at timestamp.
     halt_on_missing_mark=False keeps entries blocked while equity is unavailable but does
     not latch the loss halt; only a real loss-limit breach latches (research replays).
+    cluster 'btc_beta' (default) or 'currency' (forex: same-direction cap per base/quote currency).
     """
     if (not _positive(initial_equity) or not 0 < risk_fraction <= 0.005 or not risk_fraction <= risk_cap <= 0.04
             or not isinstance(max_age, int) or max_age < 0 or not 0 < daily_loss_limit <= 1
@@ -256,7 +257,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             try:
                 check_admission(eq, exposures, candidate, beta_candles, timestamp, beta_timeframe,
                                 portfolio_limit=risk_cap, order_limit=risk_fraction,
-                                beta_limit=beta_limit, notional_limit=notional_limit)
+                                beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster)
             except AdmissionRejected as exc:
                 rejected.append((timestamp, s.symbol, str(exc)))
                 continue
@@ -333,7 +334,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             try:
                 check_admission(eq, exposures, candidate, beta_candles, timestamp, beta_timeframe,
                                 portfolio_limit=risk_cap, order_limit=risk_fraction,
-                                beta_limit=beta_limit, notional_limit=notional_limit)
+                                beta_limit=beta_limit, notional_limit=notional_limit, cluster=cluster)
             except AdmissionRejected as exc:
                 rejected.append((timestamp, s.symbol, str(exc)))
                 continue

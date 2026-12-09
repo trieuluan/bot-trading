@@ -64,5 +64,18 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(selected('regime', monday + 86400, rows), frozenset(('donchian_ts_momentum', 'ema_pullback')))
 
 
+class PluginPnl(unittest.TestCase):
+    def test_split(self):
+        from app.portfolio_research import plugin_pnl
+        t = lambda s, pnl, c: {'strategy': s, 'pnl': pnl, 'closed_at': c}
+        res = {'trades': [t('ema_pullback', 10, 1700000000), t('ema_pullback', -4, 1700100000), t('rsi2_mean_reversion', -2, 1800000000)],
+               'curve': [{'timestamp': 1, 'equity': 100.0}, {'timestamp': 1700050000, 'equity': 90.0}, {'timestamp': 1700200000, 'equity': 95.0}],
+               'positions': {}}
+        out = plugin_pnl(res, 100.0)
+        self.assertEqual((out['plugins']['ema_pullback']['net'], out['plugins']['ema_pullback']['max_dd']), (6, 4))
+        self.assertEqual(out['plugins']['ema_pullback']['dd_window_pnl'], 10)
+        self.assertEqual(out['plugins']['rsi2_mean_reversion']['by_year']['2027']['trades'], 1)
+        self.assertEqual(out['total_net'], 4)
+
 if __name__ == '__main__':
     unittest.main()

@@ -143,7 +143,7 @@ def decisions(result, bar_seconds=900, costs_complete_from=None):
 
 def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *, bar_seconds=900,
                   listing_start=None, grid='full', halt_on_missing_mark=True, plugin_cache=None,
-                  session_tolerance=0, regime_daily=None, max_age=0):
+                  session_tolerance=0, regime_daily=None, max_age=0, cluster='btc_beta'):
     """Replay closed bars with all registered plugins sharing one C3 account.
 
     bar_seconds 900 builds H4/D1 from M15; 14400 uses H4 bars directly and builds D1 from
@@ -293,7 +293,7 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
 
     result = simulate_portfolio(bars, (), carry, beta_candles=beta_candles, on_close=on_close,
                                 bar_duration=bar_seconds, halt_on_missing_mark=halt_on_missing_mark,
-                                max_age=max_age)
+                                max_age=max_age, cluster=cluster)
     # C3 rejections do not identify strategy; preserve ambiguity rather than invent attribution.
     rejected = defaultdict(lambda: defaultdict(int))
     for timestamp, symbol, reason in result['rejected']:
@@ -331,8 +331,10 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
 TRIAL_CONFIGS = [('equal', 0)] + [('random', seed) for seed in range(100)] + [('regime', 0)]
 
 
-def trial_spec(selector, seed):
+def trial_spec(selector, seed, cluster='btc_beta'):
     config = {'selector': selector, 'seed': seed, 'risk': RISK, 'plugins': TRADERS}
+    if cluster != 'btc_beta':  # PORT2: new trial family; PORT1 digests stay unchanged
+        config['cluster'] = cluster
     digest = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return f'{selector}:{seed}', digest
 
@@ -355,3 +357,43 @@ def run_trials(bars, carry=(), beta_candles=None, **kwargs):
             results.append({'id': trial_id, 'status': 'failed', 'error': f'{type(exc).__name__}: {exc}'})
     log.lock()
     return log, results
+
+def plugin_pnl(result, initial=10000.0):
+    """Realized PnL per plugin from closed trades (pnl is net of fees and carry), total and per UTC year.
+
+    max_dd_pct: peak-to-trough of the plugin's own cumulative realized PnL in close order, over
+    initial equity. dd_window_pnl: plugin PnL closed inside the portfolio's equity max-drawdown window.
+    Open positions are not included (reported as open_positions).
+    """
+    curve = [r for r in result['curve'] if r['equity'] is not None]
+    peak = trough = None
+    hi = curve[0] if curve else None
+    worst = 0.0
+    for row in curve:
+        if row['equity'] > hi['equity']:
+            hi = row
+        if hi['equity'] - row['equity'] > worst:
+            worst, peak, trough = hi['equity'] - row['equity'], hi['timestamp'], row['timestamp']
+    out = {}
+    for name in sorted({t['strategy'] or 'unknown' for t in result['trades']} | set(TRADERS)):
+        rows = sorted((t for t in result['trades'] if (t['strategy'] or 'unknown') == name), key=lambda t: t['closed_at'])
+        cum = top = dd = 0.0
+        for t in rows:
+            cum += t['pnl']
+            top = max(top, cum)
+            dd = max(dd, top - cum)
+        years = {}
+        for t in rows:
+            y = str(datetime.fromtimestamp(t['closed_at'], timezone.utc).year)
+            s = years.setdefault(y, {'trades': 0, 'wins': 0, 'net': 0.0})
+            s['trades'] += 1; s['wins'] += t['pnl'] > 0; s['net'] += t['pnl']
+        for s in years.values():
+            s['win_rate'] = s['wins'] / s['trades']; s['net_pct'] = s['net'] / initial
+        n = len(rows)
+        out[name] = {'trades': n, 'wins': sum(t['pnl'] > 0 for t in rows), 'win_rate': sum(t['pnl'] > 0 for t in rows) / n if n else None,
+                     'net': cum, 'net_pct': cum / initial, 'max_dd': dd, 'max_dd_pct': dd / initial,
+                     'dd_window_pnl': sum(t['pnl'] for t in rows if peak is not None and peak < t['closed_at'] <= trough),
+                     'open_positions': sum((p['strategy'] or 'unknown') == name for p in result['positions'].values()),
+                     'by_year': years}
+    return {'plugins': out, 'portfolio_dd_window': {'peak': peak, 'trough': trough, 'drop': worst},
+            'total_net': sum(v['net'] for v in out.values())}

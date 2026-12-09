@@ -18,7 +18,7 @@ from app import research_candles
 from app.market import Candle
 from app.portfolio_metrics import (evaluate_harness_gates, evaluate_research_gates, paired_comparison,
                                    portfolio_metrics, selection_statistics)
-from app.portfolio_research import (RISK, TRADERS, TRIAL_CONFIGS, BetaView, decisions, run_portfolio, trial_spec)
+from app.portfolio_research import (RISK, TRADERS, TRIAL_CONFIGS, BetaView, decisions, plugin_pnl, run_portfolio, trial_spec)
 from app.portfolio_simulator import Bar, Carry, _validate_bar
 from app.research_validation import Trial, TrialLog
 from app.strategies import discover
@@ -55,6 +55,7 @@ COSTS = {
                'specs_source': 'estimate, not broker specs', 'cost_estimated': True}}
 GATES = {'clusters_cost_complete': 100, 'weeks': 52, 'net_base_and_2x': '>0', 'maxdd_pct': 20, 'ci_low_regime_minus_equal': '>0 (4w blocks, 10000 samples, seed 2026; 8w sensitivity)',
          'dsr': .90, 'pbo': .20, 'live_eligible': False}
+CLUSTER = {'mexc': 'btc_beta', 'exness': 'currency'}  # PORT2: forex cap per currency (rule change vs PORT1)
 SESSION_TOLERANCE = 4 * D1  # forex closures up to 4 days are not bridged with prices (history re-timed)
 FX_MAX_AGE = H4
 
@@ -74,9 +75,10 @@ def code_state():
 
 
 def lock_a():
-    path = ART / 'portfolio-manifest-A.json'
+    path = ART / 'portfolio2-manifest-A.json'
     manifest = {'label': 'exploratory / paper_only', 'locked_before_data_read': True, 'code': code_state(),
-                'trials': [trial_spec(s, d) for s, d in TRIAL_CONFIGS], 'n_trials': len(TRIAL_CONFIGS),
+                'trials': [trial_spec(s, d, 'currency') for s, d in TRIAL_CONFIGS], 'n_trials': len(TRIAL_CONFIGS), 'trial_family': 'PORT2-exness-currency-cluster (new 102; PORT1 had its own 102; selection bias NOT corrected)',
+                'cluster_rule': "exness: cluster='currency' fixed before any rerun; long EURUSD = long EUR + short USD; max 3 same-direction positions per currency incl. candidate; unknown symbol rejected. mexc: btc_beta unchanged (not rerun here). Risk-rule change vs PORT1.",
                 'selectors': ['equal', 'random', 'regime'], 'random_seeds': '0..99',
                 'prng': "random.Random(int(sha256('PORT1:{seed}:{week}')), weekly Monday UTC, choice(TRADERS))",
                 'regime': 'BTC_USDT D1 (MEXC store, both venues): last closed close > SMA200 of 200 contiguous closed days => donchian+ema else bb+rsi2; missing => no entries',
@@ -87,19 +89,19 @@ def lock_a():
                 'timeframe': 'H4 native both venues (MEXC has no M15); D1 from H4 (forex: UTC days with >=3 H4 bars)',
                 'accounts': 'one independent account per venue', 'cutoff_utc': '2026-01-18T00:00:00Z', 'cutoff': CUTOFF,
                 'costs': COSTS, 'gates': GATES, 'stress': 'equal and regime re-run at slippage 2x and 3x (+ funding/swap stress assumptions)',
-                'sim_options': {'halt_on_missing_mark': False, 'forex_session_tolerance_s': SESSION_TOLERANCE, 'forex_max_age_s': FX_MAX_AGE},
+                'sim_options': {'cluster': CLUSTER['exness'], 'venues_run': ['exness'], 'halt_on_missing_mark': False, 'forex_session_tolerance_s': SESSION_TOLERANCE, 'forex_max_age_s': FX_MAX_AGE},
                 'bootstrap': {'blocks': [4, 8], 'samples': 10000, 'seed': 2026}}
     path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
     print(path, sha(path.read_bytes()))
 
 
 def snapshot():
-    a = ART / 'portfolio-manifest-A.json'
+    a = ART / 'portfolio2-manifest-A.json'
     if not a.exists() or json.loads(a.read_text())['code'] != code_state():
         raise SystemExit('manifest A missing or code changed since lock')
     base = research_candles.data_dir()
     digest, counts = hashlib.sha256(), {}
-    out = ART / 'portfolio-snapshot.jsonl.gz'
+    out = ART / 'portfolio2-snapshot.jsonl.gz'
     with gzip.GzipFile(out, 'wb', mtime=0) as gz:
         def emit(row):
             line = (json.dumps(row, separators=(',', ':')) + '\n').encode()
@@ -115,12 +117,12 @@ def snapshot():
     b = {'manifest_A_sha256': sha(a.read_bytes()), 'snapshot_file': out.name, 'snapshot_stream_sha256': digest.hexdigest(),
          'rows': counts, 'cutoff': CUTOFF, 'sources': ['mexc-public.sqlite', 'exness-public.sqlite'],
          'selection': 'MEXC candles Hour4/Day1 + funding, Exness H4 bid/ask, all time < cutoff, read-only SQL'}
-    (ART / 'portfolio-manifest-B.json').write_text(json.dumps(b, indent=1, sort_keys=True))
+    (ART / 'portfolio2-manifest-B.json').write_text(json.dumps(b, indent=1, sort_keys=True))
     print(b)
 
 
 def load_snapshot(verify=True):
-    b = json.loads((ART / 'portfolio-manifest-B.json').read_text())
+    b = json.loads((ART / 'portfolio2-manifest-B.json').read_text())
     rows, digest = [], hashlib.sha256()
     with gzip.open(ART / b['snapshot_file'], 'rb') as f:
         for line in f:
@@ -234,19 +236,19 @@ def digest_result(res):
 def run_venue(name, data, regime):
     fx = name == 'exness'
     kw = dict(bar_seconds=H4, listing_start=data['listing'], grid='events' if fx else 'full', halt_on_missing_mark=False,
-              session_tolerance=SESSION_TOLERANCE if fx else 0, regime_daily=regime, max_age=FX_MAX_AGE if fx else 0)
+              session_tolerance=SESSION_TOLERANCE if fx else 0, regime_daily=regime, max_age=FX_MAX_AGE if fx else 0, cluster=CLUSTER[name])
     beta = BetaView(data['beta']) if data['beta'] else None
     bars, carry, cache = data['bars'], data['carry'], {}
-    path = ART / f'portfolio-results-{name}.json'
+    path = ART / f'portfolio2-results-{name}.json'
     prior = json.loads(path.read_text()) if path.exists() else {}
-    done = prior.get('trials', {}) if prior.get('b') == sha((ART / 'portfolio-manifest-B.json').read_bytes()) else {}
+    done = prior.get('trials', {}) if prior.get('b') == sha((ART / 'portfolio2-manifest-B.json').read_bytes()) else {}
     t0, special, results = time.time(), {}, dict(done)
 
     def go(selector, seed, bs=bars, cr=carry, cc=cache, **extra):
         view = BetaView(data['beta']) if data['beta'] else None
         return run_portfolio(bs, cr, selector, seed, view, plugin_cache=cc, **{**kw, **extra})
     for selector, seed in TRIAL_CONFIGS:
-        tid, _ = trial_spec(selector, seed)
+        tid, _ = trial_spec(selector, seed, CLUSTER[name])
         if tid in results:
             continue
         try:
@@ -261,23 +263,23 @@ def run_venue(name, data, regime):
         except Exception as exc:  # recorded as failed trial, never dropped
             results[tid] = {'status': 'failed', 'error': f'{type(exc).__name__}: {exc}'}
         if len(results) % 10 == 0:
-            path.write_text(json.dumps({'b': sha((ART / 'portfolio-manifest-B.json').read_bytes()), 'trials': results}))
+            path.write_text(json.dumps({'b': sha((ART / 'portfolio2-manifest-B.json').read_bytes()), 'trials': results}))
         print(name, len(results), f'{time.time() - t0:.0f}s rss={rss_mb():.0f}MB', flush=True)
-    path.write_text(json.dumps({'b': sha((ART / 'portfolio-manifest-B.json').read_bytes()), 'trials': results}))
+    path.write_text(json.dumps({'b': sha((ART / 'portfolio2-manifest-B.json').read_bytes()), 'trials': results}))
     return results, special, go, kw
 
 
 def run_all():
-    a = json.loads((ART / 'portfolio-manifest-A.json').read_text())
+    a = json.loads((ART / 'portfolio2-manifest-A.json').read_text())
     if a['code'] != code_state():
         raise SystemExit('code changed since manifest A: re-lock A and B')
     rows, b = load_snapshot()
-    if b['manifest_A_sha256'] != sha((ART / 'portfolio-manifest-A.json').read_bytes()):
+    if b['manifest_A_sha256'] != sha((ART / 'portfolio2-manifest-A.json').read_bytes()):
         raise SystemExit('manifest B does not reference current A')
     t0 = time.time()
     regime = build_mexc(rows)['regime']
     out = {'ledger': {}, 'venues': {}}
-    for name, build in (('mexc', build_mexc), ('exness', build_exness)):
+    for name, build in (('exness', build_exness),):  # PORT2: MEXC not rerun (regime D1 still from MEXC store)
         data = build(rows)
         results, special, go, kw = run_venue(name, data, regime)
         repro = {k: digest_result(go(*k)) == digest_result(go(*k, cc={})) for k in (('equal', 0), ('random', 7))}
@@ -290,7 +292,7 @@ def run_all():
         nolook = all(a_full.get(r['timestamp']) == r['equity'] for r in early['curve'][:-1])
         log = TrialLog()
         for selector, seed in TRIAL_CONFIGS:
-            tid, digest = trial_spec(selector, seed)
+            tid, digest = trial_spec(selector, seed, CLUSTER[name])
             r = results[tid]
             if r['status'] != 'ok':
                 log.add(Trial(tid, digest, status='failed', notes=r['error'])); continue
@@ -322,9 +324,31 @@ def run_all():
         out['venues'][name] = entry
         del data, special
     out['peak_rss_mb'] = rss_mb(); out['seconds'] = time.time() - t0
-    (ART / 'portfolio-summary.json').write_text(json.dumps(out, indent=1, default=str))
+    (ART / 'portfolio2-summary.json').write_text(json.dumps(out, indent=1, default=str))
     print('peak RSS MB', out['peak_rss_mb'], 'seconds', out['seconds'])
 
+
+def pnl_mexc():
+    """PORT2 step 1: rerun ONLY equal on MEXC from the PORT1 snapshot (hash-verified); per-plugin PnL."""
+    src = Path(os.environ['PORT1_DIR'])
+    b = json.loads((src / 'portfolio-manifest-B.json').read_text())
+    rows, digest = [], hashlib.sha256()
+    with gzip.open(src / b['snapshot_file'], 'rb') as f:
+        for line in f:
+            digest.update(line); rows.append(json.loads(line))
+    if digest.hexdigest() != b['snapshot_stream_sha256']:
+        raise SystemExit('snapshot hash mismatch')
+    data = build_mexc(rows)
+    res = run_portfolio(data['bars'], data['carry'], 'equal', 0, BetaView(data['beta']), bar_seconds=H4, listing_start=data['listing'],
+                        grid='full', halt_on_missing_mark=False, regime_daily=data['regime'], max_age=0)
+    m = portfolio_metrics(res)
+    out = {'label': 'exploratory / paper_only', 'snapshot_stream_sha256': b['snapshot_stream_sha256'], 'selector': 'equal',
+           'net_return': m['net_return']['base'], 'max_drawdown_pct': m['max_drawdown_pct'], 'trades': len(res['trades']),
+           'port1_expected': {'net_return': .2380, 'max_drawdown_pct': 10.72, 'trades': 3088}, **plugin_pnl(res)}
+    (ART / 'portfolio2-pnl-mexc.json').write_text(json.dumps(out, indent=1, default=str))
+    print(json.dumps({k: out[k] for k in ('net_return', 'max_drawdown_pct', 'trades', 'total_net')}, default=str))
+    for n, v in out['plugins'].items():
+        print(n, v['trades'], f"net={v['net']:.1f} ({v['net_pct']*100:.2f}%) win={v['win_rate']} dd={v['max_dd_pct']*100:.2f}% ddwin={v['dd_window_pnl']:.1f}")
 
 def pct(values, q):
     v = sorted(values)
@@ -336,15 +360,15 @@ def fmt(x, p=2):
 
 
 def report():
-    a, b = (ART / 'portfolio-manifest-A.json'), (ART / 'portfolio-manifest-B.json')
-    s = json.loads((ART / 'portfolio-summary.json').read_text())
+    a, b = (ART / 'portfolio2-manifest-A.json'), (ART / 'portfolio2-manifest-B.json')
+    s = json.loads((ART / 'portfolio2-summary.json').read_text())
     L = ['# PORT1 portfolio report (exploratory / paper_only)', '',
          f'- Manifest A sha256: `{sha(a.read_bytes())}` (code commit `{json.loads(a.read_text())["code"]["commit"]}`)',
          f'- Manifest B sha256: `{sha(b.read_bytes())}`; snapshot stream sha256 `{json.loads(b.read_text())["snapshot_stream_sha256"]}`',
          f'- Peak RSS: {s["peak_rss_mb"]:.0f} MB; wall time: {s["seconds"]:.0f} s; window: time < 2026-01-18T00:00:00Z (old holdout not read)', '',
          'Not a Live decision. No paper registration. No LLM. Net returns are fractions of 10,000 initial equity.', '']
     for name, v in s['venues'].items():
-        res = json.loads((ART / f'portfolio-results-{name}.json').read_text())['trials']
+        res = json.loads((ART / f'portfolio2-results-{name}.json').read_text())['trials']
         L += [f'## Venue: {name}', '']
         m = v.get('metrics')
         if not m:
@@ -380,11 +404,11 @@ def report():
           '- All data was exposed during earlier research: everything is exploratory; 102 trials do not fix earlier selection bias; random seeds are correlated.',
           '- Weeks before indicators warm up (flat account) count as weeks; they inflate week count. PBO uses 16 blocks over the latest weeks.',
           '- Exness regime uses MEXC BTC D1 (no BTC in Exness store).']
-    (ART / 'portfolio-report.md').write_text('\n'.join(L) + '\n')
-    print(ART / 'portfolio-report.md')
+    (ART / 'portfolio2-report.md').write_text('\n'.join(L) + '\n')
+    print(ART / 'portfolio2-report.md')
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
-    p.add_argument('cmd', choices=['lock-a', 'snapshot', 'run', 'report'])
-    {'lock-a': lock_a, 'snapshot': snapshot, 'run': run_all, 'report': report}[p.parse_args().cmd]()
+    p.add_argument('cmd', choices=['lock-a', 'snapshot', 'run', 'report', 'pnl-mexc'])
+    {'lock-a': lock_a, 'snapshot': snapshot, 'run': run_all, 'report': report, 'pnl-mexc': pnl_mexc}[p.parse_args().cmd]()
