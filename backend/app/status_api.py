@@ -1,5 +1,6 @@
 """Operational status; returns `unavailable` until runner/C3 telemetry exists."""
 
+import os
 import time
 from datetime import datetime, timezone
 
@@ -209,11 +210,29 @@ def data_coverage():
     }
 
 
+def _runner_accounts(session):
+    """Accounts whose heartbeats are live: mexc paper + the Exness account the runner trades now.
+    Mirrors ExnessRuntimeController.sync_targets: shadow/incomplete creds -> exness_shadow."""
+    from .exness_mode import active_credentials, active_mode
+
+    if os.getenv("RUNNER_EXNESS_MODE", "").strip().lower() == "shadow":
+        return {"mexc_paper", "exness_shadow"}
+    key, priv, acct, _ = active_credentials(active_mode(session))
+    return {"mexc_paper", acct if key and priv and acct else "exness_shadow"}
+
+
+def _worker_account(worker):
+    # heartbeat worker = f"{worker}:{account}:{symbol}" (bot/runner_worker.py tick)
+    parts = worker.split(":")
+    return parts[1] if len(parts) > 1 else ""
+
+
 @router.get("/system/runner")
 def runner_status():
     now = int(time.time())
     with Session() as session:
-        beats = session.scalars(select(RunnerHeartbeat)).all()
+        accounts = _runner_accounts(session)
+        beats = [b for b in session.scalars(select(RunnerHeartbeat)).all() if _worker_account(b.worker) in accounts]
         if not beats:
             return {
                 key: unavailable("R runner", "R telemetry not available")

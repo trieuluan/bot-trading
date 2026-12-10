@@ -243,7 +243,7 @@ def test_brain_and_observed_status_apis():
             planned={"side": "long", "entry": 2650.0, "stop": 2630.0, "target": None},
             evaluation_id="tr-api-1",
         )
-        s.add(RunnerHeartbeat(worker="runner:a:BTC_USDT", beat_at=now, last_candle_close=now, lag_seconds=5, stop_capable=True, issues=[]))
+        s.add(RunnerHeartbeat(worker="runner:mexc_paper:BTC_USDT", beat_at=now, last_candle_close=now, lag_seconds=5, stop_capable=True, issues=[]))
         s.add(EquitySnapshot(utc_day=datetime.fromtimestamp(now, timezone.utc).date().isoformat(), equity="10000", as_of=now, source="mexc_paper_wallet"))
 
     client = TestClient(app)
