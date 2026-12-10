@@ -8,6 +8,7 @@ import type {
   StrategyEvaluation,
   StrategyId,
   StrategyMeta,
+  UnifiedOrderRow,
 } from '../types/brain';
 
 export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
@@ -168,6 +169,91 @@ export function buildUnavailablePairOverview(
   };
 }
 
+export interface RawApiStrategyEval {
+  strategy_id: StrategyId;
+  timeframe: BrainTimeframe;
+  state: EvalState;
+  side: 'long' | 'short' | null;
+  entry: number | null;
+  stop: number | null;
+  target: number | null;
+  size: number | null;
+  size_unit: string;
+  checklist: ChecklistBlock[];
+  would_block?: string[];
+  features?: Record<string, number | string | null>;
+  blocked_reason: string | null;
+  summary: string;
+  execution?: import('../types/brain').ExecutionPlanView | null;
+  baseline_2r_outcome?: import('../types/brain').Baseline2ROutcome | null;
+  traces: EvaluationTraceItem[];
+}
+
+export function mapSingleStrategyEvaluation(
+  pair: UnifiedPair,
+  sid: StrategyId,
+  ev: RawApiStrategyEval | null | undefined,
+): StrategyEvaluation {
+  if (!ev) {
+    return buildUnavailablePairOverview(pair).evaluations[sid];
+  }
+  return {
+    strategyId: sid,
+    timeframe: ev.timeframe,
+    state: ev.state,
+    side: ev.side,
+    signalLabel:
+      ev.state === 'ready' && ev.side
+        ? `${ev.side.toUpperCase()} (${ev.timeframe})`
+        : `${ev.state} (${ev.timeframe})`,
+    entry: ev.entry,
+    stop: ev.stop,
+    target: ev.target,
+    exitChannelLevel: null,
+    exitChannelLabel:
+      sid === 'donchian_ts_momentum'
+        ? 'THOÁT THEO KÊNH 10 NẾN (TP: null)'
+        : ev.target !== null
+          ? `TP ${formatPairPrice(ev.target, pair.decimals)}`
+          : null,
+    size: ev.size,
+    sizeUnit: ev.size_unit,
+    checklist: ev.checklist ?? [],
+    traces: ev.traces ?? [],
+    summary: ev.summary,
+    blockedReason: ev.blocked_reason,
+    wouldBlock: ev.would_block ?? [],
+    features: ev.features ?? {},
+    execution: ev.execution ?? null,
+    baseline2rOutcome: ev.baseline_2r_outcome ?? null,
+  };
+}
+
+export function buildFallbackOrderEvaluation(
+  pair: UnifiedPair,
+  order: UnifiedOrderRow,
+  baseEval: StrategyEvaluation,
+): StrategyEvaluation {
+  const side =
+    order.side === 'long' || order.side === 'short' ? order.side : baseEval.side;
+  const entry = order.entry ?? baseEval.entry;
+  const stop = order.stop ?? baseEval.stop;
+  const target = order.target ?? baseEval.target;
+  const envTag = (order.environment ?? '').toUpperCase() || 'ORDER';
+  const ticketTag = order.ticket ? `#${order.ticket}` : '';
+  return {
+    ...baseEval,
+    side,
+    entry,
+    stop,
+    target,
+    size: order.size ?? baseEval.size,
+    state: order.environment === 'shadow' ? 'blocked' : 'ready',
+    blockedReason: order.environment === 'shadow' ? (order.reason ?? baseEval.blockedReason) : null,
+    summary: `${envTag} ${ticketTag} · ${(side ?? '—').toUpperCase()} Entry ${formatPairPrice(entry, pair.decimals)} · SL ${formatPairPrice(stop, pair.decimals)}`,
+  };
+}
+
 export function mapBrainOverviewResponse(
   apiPairs: Array<{
     symbol: string;
@@ -185,28 +271,7 @@ export function mapBrainOverviewResponse(
     risk_cap_pct: number;
     order_risk_pct: number;
     pending_order_id: string | number | null;
-    evaluations: Record<
-      StrategyId,
-      {
-        strategy_id: StrategyId;
-        timeframe: BrainTimeframe;
-        state: EvalState;
-        side: 'long' | 'short' | null;
-        entry: number | null;
-        stop: number | null;
-        target: number | null;
-        size: number | null;
-        size_unit: string;
-        checklist: ChecklistBlock[];
-        would_block?: string[];
-        features?: Record<string, number | string | null>;
-        blocked_reason: string | null;
-        summary: string;
-        execution?: import('../types/brain').ExecutionPlanView | null;
-        baseline_2r_outcome?: import('../types/brain').Baseline2ROutcome | null;
-        traces: EvaluationTraceItem[];
-      }
-    >;
+    evaluations: Record<StrategyId, RawApiStrategyEval>;
   }>,
 ): PairBrainOverview[] {
   const bySymbol = new Map(apiPairs.map((item) => [item.symbol, item]));
@@ -217,41 +282,7 @@ export function mapBrainOverviewResponse(
     }
     const evaluations = {} as Record<StrategyId, StrategyEvaluation>;
     for (const sid of STRATEGY_ORDER) {
-      const ev = raw.evaluations?.[sid];
-      if (!ev) {
-        evaluations[sid] = buildUnavailablePairOverview(pair).evaluations[sid];
-        continue;
-      }
-      evaluations[sid] = {
-        strategyId: sid,
-        timeframe: ev.timeframe,
-        state: ev.state,
-        side: ev.side,
-        signalLabel:
-          ev.state === 'ready' && ev.side
-            ? `${ev.side.toUpperCase()} (${ev.timeframe})`
-            : `${ev.state} (${ev.timeframe})`,
-        entry: ev.entry,
-        stop: ev.stop,
-        target: ev.target,
-        exitChannelLevel: null,
-        exitChannelLabel:
-          sid === 'donchian_ts_momentum'
-            ? 'THOÁT THEO KÊNH 10 NẾN (TP: null)'
-            : ev.target !== null
-              ? `TP ${formatPairPrice(ev.target, pair.decimals)}`
-              : null,
-        size: ev.size,
-        sizeUnit: ev.size_unit,
-        checklist: ev.checklist ?? [],
-        traces: ev.traces ?? [],
-        summary: ev.summary,
-        blockedReason: ev.blocked_reason,
-        wouldBlock: ev.would_block ?? [],
-        features: ev.features ?? {},
-        execution: ev.execution ?? null,
-        baseline2rOutcome: ev.baseline_2r_outcome ?? null,
-      };
+      evaluations[sid] = mapSingleStrategyEvaluation(pair, sid, raw.evaluations?.[sid]);
     }
     const pairForOverview: UnifiedPair =
       pair.market === 'forex' && raw.env === 'live'

@@ -29,11 +29,13 @@ import {
   summarizeFilteredOrders,
   type OrdersFilterState,
 } from '../lib/f4-data';
-import type { EnvFilter } from '../lib/shell-config';
+import { UNIFIED_PAIRS, type EnvFilter } from '../lib/shell-config';
 import type { UnifiedOrderRow } from '../types/brain';
 
 interface OrdersPageProps {
   envFilter: EnvFilter;
+  initialQuery?: string | null;
+  onConsumeInitialQuery?: () => void;
   onOpenOrderOnChart?: (order: UnifiedOrderRow) => void;
 }
 
@@ -133,7 +135,12 @@ function OrderEnvBadge({ env }: { env: string | null }) {
   return <EnvironmentBadge env="stopped" label={(env ?? 'N/A').toUpperCase()} />;
 }
 
-export function OrdersPage({ envFilter, onOpenOrderOnChart }: OrdersPageProps) {
+export function OrdersPage({
+  envFilter,
+  initialQuery = null,
+  onConsumeInitialQuery,
+  onOpenOrderOnChart,
+}: OrdersPageProps) {
   const [demoMode, setDemoMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('demo') === '1';
@@ -143,7 +150,7 @@ export function OrdersPage({ envFilter, onOpenOrderOnChart }: OrdersPageProps) {
     market: envFilter === 'paper' ? 'futures' : envFilter === 'demo' ? 'forex' : 'all',
     environment: envFilter === 'shadow' ? 'shadow' : 'all',
     status: 'all',
-    query: '',
+    query: initialQuery ?? '',
   }));
   const [offset, setOffset] = useState(0);
   const [items, setItems] = useState<UnifiedOrderRow[]>([]);
@@ -151,6 +158,19 @@ export function OrdersPage({ envFilter, onOpenOrderOnChart }: OrdersPageProps) {
   const [loading, setLoading] = useState(!demoMode);
   const [error, setError] = useState<string | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<UnifiedOrderRow | null>(null);
+
+  useEffect(() => {
+    if (!initialQuery) return;
+    setFilter((prev) => ({
+      ...prev,
+      market: 'all',
+      environment: 'all',
+      status: 'all',
+      query: initialQuery,
+    }));
+    setOffset(0);
+    onConsumeInitialQuery?.();
+  }, [initialQuery, onConsumeInitialQuery]);
 
   // Sync topbar market scope filter when changed
   useEffect(() => {
@@ -169,6 +189,15 @@ export function OrdersPage({ envFilter, onOpenOrderOnChart }: OrdersPageProps) {
     setOffset(0);
   }, [envFilter]);
 
+  const matchedPairSymbol = useMemo(() => {
+    const q = filter.query.trim().toLowerCase();
+    if (!q) return undefined;
+    const found = UNIFIED_PAIRS.find(
+      (p) => p.symbol.toLowerCase() === q || p.display.toLowerCase() === q,
+    );
+    return found?.symbol;
+  }, [filter.query]);
+
   const loadOrders = useCallback(async () => {
     if (demoMode) {
       const filtered = filterUnifiedOrders(DEMO_UNIFIED_ORDERS, filter);
@@ -183,6 +212,7 @@ export function OrdersPage({ envFilter, onOpenOrderOnChart }: OrdersPageProps) {
     setError(null);
     try {
       const res = await fetchUnifiedOrders({
+        symbol: matchedPairSymbol,
         market: filter.market !== 'all' ? filter.market : undefined,
         environment: filter.environment !== 'all' ? filter.environment : undefined,
         status: filter.status !== 'all' ? filter.status : undefined,
@@ -198,7 +228,7 @@ export function OrdersPage({ envFilter, onOpenOrderOnChart }: OrdersPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [demoMode, filter.market, filter.environment, filter.status, offset, filter]);
+  }, [demoMode, filter, matchedPairSymbol, offset]);
 
   useEffect(() => {
     loadOrders();

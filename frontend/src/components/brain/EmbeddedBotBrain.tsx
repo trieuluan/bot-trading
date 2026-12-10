@@ -6,7 +6,9 @@ import {
   ChevronUp,
   Clock,
   HelpCircle,
+  History,
   Minus,
+  RotateCcw,
   SlidersHorizontal,
   Sparkles,
   X,
@@ -33,7 +35,9 @@ import {
 } from '../../lib/brain-explain';
 import type {
   ChartTimeframe,
+  EvaluationTraceItem,
   PairBrainOverview,
+  StrategyEvaluation,
   StrategyId,
 } from '../../types/brain';
 
@@ -45,7 +49,16 @@ interface EmbeddedBotBrainProps {
     remainingText: string;
     lastClosedUtcIso: string;
   };
+  evaluationOverride?: StrategyEvaluation | null;
+  inspectionNotice?: {
+    label: string;
+    isClosed?: boolean;
+    loading?: boolean;
+  } | null;
+  activeTraceId?: string | null;
   onSelectStrategy: (id: StrategyId) => void;
+  onSelectTrace?: (trace: EvaluationTraceItem) => void;
+  onResetInspection?: () => void;
   onNavigateBrainOverview: () => void;
 }
 
@@ -82,13 +95,18 @@ export function EmbeddedBotBrain({
   selectedStrategyId,
   timeframe,
   countdown,
+  evaluationOverride = null,
+  inspectionNotice = null,
+  activeTraceId = null,
   onSelectStrategy,
+  onSelectTrace,
+  onResetInspection,
   onNavigateBrainOverview,
 }: EmbeddedBotBrainProps) {
   const [expanded, setExpanded] = useState(true);
   const [legendOpen, setLegendOpen] = useState(false);
   const { pair } = overview;
-  const evaluation = overview.evaluations[selectedStrategyId];
+  const evaluation = evaluationOverride ?? overview.evaluations[selectedStrategyId];
   const meta = STRATEGIES[selectedStrategyId];
   const hasActivePosition =
     evaluation.execution?.position_status === 'open' ||
@@ -133,9 +151,35 @@ export function EmbeddedBotBrain({
               label={formatEvalStateVi(evaluation.state)}
             />
           </InfoTooltip>
+          {inspectionNotice && (
+            <span
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${
+                inspectionNotice.isClosed
+                  ? 'border-border-active bg-surface-2 text-text-primary'
+                  : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+              }`}
+            >
+              <History size={12} aria-hidden="true" />
+              <span>
+                {inspectionNotice.loading
+                  ? 'Đang tải bản ghi…'
+                  : inspectionNotice.label}
+              </span>
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {inspectionNotice && onResetInspection && (
+            <button
+              type="button"
+              onClick={onResetInspection}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-2.5 text-xs font-semibold text-[var(--env-demo-fg)] transition-colors hover:opacity-90"
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+              <span>Về nến mới nhất</span>
+            </button>
+          )}
           <span className="inline-flex items-center gap-1.5 font-mono text-xs text-text-secondary tabular-nums">
             <Clock size={13} className="text-text-muted" aria-hidden="true" />
             <span>
@@ -220,7 +264,10 @@ export function EmbeddedBotBrain({
           <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Chọn chiến thuật đánh giá">
             {STRATEGY_ORDER.map((id) => {
               const sMeta = STRATEGIES[id];
-              const sEval = overview.evaluations[id];
+              const sEval =
+                id === selectedStrategyId && evaluationOverride
+                  ? evaluationOverride
+                  : overview.evaluations[id];
               const active = id === selectedStrategyId;
               return (
                 <InfoTooltip key={id} spec={strategyTooltip(id, sEval.timeframe)}>
@@ -390,7 +437,14 @@ export function EmbeddedBotBrain({
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-border-base bg-surface-2 text-xs font-semibold text-text-muted">
-                      <th className="px-3 py-2">Lịch sử chấm (Trace)</th>
+                      <th className="px-3 py-2">
+                        Lịch sử chấm (Trace)
+                        {onSelectTrace && (
+                          <span className="ml-1 font-normal text-text-muted">
+                            · Bấm để soi nến
+                          </span>
+                        )}
+                      </th>
                       <th className="px-3 py-2">Chiến thuật</th>
                       <th className="px-3 py-2">Trạng thái &amp; Lý do</th>
                       <th className="px-3 py-2 text-right">Mã lệnh</th>
@@ -407,41 +461,71 @@ export function EmbeddedBotBrain({
                         </td>
                       </tr>
                     ) : (
-                      evaluation.traces.map((tr) => (
-                        <tr key={tr.evaluation_id} className="align-top">
-                          <td className="px-3 py-2 font-mono text-xs">
-                            <div className="font-semibold text-text-primary">
-                              {tr.evaluation_id}
-                            </div>
-                            <div className="text-xs text-text-muted">{tr.as_of}</div>
-                          </td>
-                          <td className="px-3 py-2 font-mono text-xs">
-                            <div className="text-text-primary">
-                              {tr.strategy} {tr.strategy_version}
-                            </div>
-                            <div className="text-xs text-text-muted">{tr.config_hash}</div>
-                          </td>
-                          <td className="px-3 py-2">
-                            <EvalStateBadge state={tr.state} label={formatEvalStateVi(tr.state)} />
-                            {tr.blocked_reason && (
-                              <InfoTooltip
-                                spec={{
-                                  title: 'Chi tiết lý do chặn',
-                                  description: formatBlockedReasonVi(tr.blocked_reason),
-                                  rawCode: tr.blocked_reason,
-                                }}
-                              >
-                                <div className="mt-1 cursor-help text-xs text-text-secondary">
-                                  {formatBlockedReasonVi(tr.blocked_reason)}
-                                </div>
-                              </InfoTooltip>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono text-xs font-semibold text-text-primary tabular-nums">
-                            {tr.order_id !== null ? `#${tr.order_id}` : 'null'}
-                          </td>
-                        </tr>
-                      ))
+                      evaluation.traces.map((tr) => {
+                        const isTraceActive = Boolean(
+                          activeTraceId &&
+                            ((tr.trace_id && activeTraceId === tr.trace_id) ||
+                              activeTraceId === tr.evaluation_id ||
+                              activeTraceId.startsWith(tr.evaluation_id)),
+                        );
+                        return (
+                          <tr
+                            key={tr.evaluation_id}
+                            onClick={() => onSelectTrace?.(tr)}
+                            onKeyDown={(e) => {
+                              if (onSelectTrace && (e.key === 'Enter' || e.key === ' ')) {
+                                e.preventDefault();
+                                onSelectTrace(tr);
+                              }
+                            }}
+                            tabIndex={onSelectTrace ? 0 : undefined}
+                            title={onSelectTrace ? `Bấm để đưa nến ${tr.as_of} lên Chart và Bot Brain` : undefined}
+                            className={`align-top transition-colors ${
+                              onSelectTrace ? 'cursor-pointer hover:bg-surface-2/80' : ''
+                            } ${isTraceActive ? 'bg-[var(--env-demo-bg)]/55' : ''}`}
+                          >
+                            <td className="px-3 py-2 font-mono text-xs">
+                              <div className="flex items-center gap-1 font-semibold text-text-primary">
+                                {isTraceActive && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="text-[var(--env-demo-fg)]"
+                                  >
+                                    ▶
+                                  </span>
+                                )}
+                                <span>{tr.evaluation_id}</span>
+                              </div>
+                              <div className="text-xs text-text-muted">{tr.as_of}</div>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-xs">
+                              <div className="text-text-primary">
+                                {tr.strategy} {tr.strategy_version}
+                              </div>
+                              <div className="text-xs text-text-muted">{tr.config_hash}</div>
+                            </td>
+                            <td className="px-3 py-2">
+                              <EvalStateBadge state={tr.state} label={formatEvalStateVi(tr.state)} />
+                              {tr.blocked_reason && (
+                                <InfoTooltip
+                                  spec={{
+                                    title: 'Chi tiết lý do chặn',
+                                    description: formatBlockedReasonVi(tr.blocked_reason),
+                                    rawCode: tr.blocked_reason,
+                                  }}
+                                >
+                                  <div className="mt-1 cursor-help text-xs text-text-secondary">
+                                    {formatBlockedReasonVi(tr.blocked_reason)}
+                                  </div>
+                                </InfoTooltip>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-xs font-semibold text-text-primary tabular-nums">
+                              {tr.order_id !== null ? `#${tr.order_id}` : 'null'}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

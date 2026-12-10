@@ -111,7 +111,9 @@ export interface ChecklistBlock {
 
 export interface EvaluationTraceItem {
   evaluation_id: string;
+  trace_id?: string;
   as_of: string;
+  as_of_ts?: number | null;
   strategy: StrategyId;
   strategy_version: string;
   config_hash: string;
@@ -191,6 +193,15 @@ export interface UnifiedOrderRow {
   floating_r?: number | null;
   cost_to_risk_r?: number | null;
   is_shadow_tracking?: boolean;
+  trace_id?: string | null;
+}
+
+export interface GhostOrderLine {
+  id: string;
+  price: number;
+  side: 'long' | 'short' | null;
+  label: string;
+  openedAt: number | null;
 }
 
 export interface PortfolioEquityPoint {

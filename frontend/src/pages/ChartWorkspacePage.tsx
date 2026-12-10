@@ -8,11 +8,18 @@ import {
   Plus,
   RefreshCw,
   WifiOff,
-  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EvalStateBadge } from '../components/chart/EvalStateBadge';
+import {
+  OrderQuickSwitcherBar,
+  classifyPairOrders,
+  formatShortUtcTime,
+  resolveOrderLiveR,
+  shortStrategyName,
+  type PinnedExternalChip,
+} from '../components/chart/OrderQuickSwitcherBar';
 import {
   WorkspaceChartCanvas,
   type ChartOverlayToggles,
@@ -24,6 +31,7 @@ import {
   aggregateH4ToD1,
   computeNextCandleClose,
   fetchBrainOverview,
+  fetchBrainTraceDetail,
   fetchPortfolioOverview,
   fetchServerTimeOffset,
   fetchUnifiedOrders,
@@ -32,26 +40,33 @@ import {
   mergeSortedCandles,
   subscribeLiveChartStream,
   type AccountCapitalsMap,
+  type BrainTraceDetailResponse,
   type LiveChartTick,
   type LiveFormingCandle,
   type RuntimeEnvId,
 } from '../lib/c7-api';
 import {
+  buildFallbackOrderEvaluation,
   buildUnavailablePairOverview,
   formatPairPrice,
   mapBrainOverviewResponse,
+  mapSingleStrategyEvaluation,
 } from '../lib/brain-data';
 import {
   formatFillReasonVi,
   formatTpSourceVi,
 } from '../lib/brain-explain';
+import { normalizeOrderStatusGroup } from '../lib/f4-data';
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
 import type {
   ChartTimeframe,
   DiagnosticUiState,
+  EvaluationTraceItem,
+  GhostOrderLine,
   PairBrainOverview,
   PortfolioAccountSummary,
+  StrategyEvaluation,
   StrategyId,
   UnifiedOrderRow,
 } from '../types/brain';
@@ -73,6 +88,21 @@ interface ChartWorkspacePageProps {
   onClearFocusedOrder?: () => void;
   onSelectPair: (pair: UnifiedPair) => void;
   onNavigateBrainOverview: () => void;
+  onNavigateOrdersForSymbol?: (symbol: string) => void;
+}
+
+interface InspectedFocusState {
+  selectionKey: string;
+  kind: 'order' | 'trace';
+  strategyId: StrategyId;
+  order: UnifiedOrderRow | null;
+  traceItem: EvaluationTraceItem | null;
+  traceId: string | null;
+  asOfLabel: string;
+  asOfTs: number | null;
+  isClosed: boolean;
+  loading: boolean;
+  resolvedEval: StrategyEvaluation | null;
 }
 
 export function ChartWorkspacePage({
@@ -85,6 +115,7 @@ export function ChartWorkspacePage({
   onClearFocusedOrder,
   onSelectPair,
   onNavigateBrainOverview,
+  onNavigateOrdersForSymbol,
 }: ChartWorkspacePageProps) {
   const pair = useMemo(() => findPair(symbol), [symbol]);
   const [timeframe, setTimeframe] = useState<ChartTimeframe>('H4');
@@ -147,6 +178,12 @@ export function ChartWorkspacePage({
   const [liveTick, setLiveTick] = useState<LiveChartTick | null>(null);
   const [liveBar, setLiveBar] = useState<LiveFormingCandle | null>(null);
   const lastBucketRef = useRef<number | null>(null);
+  const [pairOrders, setPairOrders] = useState<UnifiedOrderRow[]>([]);
+  const [pairOrdersTotal, setPairOrdersTotal] = useState<number>(0);
+  const [showGhostLines, setShowGhostLines] = useState<boolean>(false);
+  const [inspectedFocus, setInspectedFocus] = useState<InspectedFocusState | null>(null);
+  const inspectSeqRef = useRef(0);
+  const traceDetailCacheRef = useRef<Map<string, BrainTraceDetailResponse>>(new Map());
 
   const overview: PairBrainOverview = useMemo(() => {
     const found = livePairs?.find((item) => item.pair.symbol === pair.symbol);
@@ -161,19 +198,32 @@ export function ChartWorkspacePage({
     overview.primaryStrategyId,
   );
 
-  // Sync primary strategy when switching pair or jumping from a focused order
+  // Sync primary strategy & reset inspection when switching pair
   useEffect(() => {
+    inspectSeqRef.current += 1;
+    setInspectedFocus(null);
+    setPairOrders([]);
+    setPairOrdersTotal(0);
+  }, [pair.symbol]);
+
+  useEffect(() => {
+    if (inspectedFocus) {
+      setSelectedStrategyId(inspectedFocus.strategyId);
+      return;
+    }
     if (
       focusedOrder &&
       focusedOrder.symbol === pair.symbol &&
-      focusedOrder.strategy &&
-      STRATEGY_ID_SET.has(focusedOrder.strategy)
+      focusedOrder.strategy
     ) {
-      setSelectedStrategyId(focusedOrder.strategy as StrategyId);
-      return;
+      const baseStrat = focusedOrder.strategy.split(' ')[0];
+      if (STRATEGY_ID_SET.has(baseStrat)) {
+        setSelectedStrategyId(baseStrat as StrategyId);
+        return;
+      }
     }
     setSelectedStrategyId(overview.primaryStrategyId);
-  }, [pair.symbol, overview.primaryStrategyId, focusedOrder]);
+  }, [pair.symbol, overview.primaryStrategyId, focusedOrder, inspectedFocus]);
 
   // Anchor countdown to server UTC time
   useEffect(() => {
@@ -216,13 +266,19 @@ export function ChartWorkspacePage({
     setLoading(true);
     setApiError(null);
     try {
-      const [candleRes, portfolioRes, , brainRes] = await Promise.all([
+      const [candleRes, portfolioRes, ordersRes, brainRes] = await Promise.all([
         fetchWorkspaceCandles(pair, timeframe, 360),
         fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
-        fetchUnifiedOrders({ symbol: pair.symbol, limit: 10 }).catch(() => null),
+        fetchUnifiedOrders({ symbol: pair.symbol, limit: 60 }).catch(() => null),
         fetchBrainOverview().catch(() => null),
       ]);
       if (seq !== requestSeqRef.current) return;
+      if (ordersRes && Array.isArray(ordersRes.items)) {
+        setPairOrders(ordersRes.items);
+        setPairOrdersTotal(
+          typeof ordersRes.total === 'number' ? ordersRes.total : ordersRes.items.length,
+        );
+      }
       if (brainRes && Array.isArray(brainRes.pairs)) {
         setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
       }
@@ -302,12 +358,19 @@ export function ChartWorkspacePage({
   const refreshClosedState = useCallback(async () => {
     const seq = requestSeqRef.current;
     try {
-      const [candleRes, portfolioRes, brainRes] = await Promise.all([
+      const [candleRes, portfolioRes, ordersRes, brainRes] = await Promise.all([
         fetchWorkspaceCandles(pair, timeframe, 360),
         fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
+        fetchUnifiedOrders({ symbol: pair.symbol, limit: 60 }).catch(() => null),
         fetchBrainOverview().catch(() => null),
       ]);
       if (seq !== requestSeqRef.current) return;
+      if (ordersRes && Array.isArray(ordersRes.items)) {
+        setPairOrders(ordersRes.items);
+        setPairOrdersTotal(
+          typeof ordersRes.total === 'number' ? ordersRes.total : ordersRes.items.length,
+        );
+      }
       if (brainRes && Array.isArray(brainRes.pairs)) {
         setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
       }
@@ -362,22 +425,311 @@ export function ChartWorkspacePage({
     return livePairs ?? UNIFIED_PAIRS.map((p) => buildUnavailablePairOverview(p));
   }, [livePairs]);
 
-  const activeEvaluation = overview.evaluations[selectedStrategyId];
-  const pinnedOrder =
-    focusedOrder && focusedOrder.symbol === pair.symbol ? focusedOrder : null;
-  const chartEvaluation = useMemo(() => {
-    if (!pinnedOrder) return activeEvaluation;
+  const { activeOrders: pairActiveOrders, closedOrders: pairClosedOrders } = useMemo(
+    () => classifyPairOrders(pairOrders),
+    [pairOrders],
+  );
+
+  const inspectOrder = useCallback(
+    async (order: UnifiedOrderRow, clearParentPin = false) => {
+      if (clearParentPin) {
+        onClearFocusedOrder?.();
+      }
+      const baseStrat = (order.strategy ?? '').split(' ')[0];
+      const resolvedSid: StrategyId = STRATEGY_ID_SET.has(baseStrat)
+        ? (baseStrat as StrategyId)
+        : overview.primaryStrategyId;
+      const isClosed =
+        order.closed_at !== null ||
+        normalizeOrderStatusGroup(order.status, order) === 'closed';
+      const fallbackEval = buildFallbackOrderEvaluation(
+        pair,
+        order,
+        overview.evaluations[resolvedSid],
+      );
+      const timeTxt = formatShortUtcTime(order.opened_at);
+      const envTag =
+        order.environment === 'shadow'
+          ? 'Shadow'
+          : (order.environment ?? 'ORDER').toUpperCase();
+      const label = `${isClosed ? 'Lệnh đã đóng' : envTag} #${order.ticket ?? order.id.slice(0, 6)} (${timeTxt})`;
+
+      const cacheKey = order.trace_id
+        ? `tid:${order.trace_id}`
+        : `oid:${order.id}`;
+      const cached = traceDetailCacheRef.current.get(cacheKey);
+      if (cached) {
+        const mapped =
+          cached.found && cached.evaluation
+            ? mapSingleStrategyEvaluation(
+                pair,
+                cached.strategy_id ?? resolvedSid,
+                cached.evaluation,
+              )
+            : fallbackEval;
+        setSelectedStrategyId(cached.strategy_id ?? resolvedSid);
+        setInspectedFocus({
+          selectionKey: order.id,
+          kind: 'order',
+          strategyId: cached.strategy_id ?? resolvedSid,
+          order,
+          traceItem: null,
+          traceId: cached.trace_id ?? order.trace_id ?? null,
+          asOfLabel: label,
+          asOfTs: cached.as_of_ts ?? order.opened_at,
+          isClosed,
+          loading: false,
+          resolvedEval: mapped,
+        });
+        return;
+      }
+
+      const seq = ++inspectSeqRef.current;
+      setSelectedStrategyId(resolvedSid);
+      setInspectedFocus({
+        selectionKey: order.id,
+        kind: 'order',
+        strategyId: resolvedSid,
+        order,
+        traceItem: null,
+        traceId: order.trace_id ?? null,
+        asOfLabel: label,
+        asOfTs: order.opened_at,
+        isClosed,
+        loading: true,
+        resolvedEval: fallbackEval,
+      });
+
+      try {
+        const res = await fetchBrainTraceDetail({
+          traceId: order.trace_id ?? undefined,
+          orderId: order.id,
+          symbol: pair.symbol,
+          strategy: STRATEGY_ID_SET.has(baseStrat) ? baseStrat : undefined,
+          asOf: order.opened_at,
+        });
+        traceDetailCacheRef.current.set(cacheKey, res);
+        if (res.trace_id) {
+          traceDetailCacheRef.current.set(`tid:${res.trace_id}`, res);
+        }
+        if (seq !== inspectSeqRef.current) return;
+        const nextSid = res.strategy_id ?? resolvedSid;
+        const mapped =
+          res.found && res.evaluation
+            ? mapSingleStrategyEvaluation(pair, nextSid, res.evaluation)
+            : fallbackEval;
+        setSelectedStrategyId(nextSid);
+        setInspectedFocus({
+          selectionKey: order.id,
+          kind: 'order',
+          strategyId: nextSid,
+          order,
+          traceItem: null,
+          traceId: res.trace_id ?? order.trace_id ?? null,
+          asOfLabel: label,
+          asOfTs: res.as_of_ts ?? order.opened_at,
+          isClosed,
+          loading: false,
+          resolvedEval: mapped,
+        });
+      } catch {
+        if (seq !== inspectSeqRef.current) return;
+        setInspectedFocus((prev) =>
+          prev && prev.selectionKey === order.id ? { ...prev, loading: false } : prev,
+        );
+      }
+    },
+    [onClearFocusedOrder, overview.evaluations, overview.primaryStrategyId, pair],
+  );
+
+  const inspectTrace = useCallback(
+    async (tr: EvaluationTraceItem) => {
+      onClearFocusedOrder?.();
+      // If this trace maps directly to a tracked order on the pair, select that order so chips highlight 1:1
+      const matchingOrder = pairOrders.find(
+        (o) =>
+          o.trace_id &&
+          ((tr.trace_id && o.trace_id === tr.trace_id) ||
+            o.trace_id === tr.evaluation_id ||
+            o.trace_id.startsWith(tr.evaluation_id)),
+      );
+      if (matchingOrder) {
+        void inspectOrder(matchingOrder, false);
+        return;
+      }
+
+      const traceKey = tr.trace_id ?? tr.evaluation_id;
+      const selKey = `trace:${traceKey}`;
+      const resolvedSid: StrategyId = STRATEGY_ID_SET.has(tr.strategy)
+        ? tr.strategy
+        : selectedStrategyId;
+      const label = `Trace #${tr.evaluation_id.slice(0, 8)} (${tr.as_of.replace(/^\d{4}-\d{2}-\d{2}\s*/, '')})`;
+      const cacheKey = `tid:${traceKey}`;
+      const cached = traceDetailCacheRef.current.get(cacheKey);
+      if (cached && cached.found && cached.evaluation) {
+        const mapped = mapSingleStrategyEvaluation(
+          pair,
+          cached.strategy_id ?? resolvedSid,
+          cached.evaluation,
+        );
+        setSelectedStrategyId(cached.strategy_id ?? resolvedSid);
+        setInspectedFocus({
+          selectionKey: selKey,
+          kind: 'trace',
+          strategyId: cached.strategy_id ?? resolvedSid,
+          order: null,
+          traceItem: tr,
+          traceId: cached.trace_id ?? traceKey,
+          asOfLabel: label,
+          asOfTs: cached.as_of_ts ?? tr.as_of_ts ?? null,
+          isClosed: false,
+          loading: false,
+          resolvedEval: mapped,
+        });
+        return;
+      }
+
+      const seq = ++inspectSeqRef.current;
+      setSelectedStrategyId(resolvedSid);
+      setInspectedFocus({
+        selectionKey: selKey,
+        kind: 'trace',
+        strategyId: resolvedSid,
+        order: null,
+        traceItem: tr,
+        traceId: traceKey,
+        asOfLabel: label,
+        asOfTs: tr.as_of_ts ?? null,
+        isClosed: false,
+        loading: true,
+        resolvedEval: overview.evaluations[resolvedSid],
+      });
+
+      try {
+        const res = await fetchBrainTraceDetail({
+          traceId: traceKey,
+          symbol: pair.symbol,
+          strategy: resolvedSid,
+          asOf: tr.as_of_ts ?? null,
+        });
+        traceDetailCacheRef.current.set(cacheKey, res);
+        if (seq !== inspectSeqRef.current) return;
+        const nextSid = res.strategy_id ?? resolvedSid;
+        const mapped =
+          res.found && res.evaluation
+            ? mapSingleStrategyEvaluation(pair, nextSid, res.evaluation)
+            : overview.evaluations[nextSid];
+        setSelectedStrategyId(nextSid);
+        setInspectedFocus({
+          selectionKey: selKey,
+          kind: 'trace',
+          strategyId: nextSid,
+          order: null,
+          traceItem: tr,
+          traceId: res.trace_id ?? traceKey,
+          asOfLabel: label,
+          asOfTs: res.as_of_ts ?? tr.as_of_ts ?? null,
+          isClosed: false,
+          loading: false,
+          resolvedEval: mapped,
+        });
+      } catch {
+        if (seq !== inspectSeqRef.current) return;
+        setInspectedFocus((prev) =>
+          prev && prev.selectionKey === selKey ? { ...prev, loading: false } : prev,
+        );
+      }
+    },
+    [
+      inspectOrder,
+      onClearFocusedOrder,
+      overview.evaluations,
+      pair,
+      pairOrders,
+      selectedStrategyId,
+    ],
+  );
+
+  const resetInspection = useCallback(() => {
+    inspectSeqRef.current += 1;
+    setInspectedFocus(null);
+    onClearFocusedOrder?.();
+  }, [onClearFocusedOrder]);
+
+  // Automatically inspect focusedOrder when jumping from Sổ lệnh & Lịch sử
+  useEffect(() => {
+    if (focusedOrder && focusedOrder.symbol === pair.symbol) {
+      void inspectOrder(focusedOrder, false);
+    }
+    // Intentionally triggers only when focusedOrder identity or active pair changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedOrder, pair.symbol]);
+
+  const activeEvaluation =
+    inspectedFocus?.resolvedEval ?? overview.evaluations[selectedStrategyId];
+
+  const activeSelectionKey = inspectedFocus?.selectionKey ?? null;
+
+  const pinnedExternalChip = useMemo<PinnedExternalChip | null>(() => {
+    if (!inspectedFocus) return null;
+    if (inspectedFocus.kind === 'order' && inspectedFocus.order) {
+      const o = inspectedFocus.order;
+      const inActiveStrip = pairActiveOrders.some((a) => a.id === o.id);
+      if (inActiveStrip) return null; // Active orders appear directly in Row 1 or overflow
+      const { value } = resolveOrderLiveR(o);
+      const rTxt =
+        value !== null ? ` (${value > 0 ? '+' : ''}${value.toFixed(2)}R)` : '';
+      const isClosed =
+        pairClosedOrders.some((c) => c.id === o.id) || inspectedFocus.isClosed;
+      const prefix = isClosed
+        ? 'Đã đóng'
+        : o.environment === 'shadow'
+          ? 'Shadow'
+          : (o.environment ?? 'ORDER').toUpperCase();
+      return {
+        key: o.id,
+        label: `${prefix} #${o.ticket ?? o.id.slice(0, 6)} · ${shortStrategyName(o.strategy)}${rTxt}`,
+        tone:
+          value === null ? 'info' : value >= 0 ? 'ok' : 'err',
+      };
+    }
     return {
-      ...activeEvaluation,
-      side:
-        pinnedOrder.side === 'long' || pinnedOrder.side === 'short'
-          ? pinnedOrder.side
-          : activeEvaluation.side,
-      entry: pinnedOrder.entry ?? activeEvaluation.entry,
-      stop: pinnedOrder.stop ?? activeEvaluation.stop,
-      target: pinnedOrder.target ?? activeEvaluation.target,
+      key: inspectedFocus.selectionKey,
+      label: inspectedFocus.asOfLabel,
+      tone: 'warn',
     };
-  }, [activeEvaluation, pinnedOrder]);
+  }, [inspectedFocus, pairActiveOrders, pairClosedOrders]);
+
+  const ghostLines = useMemo<GhostOrderLine[]>(() => {
+    if (!showGhostLines) return [];
+    return pairActiveOrders
+      .filter(
+        (o) =>
+          o.id !== activeSelectionKey &&
+          typeof o.entry === 'number' &&
+          Number.isFinite(o.entry),
+      )
+      .slice(0, 4)
+      .map((o) => {
+        const tag =
+          o.environment === 'shadow'
+            ? `#${(o.ticket ?? o.id).slice(0, 4)}`
+            : `${(o.environment ?? '').toUpperCase()} #${o.ticket ?? ''}`;
+        const sideTxt = o.side ? ` ${o.side.toUpperCase()}` : '';
+        return {
+          id: o.id,
+          price: o.entry as number,
+          side: o.side === 'long' || o.side === 'short' ? o.side : null,
+          label: `Ghost ${tag}${sideTxt} ${formatPairPrice(o.entry, pair.decimals)}`,
+          openedAt: o.opened_at,
+        };
+      });
+  }, [activeSelectionKey, pair.decimals, pairActiveOrders, showGhostLines]);
+
+  const activeTraceHighlight = useMemo(() => {
+    if (inspectedFocus?.traceId) return inspectedFocus.traceId;
+    return activeEvaluation.traces?.[0]?.trace_id ?? activeEvaluation.traces?.[0]?.evaluation_id ?? null;
+  }, [activeEvaluation.traces, inspectedFocus?.traceId]);
 
   const activeTick = liveTick && liveTick.symbol === pair.symbol ? liveTick : null;
   const activeOhlc = liveBar ?? (candles.length > 0 ? candles[candles.length - 1] : null);
@@ -398,23 +750,6 @@ export function ChartWorkspacePage({
     if (isStale) return 'stale';
     return 'normal';
   }, [forcedState, loading, apiError, candles.length, isStale]);
-  const pinnedLiveR = useMemo(() => {
-    if (!pinnedOrder) return null;
-    if (typeof pinnedOrder.r_multiple === 'number') return pinnedOrder.r_multiple;
-    if (
-      typeof displayPrice !== 'number' ||
-      typeof pinnedOrder.entry !== 'number' ||
-      typeof pinnedOrder.stop !== 'number' ||
-      !pinnedOrder.side
-    ) {
-      return pinnedOrder.floating_r ?? null;
-    }
-    const dist = Math.abs(pinnedOrder.entry - pinnedOrder.stop);
-    if (dist <= 0) return pinnedOrder.floating_r ?? null;
-    const sign = pinnedOrder.side === 'long' ? 1 : -1;
-    const costR = typeof pinnedOrder.cost_to_risk_r === 'number' ? pinnedOrder.cost_to_risk_r : 0;
-    return Number(((sign * (displayPrice - pinnedOrder.entry)) / dist - costR).toFixed(2));
-  }, [displayPrice, pinnedOrder]);
   const shellCap = accountCapitals?.[walletEnvKey];
   const expectedApiEnv = isFutures
     ? 'paper'
@@ -676,42 +1011,6 @@ export function ChartWorkspacePage({
           </div>
         </div>
 
-        {pinnedOrder && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-3 py-2 text-xs text-[var(--env-shadow-fg)]">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <strong>
-                Đang ghim lệnh {(pinnedOrder.environment ?? '').toUpperCase()} #{pinnedOrder.ticket ?? pinnedOrder.id}
-              </strong>
-              <span className="font-mono">
-                {pinnedOrder.strategy ?? '—'} · {(pinnedOrder.side ?? '—').toUpperCase()}
-              </span>
-              <span className="font-mono tabular-nums">
-                Entry {formatPairPrice(pinnedOrder.entry, pair.decimals)} · SL{' '}
-                {formatPairPrice(pinnedOrder.stop, pair.decimals)} · TP{' '}
-                {formatPairPrice(pinnedOrder.target, pair.decimals)}
-              </span>
-              {pinnedLiveR !== null && (
-                <span className="font-mono font-semibold tabular-nums">
-                  · Hiện tại:{' '}
-                  {pinnedOrder.r_multiple !== null ? '' : 'Tạm '}
-                  {pinnedLiveR > 0 ? '+' : ''}
-                  {pinnedLiveR.toFixed(2)}R
-                </span>
-              )}
-            </div>
-            {onClearFocusedOrder && (
-              <button
-                type="button"
-                onClick={onClearFocusedOrder}
-                className="inline-flex items-center gap-1 rounded border border-border-base bg-surface-1 px-2 py-0.5 text-[11px] font-semibold text-text-primary hover:bg-surface-2"
-              >
-                <X size={12} aria-hidden="true" />
-                <span>Bỏ ghim</span>
-              </button>
-            )}
-          </div>
-        )}
-
         {/* Diagnostic / API States */}
         {effectiveUiState === 'stale' && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-bg px-3 py-2 text-xs text-[var(--warn-text)]">
@@ -805,14 +1104,43 @@ export function ChartWorkspacePage({
               pair={pair}
               timeframe={timeframe}
               candles={candles}
-              evaluation={chartEvaluation}
+              evaluation={activeEvaluation}
               overlays={overlays}
+              ghostLines={ghostLines}
+              focusTimestamp={inspectedFocus?.asOfTs ?? null}
+              focusMarkerLabel={
+                inspectedFocus
+                  ? inspectedFocus.order?.environment === 'shadow'
+                    ? `SHADOW ${formatShortUtcTime(inspectedFocus.asOfTs)}`
+                    : inspectedFocus.order
+                      ? `${(inspectedFocus.order.environment ?? '').toUpperCase()} #${inspectedFocus.order.ticket ?? ''}`
+                      : `TRACE ${formatShortUtcTime(inspectedFocus.asOfTs)}`
+                  : null
+              }
               expanded={chartExpanded}
               hasMore={hasMoreCandles}
               loadingMore={loadingMoreCandles}
               liveTick={activeTick}
               onLiveBarUpdate={setLiveBar}
               onLoadMore={() => void loadOlderCandles()}
+            />
+            <OrderQuickSwitcherBar
+              pair={pair}
+              latestClosedUtcIso={countdown.lastClosedUtcIso}
+              orders={pairOrders}
+              totalPairOrdersCount={pairOrdersTotal}
+              activeSelectionKey={activeSelectionKey}
+              pinnedExternalChip={pinnedExternalChip}
+              showGhostLines={showGhostLines}
+              onToggleGhostLines={setShowGhostLines}
+              onSelectLatest={resetInspection}
+              onSelectOrder={(order) => void inspectOrder(order, true)}
+              onClearPinned={resetInspection}
+              onOpenAllPairOrders={
+                onNavigateOrdersForSymbol
+                  ? () => onNavigateOrdersForSymbol(pair.symbol)
+                  : undefined
+              }
             />
             {activeEvaluation.execution && (
               <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
@@ -868,7 +1196,27 @@ export function ChartWorkspacePage({
         selectedStrategyId={selectedStrategyId}
         timeframe={timeframe}
         countdown={countdown}
-        onSelectStrategy={setSelectedStrategyId}
+        evaluationOverride={inspectedFocus ? activeEvaluation : null}
+        inspectionNotice={
+          inspectedFocus
+            ? {
+                label: `Đang xem ${inspectedFocus.asOfLabel}`,
+                isClosed: inspectedFocus.isClosed,
+                loading: inspectedFocus.loading,
+              }
+            : null
+        }
+        activeTraceId={activeTraceHighlight}
+        onSelectStrategy={(sid) => {
+          if (inspectedFocus) {
+            inspectSeqRef.current += 1;
+            setInspectedFocus(null);
+            onClearFocusedOrder?.();
+          }
+          setSelectedStrategyId(sid);
+        }}
+        onSelectTrace={(tr) => void inspectTrace(tr)}
+        onResetInspection={resetInspection}
         onNavigateBrainOverview={onNavigateBrainOverview}
       />
 
@@ -885,7 +1233,7 @@ export function ChartWorkspacePage({
       <ManualOrderDrawer
         open={orderDrawerOpen}
         pair={pair}
-        evaluation={activeEvaluation}
+        evaluation={overview.evaluations[selectedStrategyId]}
         currentPrice={displayPrice}
         haltedAll={haltedAll}
         apiConnected={apiConnected}

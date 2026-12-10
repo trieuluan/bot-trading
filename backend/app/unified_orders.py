@@ -162,6 +162,11 @@ def orders():
         mexc_by_trade_id = {
             str(rp.broker_order_id): rp for rp in runner_rows if rp.venue == "mexc" and rp.broker_order_id
         }
+        exness_by_pid = {
+            (rp.account, str(rp.broker_order_id)): rp
+            for rp in runner_rows
+            if rp.venue == "exness" and rp.broker_order_id
+        }
         rows = []
         order_key_by_row_id = {}
         for trade in futures:
@@ -189,6 +194,7 @@ def orders():
                     "closed_at": trade.exit_time,
                     "reason": trade.exit_reason,
                 },
+                extra={"trace_id": rp.trace_id if rp else None},
             )
             rows.append(row)
             if rp and rp.order_id:
@@ -269,6 +275,7 @@ def orders():
                         "floating_r": floating_r,
                         "cost_to_risk_r": cost_to_risk_r,
                         "is_shadow_tracking": is_open_shadow,
+                        "trace_id": trace.id,
                     },
                 )
             )
@@ -306,31 +313,34 @@ def orders():
                         continue
                     pid = str(position["position_id"])
                     seen_exness_pids.add((account, pid))
-                    rows.append(
-                        normalized(
-                            "forex_broker",
-                            (account, pid),
-                            {
-                                "ticket": pid,
-                                "symbol": symbol,
-                                "market": "forex",
-                                "environment": environment,
-                                "side": {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side")),
-                                "status": position.get("status"),
-                                "strategy": position.get("strategy"),
-                                "entry": position.get("open_price"),
-                                "exit": position.get("close_price"),
-                                "stop": position.get("stop"),
-                                "target": position.get("target"),
-                                "size": position.get("volume"),
-                                # Keep live read-only with net_pnl=None; demo uses deal-verified net PnL.
-                                "net_pnl": position.get("pnl") if environment == "demo" and position.get("status") == "closed" else None,
-                                "opened_at": position.get("open_time"),
-                                "closed_at": position.get("close_time"),
-                                "reason": position.get("close_reason"),
-                            },
-                        )
+                    rp_fx = exness_by_pid.get((account, pid))
+                    row = normalized(
+                        "forex_broker",
+                        (account, pid),
+                        {
+                            "ticket": pid,
+                            "symbol": symbol,
+                            "market": "forex",
+                            "environment": environment,
+                            "side": {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side")),
+                            "status": position.get("status"),
+                            "strategy": position.get("strategy") or (rp_fx.strategy if rp_fx else None),
+                            "entry": position.get("open_price"),
+                            "exit": position.get("close_price"),
+                            "stop": position.get("stop"),
+                            "target": position.get("target"),
+                            "size": position.get("volume"),
+                            # Keep live read-only with net_pnl=None; demo uses deal-verified net PnL.
+                            "net_pnl": position.get("pnl") if environment == "demo" and position.get("status") == "closed" else None,
+                            "opened_at": position.get("open_time"),
+                            "closed_at": position.get("close_time"),
+                            "reason": position.get("close_reason"),
+                        },
+                        extra={"trace_id": rp_fx.trace_id if rp_fx else None},
                     )
+                    rows.append(row)
+                    if rp_fx and rp_fx.order_id:
+                        order_key_by_row_id[rp_fx.order_id] = row["id"]
 
         for rp in runner_rows:
             if rp.venue != "exness":
@@ -359,6 +369,7 @@ def orders():
                     "closed_at": rp.closed_at,
                     "reason": rp.status,
                 },
+                extra={"trace_id": rp.trace_id},
             )
             rows.append(row)
             if rp.order_id:
@@ -375,7 +386,7 @@ def orders():
             traces = session.scalars(select(EvaluationTrace).where(EvaluationTrace.order_id.in_(lookup_ids))).all()
             for trace in traces:
                 target_id = trace.order_id if trace.order_id in closed else order_key_by_row_id.get(trace.order_id)
-                if not target_id:
+                if not target_id or target_id not in closed:
                     continue
                 label = trace.label or {}
                 row = closed[target_id]

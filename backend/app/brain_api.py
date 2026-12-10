@@ -3,6 +3,7 @@
 import math
 import time
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
 from fastapi import APIRouter
 from sqlalchemy import case, select
@@ -234,6 +235,141 @@ def _format_execution_badge(ev: dict, pos: RunnerPosition | None) -> str | None:
     return None
 
 
+def _serialize_strategy_eval(
+    *,
+    sid: str,
+    rows: list[EvaluationTrace],
+    act_pos: RunnerPosition | None,
+    market: str,
+    symbol: str,
+    market_info: dict,
+    registry: dict,
+) -> dict:
+    unit = symbol.split("_")[0] if market == "futures" else "lot"
+    mod = registry.get(sid)
+    version = f"v{mod.version}" if mod else "v1.0.0"
+    cfg_hash = strategies.config_hash(STRATEGY_DEFAULTS[sid])[:12]
+    tf = STRATEGY_TIMEFRAMES[sid]
+    if not rows:
+        return {
+            "strategy_id": sid,
+            "timeframe": tf,
+            "state": "unavailable",
+            "side": None,
+            "entry": None,
+            "stop": None,
+            "target": None,
+            "size": None,
+            "size_unit": unit,
+            "checklist": [],
+            "would_block": [],
+            "features": {},
+            "blocked_reason": "Chưa có evaluation_trace từ runner",
+            "summary": "Chưa có bản ghi evaluation_trace từ runner H4/D1",
+            "traces": [],
+            "execution": _execution_view(act_pos, {}),
+            "baseline_2r_outcome": None,
+        }
+    latest = rows[0]
+    snap = latest.snapshot or {}
+    state = snap.get("state") or "unavailable"
+    planned = snap.get("planned") or {}
+    side = snap.get("side") or planned.get("side")
+    entry = (
+        float(act_pos.entry)
+        if act_pos is not None
+        else snap.get("entry")
+        if snap.get("entry") is not None
+        else planned.get("entry")
+    )
+    stop = (
+        float(act_pos.stop)
+        if act_pos is not None
+        else snap.get("stop")
+        if snap.get("stop") is not None
+        else planned.get("stop")
+    )
+    target = (
+        float(act_pos.target)
+        if act_pos is not None and act_pos.target is not None
+        else snap.get("target")
+        if snap.get("target") is not None
+        else planned.get("target")
+    )
+    would_block = list(snap.get("would_block") or [])
+    feats = _unwrap_features(snap.get("features"))
+    checklist = [
+        {
+            "id": blk.get("id", "check"),
+            "passed": blk.get("passed"),
+            "observed": str(blk.get("observed", "—")),
+            "expected": str(blk.get("expected", "—")),
+            "observed_raw": blk.get("observed"),
+            "expected_raw": blk.get("expected"),
+            "not_applicable": bool(act_pos is None and blk.get("id") in ("channel_exit", "sma_exit")),
+            "reason": str(blk.get("reason", "—")),
+            "as_of": _iso_utc(blk.get("as_of") or latest.as_of),
+        }
+        for blk in (snap.get("checklist") or [])
+    ]
+    raw_sz = float(act_pos.size) if act_pos is not None else snap.get("size")
+    if isinstance(raw_sz, (int, float)) and not isinstance(raw_sz, bool) and raw_sz > 0:
+        if market == "forex":
+            cs = float(market_info.get("contract_size") or (100.0 if symbol == "XAUUSD" else 100_000.0))
+            display_size = round(float(raw_sz) / cs, 4)
+        else:
+            display_size = round(float(raw_sz), 4)
+    else:
+        display_size = None
+    blocked_reason = snap.get("blocked_reason")
+    exec_view = _execution_view(act_pos, snap)
+    if act_pos is not None and act_pos.status == "staging" and exec_view:
+        summary = f"Canh vào ({exec_view.get('bars_waited', 0)}/{exec_view.get('max_wait_bars', 6)}) · Cản/TP {target or 'null'}"
+    elif state == "ready":
+        summary = f"{side.upper()} Entry {entry} · SL {stop}" if side and entry is not None else "READY"
+    elif state == "blocked":
+        summary = f"Bị chặn: {blocked_reason or ', '.join(would_block) or 'risk gate'}"
+    elif state == "no_signal":
+        summary = f"Nến {_iso_utc(latest.as_of)}: chưa có điểm vào ({len(checklist)} checks)"
+    else:
+        summary = blocked_reason or f"Trạng thái {state}"
+
+    return {
+        "strategy_id": sid,
+        "timeframe": tf,
+        "state": state,
+        "side": side,
+        "entry": entry,
+        "stop": stop,
+        "target": target,
+        "size": display_size,
+        "size_unit": unit,
+        "checklist": checklist,
+        "would_block": would_block,
+        "features": feats,
+        "blocked_reason": blocked_reason,
+        "summary": summary,
+        "execution": exec_view,
+        "baseline_2r_outcome": snap.get("baseline_2r_outcome") if isinstance(snap, dict) else None,
+        "traces": [
+            {
+                "evaluation_id": tr.id[:12],
+                "trace_id": tr.id,
+                "as_of": _iso_utc(tr.as_of),
+                "as_of_ts": tr.as_of,
+                "strategy": tr.strategy or sid,
+                "strategy_version": tr.strategy_version or version,
+                "config_hash": (tr.config_hash or cfg_hash)[:12],
+                "state": (tr.snapshot or {}).get("state", "unavailable"),
+                "blocked_reason": (tr.snapshot or {}).get("blocked_reason"),
+                "order_id": tr.order_id,
+                "would_block": list((tr.snapshot or {}).get("would_block") or []),
+            }
+            for tr in rows[:5]
+        ],
+    }
+
+
 def _build_pair_entry(
     *,
     symbol: str,
@@ -248,132 +384,17 @@ def _build_pair_entry(
     registry: dict,
 ) -> dict:
     evaluations = {}
-    unit = symbol.split("_")[0] if market == "futures" else "lot"
     pos_by_strat = {p.strategy: p for p in active_positions}
     for sid in STRATEGY_IDS:
-        mod = registry.get(sid)
-        version = f"v{mod.version}" if mod else "v1.0.0"
-        cfg_hash = strategies.config_hash(STRATEGY_DEFAULTS[sid])[:12]
-        rows = traces_by_strat.get(sid, [])
-        tf = STRATEGY_TIMEFRAMES[sid]
-        act_pos = pos_by_strat.get(sid)
-        if not rows:
-            evaluations[sid] = {
-                "strategy_id": sid,
-                "timeframe": tf,
-                "state": "unavailable",
-                "side": None,
-                "entry": None,
-                "stop": None,
-                "target": None,
-                "size": None,
-                "size_unit": unit,
-                "checklist": [],
-                "would_block": [],
-                "features": {},
-                "blocked_reason": "Chưa có evaluation_trace từ runner",
-                "summary": "Chưa có bản ghi evaluation_trace từ runner H4/D1",
-                "traces": [],
-                "execution": _execution_view(act_pos, {}),
-                "baseline_2r_outcome": None,
-            }
-            continue
-        latest = rows[0]
-        snap = latest.snapshot or {}
-        state = snap.get("state") or "unavailable"
-        planned = snap.get("planned") or {}
-        side = snap.get("side") or planned.get("side")
-        entry = (
-            float(act_pos.entry)
-            if act_pos is not None
-            else snap.get("entry")
-            if snap.get("entry") is not None
-            else planned.get("entry")
+        evaluations[sid] = _serialize_strategy_eval(
+            sid=sid,
+            rows=traces_by_strat.get(sid, []),
+            act_pos=pos_by_strat.get(sid),
+            market=market,
+            symbol=symbol,
+            market_info=market_info,
+            registry=registry,
         )
-        stop = (
-            float(act_pos.stop)
-            if act_pos is not None
-            else snap.get("stop")
-            if snap.get("stop") is not None
-            else planned.get("stop")
-        )
-        target = (
-            float(act_pos.target)
-            if act_pos is not None and act_pos.target is not None
-            else snap.get("target")
-            if snap.get("target") is not None
-            else planned.get("target")
-        )
-        would_block = list(snap.get("would_block") or [])
-        feats = _unwrap_features(snap.get("features"))
-        checklist = [
-            {
-                "id": blk.get("id", "check"),
-                "passed": blk.get("passed"),
-                "observed": str(blk.get("observed", "—")),
-                "expected": str(blk.get("expected", "—")),
-                "observed_raw": blk.get("observed"),
-                "expected_raw": blk.get("expected"),
-                "not_applicable": bool(act_pos is None and blk.get("id") in ("channel_exit", "sma_exit")),
-                "reason": str(blk.get("reason", "—")),
-                "as_of": _iso_utc(blk.get("as_of") or latest.as_of),
-            }
-            for blk in (snap.get("checklist") or [])
-        ]
-        raw_sz = float(act_pos.size) if act_pos is not None else snap.get("size")
-        if isinstance(raw_sz, (int, float)) and not isinstance(raw_sz, bool) and raw_sz > 0:
-            if market == "forex":
-                cs = float(market_info.get("contract_size") or (100.0 if symbol == "XAUUSD" else 100_000.0))
-                display_size = round(float(raw_sz) / cs, 4)
-            else:
-                display_size = round(float(raw_sz), 4)
-        else:
-            display_size = None
-        blocked_reason = snap.get("blocked_reason")
-        exec_view = _execution_view(act_pos, snap)
-        if act_pos is not None and act_pos.status == "staging" and exec_view:
-            summary = f"Canh vào ({exec_view.get('bars_waited', 0)}/{exec_view.get('max_wait_bars', 6)}) · Cản/TP {target or 'null'}"
-        elif state == "ready":
-            summary = f"{side.upper()} Entry {entry} · SL {stop}" if side and entry is not None else "READY"
-        elif state == "blocked":
-            summary = f"Bị chặn: {blocked_reason or ', '.join(would_block) or 'risk gate'}"
-        elif state == "no_signal":
-            summary = f"Nến {_iso_utc(latest.as_of)}: chưa có điểm vào ({len(checklist)} checks)"
-        else:
-            summary = blocked_reason or f"Trạng thái {state}"
-
-        evaluations[sid] = {
-            "strategy_id": sid,
-            "timeframe": tf,
-            "state": state,
-            "side": side,
-            "entry": entry,
-            "stop": stop,
-            "target": target,
-            "size": display_size,
-            "size_unit": unit,
-            "checklist": checklist,
-            "would_block": would_block,
-            "features": feats,
-            "blocked_reason": blocked_reason,
-            "summary": summary,
-            "execution": exec_view,
-            "baseline_2r_outcome": snap.get("baseline_2r_outcome") if isinstance(snap, dict) else None,
-            "traces": [
-                {
-                    "evaluation_id": tr.id[:12],
-                    "as_of": _iso_utc(tr.as_of),
-                    "strategy": tr.strategy or sid,
-                    "strategy_version": tr.strategy_version or version,
-                    "config_hash": (tr.config_hash or cfg_hash)[:12],
-                    "state": (tr.snapshot or {}).get("state", "unavailable"),
-                    "blocked_reason": (tr.snapshot or {}).get("blocked_reason"),
-                    "order_id": tr.order_id,
-                    "would_block": list((tr.snapshot or {}).get("would_block") or []),
-                }
-                for tr in rows[:5]
-            ],
-        }
 
     # Priority: staging/open active position > ready > blocked > no_signal > donchian
     open_strats = set(pos_by_strat)
@@ -594,3 +615,175 @@ def brain_strategies():
             }
         )
     return {"strategies": items}
+
+
+@router.get("/trace")
+def brain_trace_detail(
+    trace_id: str | None = None,
+    order_id: str | None = None,
+    symbol: str | None = None,
+    strategy: str | None = None,
+    as_of: int | None = None,
+):
+    """Resolve full evaluation trace snapshot & position telemetry for a specific ticket or candle."""
+    now = int(time.time())
+    registry = strategies.discover()
+    with Session() as session:
+        target_trace: EvaluationTrace | None = None
+        target_pos: RunnerPosition | None = None
+
+        if order_id:
+            parts = [unquote(p) for p in order_id.split(":")]
+            source = parts[0] if parts else ""
+            if source == "brain_shadow" and len(parts) >= 2:
+                target_trace = session.get(EvaluationTrace, parts[1])
+            elif source == "forex_demo_runner" and len(parts) >= 2:
+                target_pos = session.get(RunnerPosition, parts[1])
+            elif source == "futures_paper" and len(parts) >= 2:
+                target_pos = session.scalar(
+                    select(RunnerPosition)
+                    .where(
+                        RunnerPosition.venue == "mexc",
+                        RunnerPosition.broker_order_id == parts[1],
+                    )
+                    .limit(1)
+                )
+            elif source == "forex_broker" and len(parts) >= 3:
+                target_pos = session.scalar(
+                    select(RunnerPosition)
+                    .where(
+                        RunnerPosition.venue == "exness",
+                        RunnerPosition.account == parts[1],
+                        RunnerPosition.broker_order_id == parts[2],
+                    )
+                    .limit(1)
+                )
+
+            if target_pos is not None and target_trace is None:
+                if target_pos.trace_id:
+                    target_trace = session.get(EvaluationTrace, target_pos.trace_id)
+                if target_trace is None and target_pos.order_id:
+                    target_trace = session.scalar(
+                        select(EvaluationTrace)
+                        .where(EvaluationTrace.order_id == target_pos.order_id)
+                        .order_by(EvaluationTrace.as_of.desc())
+                        .limit(1)
+                    )
+            if target_trace is None:
+                target_trace = session.scalar(
+                    select(EvaluationTrace)
+                    .where(EvaluationTrace.order_id == order_id)
+                    .order_by(EvaluationTrace.as_of.desc())
+                    .limit(1)
+                )
+
+        if target_trace is None and trace_id:
+            clean_tid = trace_id.strip()
+            target_trace = session.get(EvaluationTrace, clean_tid)
+            if target_trace is None and 4 <= len(clean_tid) < 36:
+                target_trace = session.scalar(
+                    select(EvaluationTrace)
+                    .where(EvaluationTrace.id.startswith(clean_tid, autoescape=True))
+                    .order_by(EvaluationTrace.as_of.desc())
+                    .limit(1)
+                )
+            if target_trace is not None and target_pos is None:
+                target_pos = session.scalar(
+                    select(RunnerPosition).where(RunnerPosition.trace_id == target_trace.id).limit(1)
+                )
+
+        if target_trace is None and symbol and strategy in STRATEGY_IDS:
+            stmt = select(EvaluationTrace).where(
+                EvaluationTrace.symbol == symbol,
+                EvaluationTrace.strategy == strategy,
+            )
+            if as_of is not None:
+                candidates = session.scalars(
+                    stmt.where(
+                        EvaluationTrace.as_of >= as_of - 86400,
+                        EvaluationTrace.as_of <= as_of + 14400,
+                    )
+                    .order_by(EvaluationTrace.as_of.desc())
+                    .limit(20)
+                ).all()
+                if candidates:
+                    target_trace = min(candidates, key=lambda tr: abs((tr.as_of or 0) - as_of))
+            else:
+                target_trace = session.scalar(stmt.order_by(EvaluationTrace.as_of.desc()).limit(1))
+
+        if target_trace is None and target_pos is None:
+            return {"found": False, "trace_id": trace_id, "order_id": order_id, "evaluation": None}
+
+        sym = target_trace.symbol if target_trace is not None else target_pos.symbol
+        raw_sid = target_trace.strategy if target_trace is not None else target_pos.strategy
+        sid = raw_sid if raw_sid in STRATEGY_IDS else "donchian_ts_momentum"
+        market = "futures" if sym in FUTURES_SYMBOLS else "forex"
+        market_info = (
+            _mexc_market_info(session, sym, now)
+            if market == "futures"
+            else _exness_market_info(session, sym, now)
+        )
+
+        # Never let an open position overwrite a pure shadow trace or an unrelated historical trace.
+        pos_for_eval = (
+            target_pos
+            if (
+                target_pos is not None
+                and target_pos.status in ("staging", "pending", "open", "closing")
+                and (
+                    target_trace is None
+                    or target_trace.order_id is not None
+                    or target_pos.trace_id == target_trace.id
+                )
+            )
+            else None
+        )
+
+        recent = session.scalars(
+            select(EvaluationTrace)
+            .where(EvaluationTrace.symbol == sym, EvaluationTrace.strategy == sid)
+            .order_by(EvaluationTrace.as_of.desc())
+            .limit(8)
+        ).all()
+        rows = (
+            [target_trace] + [r for r in recent if r.id != target_trace.id][:4]
+            if target_trace is not None
+            else []
+        )
+
+        ev = _serialize_strategy_eval(
+            sid=sid,
+            rows=rows,
+            act_pos=pos_for_eval,
+            market=market,
+            symbol=sym,
+            market_info=market_info,
+            registry=registry,
+        )
+        if not rows and target_pos is not None:
+            ev["side"] = target_pos.side
+            ev["entry"] = float(target_pos.entry)
+            ev["stop"] = float(target_pos.stop)
+            ev["target"] = float(target_pos.target) if target_pos.target is not None else None
+            ev["state"] = "ready"
+            ev["summary"] = f"{str(target_pos.side).upper()} Entry {target_pos.entry} · SL {target_pos.stop}"
+
+        ref_ts = target_trace.as_of if target_trace is not None else target_pos.opened_at
+        return {
+            "found": True,
+            "trace_id": target_trace.id if target_trace is not None else None,
+            "evaluation_id": target_trace.id[:12] if target_trace is not None else target_pos.id[:12],
+            "symbol": sym,
+            "market": market,
+            "strategy_id": sid,
+            "as_of": _iso_utc(ref_ts),
+            "as_of_ts": ref_ts,
+            "mode": (
+                target_trace.mode
+                if target_trace is not None
+                else ("paper" if market == "futures" else "demo")
+            ),
+            "order_id": (target_trace.order_id if target_trace is not None else target_pos.order_id),
+            "label": target_trace.label if target_trace is not None else None,
+            "evaluation": ev,
+        }

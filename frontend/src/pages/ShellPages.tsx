@@ -123,6 +123,7 @@ export function ShellPageContent({
   const pair = findPair(symbol);
   const meta = PAGE_TITLES[page];
   const [focusedOrder, setFocusedOrder] = useState<UnifiedOrderRow | null>(null);
+  const [ordersSymbolQuery, setOrdersSymbolQuery] = useState<string | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
   const [demoLoading, setDemoLoading] = useState(false);
   const [demoError, setDemoError] = useState<string | null>(null);
@@ -175,6 +176,10 @@ export function ShellPageContent({
           onSelectPair(nextPair);
         }}
         onNavigateBrainOverview={() => onNavigate('brain')}
+        onNavigateOrdersForSymbol={(sym) => {
+          setOrdersSymbolQuery(sym);
+          onNavigate('orders');
+        }}
       />
     );
   }
@@ -193,6 +198,8 @@ export function ShellPageContent({
     return (
       <OrdersPage
         envFilter={envFilter}
+        initialQuery={ordersSymbolQuery}
+        onConsumeInitialQuery={() => setOrdersSymbolQuery(null)}
         onOpenOrderOnChart={handleOpenOrderOnChart}
       />
     );

@@ -838,6 +838,45 @@ export async function fetchBrainOverview(): Promise<{
   return res.json();
 }
 
+export interface BrainTraceDetailResponse {
+  found: boolean;
+  trace_id: string | null;
+  evaluation_id?: string | null;
+  symbol?: string;
+  market?: string;
+  strategy_id?: import('../types/brain').StrategyId;
+  as_of?: string;
+  as_of_ts?: number | null;
+  mode?: string | null;
+  order_id?: string | null;
+  label?: Record<string, unknown> | null;
+  evaluation: import('./brain-data').RawApiStrategyEval | null;
+}
+
+export async function fetchBrainTraceDetail(params: {
+  traceId?: string | null;
+  orderId?: string | null;
+  symbol?: string;
+  strategy?: string | null;
+  asOf?: number | null;
+}): Promise<BrainTraceDetailResponse> {
+  const query = new URLSearchParams();
+  if (params.traceId) query.set('trace_id', params.traceId);
+  if (params.orderId) query.set('order_id', params.orderId);
+  if (params.symbol) query.set('symbol', params.symbol);
+  if (params.strategy) query.set('strategy', params.strategy);
+  if (typeof params.asOf === 'number' && Number.isFinite(params.asOf)) {
+    query.set('as_of', String(Math.floor(params.asOf)));
+  }
+  const res = await fetch(`/api/brain/trace?${query}`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được chi tiết trace (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function fetchBrainStrategies(): Promise<{
   strategies: BrainStrategyApiItem[];
 }> {

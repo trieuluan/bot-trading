@@ -19,7 +19,7 @@ import {
 } from 'lightweight-charts';
 import type { Candle } from '../../types/trading';
 import type { UnifiedPair } from '../../lib/shell-config';
-import type { ChartTimeframe, StrategyEvaluation } from '../../types/brain';
+import type { ChartTimeframe, GhostOrderLine, StrategyEvaluation } from '../../types/brain';
 import type { LiveChartTick, LiveFormingCandle } from '../../lib/c7-api';
 import { formatPairPrice } from '../../lib/brain-data';
 
@@ -37,6 +37,9 @@ interface WorkspaceChartCanvasProps {
   candles: Candle[];
   evaluation: StrategyEvaluation;
   overlays: ChartOverlayToggles;
+  ghostLines?: GhostOrderLine[];
+  focusTimestamp?: number | null;
+  focusMarkerLabel?: string | null;
   heightClass?: string;
   expanded?: boolean;
   hasMore?: boolean;
@@ -95,6 +98,9 @@ export function WorkspaceChartCanvas({
   candles,
   evaluation,
   overlays,
+  ghostLines = [],
+  focusTimestamp = null,
+  focusMarkerLabel = null,
   heightClass,
   expanded = false,
   hasMore = false,
@@ -319,6 +325,26 @@ export function WorkspaceChartCanvas({
     }
     priceLinesRef.current = [];
 
+    // Draw subtle dotted ENTRY lines for other active orders first (max 4, never cluttering the right Y axis)
+    const isLightTheme = document.documentElement.getAttribute('data-theme') === 'light';
+    const ghostColor = isLightTheme ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.40)';
+    const boundedGhosts = ghostLines.slice(0, 4);
+    if (overlays.entryZone && boundedGhosts.length > 0) {
+      for (const g of boundedGhosts) {
+        if (!Number.isFinite(g.price)) continue;
+        priceLinesRef.current.push(
+          candleSeries.createPriceLine({
+            price: g.price,
+            color: ghostColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: false,
+            title: g.label,
+          }),
+        );
+      }
+    }
+
     if (overlays.entryZone && evaluation.entry !== null) {
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
@@ -420,16 +446,67 @@ export function WorkspaceChartCanvas({
       );
     }
 
-    if (overlays.botSignals && evaluation.state === 'ready' && candles.length > 0 && evaluation.side) {
-      const last = candles[candles.length - 1];
-      const signalMarker: SeriesMarker<Time> = {
-        time: last.time as UTCTimestamp,
-        position: evaluation.side === 'long' ? 'belowBar' : 'aboveBar',
-        color: evaluation.side === 'long' ? palette.up : palette.down,
-        shape: evaluation.side === 'long' ? 'arrowUp' : 'arrowDown',
-        text: evaluation.side === 'long' ? 'LONG' : 'SHORT',
+    if (overlays.botSignals && formattedCandles.length > 0) {
+      const stepSec =
+        timeframe === 'D1' ? 86400 : timeframe === 'H4' ? 14400 : timeframe === 'H1' ? 3600 : 900;
+      const firstTime = formattedCandles[0].time as number;
+      const snapToCandleTime = (ts: number | null | undefined): UTCTimestamp | null => {
+        if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null;
+        if (ts < firstTime - stepSec) return null;
+        if (ts <= firstTime) return formattedCandles[0].time;
+        for (let i = formattedCandles.length - 1; i >= 0; i -= 1) {
+          if ((formattedCandles[i].time as number) <= ts) {
+            return formattedCandles[i].time;
+          }
+        }
+        return formattedCandles[0].time;
       };
-      markers.setMarkers([signalMarker]);
+
+      const nextMarkers: SeriesMarker<Time>[] = [];
+      for (const g of boundedGhosts) {
+        const gTime = snapToCandleTime(g.openedAt);
+        if (!gTime) continue;
+        nextMarkers.push({
+          time: gTime,
+          position: g.side === 'long' ? 'belowBar' : 'aboveBar',
+          color: isLightTheme ? '#64748b' : '#94a3b8',
+          shape: 'circle',
+          text: '',
+        });
+      }
+
+      const focusTime = snapToCandleTime(focusTimestamp);
+      if (focusTime) {
+        nextMarkers.push({
+          time: focusTime,
+          position: evaluation.side === 'long' ? 'belowBar' : 'aboveBar',
+          color:
+            evaluation.side === 'long'
+              ? palette.up
+              : evaluation.side === 'short'
+                ? palette.down
+                : palette.ema50,
+          shape:
+            evaluation.side === 'long'
+              ? 'arrowUp'
+              : evaluation.side === 'short'
+                ? 'arrowDown'
+                : 'circle',
+          text: focusMarkerLabel ?? (evaluation.side ? evaluation.side.toUpperCase() : 'TRACE'),
+        });
+      } else if (evaluation.state === 'ready' && evaluation.side) {
+        const last = formattedCandles[formattedCandles.length - 1];
+        nextMarkers.push({
+          time: last.time,
+          position: evaluation.side === 'long' ? 'belowBar' : 'aboveBar',
+          color: evaluation.side === 'long' ? palette.up : palette.down,
+          shape: evaluation.side === 'long' ? 'arrowUp' : 'arrowDown',
+          text: evaluation.side === 'long' ? 'LONG' : 'SHORT',
+        });
+      }
+
+      nextMarkers.sort((a, b) => (a.time as number) - (b.time as number));
+      markers.setMarkers(nextMarkers);
     } else {
       markers.setMarkers([]);
     }
@@ -501,7 +578,19 @@ export function WorkspaceChartCanvas({
       emaPrefixRef.current = null;
       datasetMetaRef.current = { key: datasetKey, firstTime: null, count: 0 };
     }
-  }, [candles, ema50Data, ema200Data, evaluation, overlays, pair.decimals, pair.symbol, timeframe]);
+  }, [
+    candles,
+    ema50Data,
+    ema200Data,
+    evaluation,
+    focusMarkerLabel,
+    focusTimestamp,
+    ghostLines,
+    overlays,
+    pair.decimals,
+    pair.symbol,
+    timeframe,
+  ]);
 
   // Incrementally update live forming candlestick without re-setting full series
   useEffect(() => {
