@@ -3,8 +3,20 @@ import { useEffect, useMemo, useState } from 'react';
 import { EnvironmentBadge } from '../shell/EnvironmentBadge';
 import { openPaperOrder } from '../../lib/api';
 import { formatPairPrice } from '../../lib/brain-data';
+import { formatAccountMoney } from '../../lib/c7-api';
 import type { StrategyEvaluation } from '../../types/brain';
 import type { UnifiedPair } from '../../lib/shell-config';
+
+export interface DrawerAccountCapital {
+  venueLabel: string;
+  envBadge: 'paper' | 'demo' | 'live' | 'shadow';
+  envLabel: string;
+  accountId: string | null;
+  currency: string;
+  equity: number | null;
+  balance: number | null;
+  riskPerTradePct: number;
+}
 
 interface ManualOrderDrawerProps {
   open: boolean;
@@ -13,7 +25,7 @@ interface ManualOrderDrawerProps {
   currentPrice: number | null;
   haltedAll: boolean;
   apiConnected: boolean;
-  portfolioEquityUsd: number;
+  accountCapital: DrawerAccountCapital;
   riskUsedPct: number | null;
   riskCapPct: number;
   isStale: boolean;
@@ -27,7 +39,7 @@ export function ManualOrderDrawer({
   currentPrice,
   haltedAll,
   apiConnected,
-  portfolioEquityUsd,
+  accountCapital,
   riskUsedPct,
   riskCapPct,
   isStale,
@@ -80,8 +92,10 @@ export function ManualOrderDrawer({
   const targetNum = targetStr.trim() === '' ? null : Number(targetStr);
 
   const sizing = useMemo(() => {
-    const riskPerTradePct = 0.5;
-    const riskUsd = portfolioEquityUsd * (riskPerTradePct / 100);
+    const riskPerTradePct = accountCapital.riskPerTradePct > 0 ? accountCapital.riskPerTradePct : 0.5;
+    const equity = accountCapital.equity;
+    const hasEquity = typeof equity === 'number' && Number.isFinite(equity) && equity > 0;
+    const riskAmount = hasEquity ? equity * (riskPerTradePct / 100) : null;
     const stopDistance =
       Number.isFinite(entryNum) && Number.isFinite(stopNum)
         ? Math.abs(entryNum - stopNum)
@@ -92,25 +106,27 @@ export function ManualOrderDrawer({
         (side === 'short' && stopNum > entryNum));
 
     const unit = pair.market === 'futures' ? pair.symbol.split('_')[0] : 'lot';
+    const contractSize = pair.symbol === 'XAUUSD' ? 100 : 100000;
     const rawSize =
-      stopValid && entryNum > 0
+      hasEquity && riskAmount !== null && stopValid && entryNum > 0
         ? pair.market === 'futures'
-          ? riskUsd / stopDistance
-          : riskUsd / (stopDistance * 100000)
+          ? riskAmount / stopDistance
+          : riskAmount / (stopDistance * contractSize)
         : null;
     const currentRisk = riskUsedPct ?? 0;
     const projectedRisk = currentRisk + riskPerTradePct;
     const exceedsCap = projectedRisk > riskCapPct;
 
     return {
-      riskUsd,
+      riskPerTradePct,
+      riskAmount,
       stopValid,
       size: rawSize,
       unit,
       projectedRisk,
       exceedsCap,
     };
-  }, [entryNum, stopNum, side, portfolioEquityUsd, pair.market, pair.symbol, riskUsedPct, riskCapPct]);
+  }, [entryNum, stopNum, side, accountCapital.equity, accountCapital.riskPerTradePct, pair.market, pair.symbol, riskUsedPct, riskCapPct]);
 
   const lockReason = useMemo(() => {
     if (haltedAll) {
@@ -119,14 +135,19 @@ export function ManualOrderDrawer({
     if (pair.env === 'shadow') {
       return 'Chế độ SHADOW chỉ ghi evaluation_trace và quan sát, không bao giờ gửi lệnh.';
     }
-    if (pair.env === 'demo') {
-      return 'Exness Demo chưa xác minh đầy đủ cổng quản lý SL (C6 / entry_authorized=false).';
+    if (pair.market === 'forex') {
+      return accountCapital.envBadge === 'live'
+        ? 'Exness Live do bot tự động quản lý — không đặt lệnh thủ công từ drawer.'
+        : 'Exness Demo do bot tự động quản lý — không đặt lệnh thủ công từ drawer.';
     }
     if (isStale) {
       return 'Dữ liệu nến hoặc quote đang stale — hệ thống fail-closed.';
     }
     if (evaluation.state === 'unavailable' || evaluation.state === 'invalid') {
       return `Trạng thái evaluate() là ${evaluation.state.toUpperCase()}: thiếu dữ liệu/warmup hợp lệ.`;
+    }
+    if (accountCapital.equity === null || accountCapital.equity <= 0) {
+      return 'Chưa đồng bộ được vốn thực tế của ví — không tự giả lập khối lượng.';
     }
     if (sizing.exceedsCap) {
       return `Vượt trần rủi ro danh mục ${riskCapPct.toFixed(1)}% (${sizing.projectedRisk.toFixed(1)}%).`;
@@ -135,7 +156,7 @@ export function ManualOrderDrawer({
       return 'API backend chưa kết nối — không thể gửi lệnh Paper thực tế.';
     }
     return null;
-  }, [haltedAll, pair.env, isStale, evaluation.state, sizing.exceedsCap, riskCapPct, sizing.projectedRisk, apiConnected]);
+  }, [haltedAll, pair.env, pair.market, accountCapital.envBadge, accountCapital.equity, isStale, evaluation.state, sizing.exceedsCap, riskCapPct, sizing.projectedRisk, apiConnected]);
 
   if (!open) return null;
 
@@ -186,9 +207,9 @@ export function ManualOrderDrawer({
               Đặt lệnh (Thủ công) · {pair.display}
             </h2>
             <div className="mt-1.5 flex items-center gap-2">
-              <EnvironmentBadge env={pair.env} label={pair.envLabel} />
+              <EnvironmentBadge env={accountCapital.envBadge} label={accountCapital.envLabel} />
               <span className="font-mono text-[11px] text-text-muted">
-                {pair.venue} · H4/D1
+                {accountCapital.venueLabel} · H4/D1
               </span>
             </div>
           </div>
@@ -301,9 +322,28 @@ export function ManualOrderDrawer({
 
           <div className="rounded-lg border border-border-base bg-surface-2 p-3.5 text-xs">
             <div className="flex items-center justify-between py-1">
-              <span className="text-text-muted">Risk / lệnh (0.5% equity)</span>
+              <span className="text-text-muted">Ví áp dụng</span>
+              <span className="font-semibold text-text-primary">
+                {accountCapital.venueLabel}
+                {accountCapital.accountId ? ` (#${accountCapital.accountId})` : ''}
+              </span>
+            </div>
+            <div className="flex items-center justify-between py-1">
+              <span className="text-text-muted">Equity tính khối lượng</span>
+              <span className="font-mono font-bold text-text-primary tabular-nums">
+                {formatAccountMoney(accountCapital.equity, accountCapital.currency, { fallback: 'Chưa đồng bộ' })}
+              </span>
+            </div>
+            <div className="flex items-center justify-between border-b border-border-subtle pb-1.5 pt-0.5">
+              <span className="text-text-muted">Balance chốt</span>
+              <span className="font-mono text-text-secondary tabular-nums">
+                {formatAccountMoney(accountCapital.balance, accountCapital.currency, { fallback: '—' })}
+              </span>
+            </div>
+            <div className="flex items-center justify-between py-1 pt-1.5">
+              <span className="text-text-muted">Risk / lệnh ({sizing.riskPerTradePct.toFixed(1)}% equity)</span>
               <span className="font-mono font-semibold text-text-primary tabular-nums">
-                ${sizing.riskUsd.toFixed(2)}
+                {formatAccountMoney(sizing.riskAmount, accountCapital.currency)}
               </span>
             </div>
             <div className="flex items-center justify-between py-1">
@@ -352,7 +392,7 @@ export function ManualOrderDrawer({
             >
               {submitting
                 ? 'Đang gửi lệnh...'
-                : `Gửi lệnh thủ công ${side.toUpperCase()} (${pair.envLabel})`}
+                : `Gửi lệnh thủ công ${side.toUpperCase()} (${accountCapital.envLabel})`}
             </button>
           </div>
         </form>

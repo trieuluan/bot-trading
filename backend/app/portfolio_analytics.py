@@ -6,17 +6,22 @@ from typing import Literal
 from fastapi import APIRouter
 from sqlalchemy import select
 
+from . import risk_caps
 from .db import (
     EvaluationTrace,
     ExnessDeal,
     ExnessExecutionState,
     PaperTrade,
     PaperWallet,
+    RiskCapEpoch,
     RunnerPosition,
     Session,
 )
+from .exness import ExnessError
 from .exness_execution import execution_account_rows
+from .exness_mode import demo_account_id, live_account_id, live_risk_limits
 from .forex_position_groups import position_groups
+from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
 
 router = APIRouter(prefix="/api", tags=["portfolio", "analytics"])
 Environment = Literal["all", "paper", "shadow", "demo", "live"]
@@ -30,7 +35,14 @@ def number(value):
         return None
 
 
-def metrics(trades, balance=None, baseline=None):
+def metrics(
+    trades,
+    balance=None,
+    baseline=None,
+    *,
+    equity=None,
+    equity_provenance="unavailable_without_fresh_marks",
+):
     pnls = [number(t.get("pnl")) for t in trades]
     rs = [number(t.get("r")) for t in trades]
     fees = [number(t.get("fee")) for t in trades]
@@ -40,14 +52,14 @@ def metrics(trades, balance=None, baseline=None):
     curve = None
     drawdown = None
     if baseline is not None and all(p is not None and t.get("time") is not None for p, t in zip(pnls, trades)):
-        equity = peak = baseline
-        curve = [{"time": None, "equity": equity}]
+        curve_equity = peak = baseline
+        curve = [{"time": None, "equity": curve_equity}]
         drawdown = 0.0
         for trade in sorted(trades, key=lambda t: t["time"]):
-            equity += number(trade["pnl"])
-            peak = max(peak, equity)
-            drawdown = max(drawdown, peak - equity)
-            curve.append({"time": trade["time"], "equity": equity})
+            curve_equity += number(trade["pnl"])
+            peak = max(peak, curve_equity)
+            drawdown = max(drawdown, peak - curve_equity)
+            curve.append({"time": trade["time"], "equity": curve_equity})
     return {
         "closed_trades": len(trades),
         "low_sample": True,
@@ -58,11 +70,11 @@ def metrics(trades, balance=None, baseline=None):
         "fee_drag": sum(fees) if complete_fees else None,
         "fee_sample_count": sum(f is not None for f in fees),
         "balance": balance,
-        "equity": None,
+        "equity": equity,
         "equity_curve": curve,
         "max_drawdown": drawdown,
         "provenance": {
-            "equity": "unavailable_without_fresh_marks",
+            "equity": equity_provenance if equity is not None else "unavailable_without_fresh_marks",
             "equity_curve": "closed_trade_balance_only" if curve is not None else "unavailable",
             "fee_drag": "recorded_costs" if complete_fees else "incomplete_costs",
             "expectancy_r": "closed_trade_recorded_net_r",
@@ -71,9 +83,193 @@ def metrics(trades, balance=None, baseline=None):
     }
 
 
+def _exness_state_mode(meta: dict) -> str | None:
+    if meta.get("account_mode") == "real" and meta.get("verified_at"):
+        return "live"
+    if meta.get("demo_verified") is True or meta.get("demo_cutover_flat_at"):
+        return "demo"
+    return None
+
+
+def _risk_budget_amounts(base_cap: float | None, risk_per_trade_pct: float, risk_cap_pct: float):
+    if base_cap is None:
+        return None, None
+    return (
+        round(base_cap * risk_per_trade_pct / 100.0, 2),
+        round(base_cap * risk_cap_pct / 100.0, 2),
+    )
+
+
+def _extract_exness_account_capital(
+    state: ExnessExecutionState | None,
+    fallback_account_id: str | None,
+    risk_per_trade_pct: float,
+    risk_cap_pct: float,
+    env_key: str,
+) -> dict:
+    meta = (state.snapshot if state else None) or {}
+    broker = meta.get("broker") if isinstance(meta.get("broker"), dict) else {}
+    acct_state = broker.get("account_state") if isinstance(broker.get("account_state"), dict) else {}
+    positions = broker.get("positions") if isinstance(broker.get("positions"), list) else []
+
+    account_id = state.account if state else (fallback_account_id or None)
+    currency = acct_state.get("currency") or "USD"
+    balance = number(acct_state.get("balance"))
+    equity = number(acct_state.get("equity"))
+    used_margin = number(acct_state.get("used_margin"))
+    raw_free = number(acct_state.get("free_margin"))
+    free_margin = (
+        raw_free
+        if raw_free is not None
+        else ((equity - used_margin) if (equity is not None and used_margin is not None) else None)
+    )
+    unrealized_pnl = (
+        (equity - balance)
+        if (equity is not None and balance is not None)
+        else number(acct_state.get("floating_pnl") or acct_state.get("unrealized_pnl"))
+    )
+    synced_at = meta.get("verified_at") or meta.get("heartbeat")
+    equity_provenance = (
+        "broker_account_state_snapshot" if equity is not None else "unavailable_without_fresh_marks"
+    )
+    base_cap = equity if equity is not None else balance
+    risk_amt, cap_amt = _risk_budget_amounts(base_cap, risk_per_trade_pct, risk_cap_pct)
+    return {
+        "environment": env_key,
+        "account_id": account_id,
+        "currency": currency,
+        "balance": balance,
+        "equity": equity,
+        "initial_balance": None,
+        "unrealized_pnl": unrealized_pnl,
+        "used_margin": used_margin,
+        "free_margin": free_margin,
+        "open_positions": len(positions),
+        "risk_per_trade_pct": risk_per_trade_pct,
+        "risk_cap_pct": risk_cap_pct,
+        "risk_per_trade_amount": risk_amt,
+        "risk_cap_amount": cap_amt,
+        "synced_at": synced_at,
+        "equity_provenance": equity_provenance,
+    }
+
+
+def _runtime_risk_percentages(session):
+    ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+    caps = risk_caps.from_row(ep) if ep else risk_caps.DEFAULTS
+    default_risk_pct = round(caps.risk_per_trade * 100.0, 4)
+    default_cap_pct = round(caps.risk_total * 100.0, 4)
+    try:
+        setup, total, _ = live_risk_limits()
+        live_risk_pct, live_cap_pct = float(setup), float(total)
+    except ExnessError:
+        live_risk_pct, live_cap_pct = default_risk_pct, default_cap_pct
+    return default_risk_pct, default_cap_pct, live_risk_pct, live_cap_pct
+
+
+def read_account_capitals(session) -> dict[str, dict]:
+    default_risk_pct, default_cap_pct, live_risk_pct, live_cap_pct = _runtime_risk_percentages(session)
+
+    wallet = session.get(PaperWallet, 1)
+    open_rows = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_(None))).all()
+    all_wallets = session.scalars(select(PaperWallet)).all()
+    marks = {
+        FUTURES_SYMBOLS[w.id - 1]: number((w.quote or {}).get("fairPrice"))
+        for w in all_wallets
+        if w.quote and 1 <= w.id <= len(FUTURES_SYMBOLS)
+    }
+
+    paper_balance = number(wallet.balance) if wallet else None
+    paper_initial = number(wallet.initial_balance) if wallet else None
+    if wallet is None or paper_balance is None:
+        paper_equity = None
+        paper_unrealized = None
+        paper_used_margin = None
+        paper_free_margin = None
+        paper_prov = "unavailable_without_fresh_marks"
+    else:
+        paper_used_margin = sum(
+            (number(t.entry) or 0.0) * (number(t.quantity) or 0.0) / (t.leverage or 1)
+            for t in open_rows
+        )
+        if not open_rows:
+            paper_unrealized = 0.0
+            paper_equity = paper_balance
+            paper_prov = "wallet_balance_flat"
+        elif all(marks.get(t.symbol) is not None for t in open_rows):
+            paper_unrealized = sum(
+                (1 if t.side == "long" else -1)
+                * (number(t.quantity) or 0.0)
+                * (marks[t.symbol] - (number(t.entry) or 0.0))
+                for t in open_rows
+            )
+            paper_equity = paper_balance + paper_unrealized
+            paper_prov = "wallet_plus_marked_open_positions"
+        else:
+            paper_unrealized = None
+            paper_equity = paper_balance
+            paper_prov = "wallet_balance_unmarked_positions"
+        paper_free_margin = max(0.0, paper_equity - paper_used_margin) if paper_equity is not None else None
+
+    paper_base = paper_equity if paper_equity is not None else paper_balance
+    paper_risk_amt, paper_cap_amt = _risk_budget_amounts(paper_base, default_risk_pct, default_cap_pct)
+    paper_cap = {
+        "environment": "futures_paper",
+        "account_id": "1" if wallet is not None else None,
+        "currency": "USDT",
+        "balance": paper_balance,
+        "equity": paper_equity,
+        "initial_balance": paper_initial,
+        "unrealized_pnl": paper_unrealized,
+        "used_margin": paper_used_margin,
+        "free_margin": paper_free_margin,
+        "open_positions": len(open_rows),
+        "risk_per_trade_pct": default_risk_pct,
+        "risk_cap_pct": default_cap_pct,
+        "risk_per_trade_amount": paper_risk_amt,
+        "risk_cap_amount": paper_cap_amt,
+        "synced_at": (
+            (wallet.quote or {}).get("time")
+            if wallet and isinstance(wallet.quote, dict)
+            else None
+        ),
+        "equity_provenance": paper_prov,
+    }
+
+    states = session.scalars(select(ExnessExecutionState)).all()
+    demo_id = demo_account_id() or None
+    live_id = live_account_id() or None
+
+    demo_state = next(
+        (
+            s
+            for s in states
+            if demo_id and s.account == demo_id and _exness_state_mode(s.snapshot or {}) != "live"
+        ),
+        None,
+    ) or next((s for s in states if _exness_state_mode(s.snapshot or {}) == "demo"), None)
+
+    live_state = next(
+        (s for s in states if live_id and s.account == live_id),
+        None,
+    ) or next((s for s in states if _exness_state_mode(s.snapshot or {}) == "live"), None)
+
+    return {
+        "futures_paper": paper_cap,
+        "forex_demo": _extract_exness_account_capital(
+            demo_state, demo_id, default_risk_pct, default_cap_pct, "forex_demo"
+        ),
+        "forex_live": _extract_exness_account_capital(
+            live_state, live_id, live_risk_pct, live_cap_pct, "forex_live"
+        ),
+    }
+
+
 def collect(environment):
     results = []
     with Session() as session:
+        capitals = read_account_capitals(session)
+        default_risk_pct, default_cap_pct, live_risk_pct, live_cap_pct = _runtime_risk_percentages(session)
         if environment in ("all", "paper"):
             wallet = session.get(PaperWallet, 1)
             rows = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_not(None))).all()
@@ -105,13 +301,29 @@ def collect(environment):
                 and math.isclose(wallet.initial_balance + sum(pnls), wallet.balance, abs_tol=0.01)
                 else None
             )
+            paper_cap = capitals["futures_paper"]
             results.append(
                 {
                     "environment": "paper",
                     "account": "mexc_futures",
+                    "account_id": paper_cap["account_id"],
                     "currency": "USDT",
                     "cost_basis": "modeled_exchange_fees_excludes_slippage_uncertainty",
-                    **metrics(trades, wallet.balance if wallet else None, baseline),
+                    **metrics(
+                        trades,
+                        paper_cap["balance"],
+                        baseline,
+                        equity=paper_cap["equity"],
+                        equity_provenance=paper_cap["equity_provenance"],
+                    ),
+                    "initial_balance": paper_cap["initial_balance"],
+                    "unrealized_pnl": paper_cap["unrealized_pnl"],
+                    "used_margin": paper_cap["used_margin"],
+                    "free_margin": paper_cap["free_margin"],
+                    "open_positions": paper_cap["open_positions"],
+                    "synced_at": paper_cap["synced_at"],
+                    "risk_per_trade_pct": paper_cap["risk_per_trade_pct"],
+                    "risk_cap_pct": paper_cap["risk_cap_pct"],
                 }
             )
         if environment in ("all", "shadow"):
@@ -138,15 +350,16 @@ def collect(environment):
             states = session.scalars(select(ExnessExecutionState)).all()
             for state in states:
                 meta = state.snapshot or {}
-                mode = (
-                    "demo"
-                    if meta.get("demo_verified") is True or meta.get("demo_cutover_flat_at")
-                    else "live"
-                    if meta.get("account_mode") == "real" and meta.get("verified_at")
-                    else None
-                )
+                mode = _exness_state_mode(meta)
                 if not mode or environment not in ("all", mode):
                     continue
+                cap = _extract_exness_account_capital(
+                    state,
+                    state.account,
+                    live_risk_pct if mode == "live" else default_risk_pct,
+                    live_cap_pct if mode == "live" else default_cap_pct,
+                    f"forex_{mode}",
+                )
                 snapshots = session.scalars(select(ExnessDeal.snapshot).where(ExnessDeal.account == state.account)).all()
                 symbols = {deal.get("instrument") for deal in snapshots if isinstance(deal, dict) and deal.get("instrument")}
                 trades = []
@@ -179,17 +392,40 @@ def collect(environment):
                                 "currency": currency,
                             }
                         )
-                for currency in sorted({t["currency"] for t in trades}, key=lambda c: c or "") or [None]:
+                default_ccy = cap["currency"] or "USD"
+                currencies = (
+                    sorted({t["currency"] for t in trades}, key=lambda c: c or "")
+                    if trades
+                    else [default_ccy]
+                )
+                for currency in currencies:
                     selected = [t for t in trades if t["currency"] == currency]
+                    attach_cap = currency == default_ccy or len(currencies) == 1
                     results.append(
                         {
                             "environment": mode,
                             "account": state.account[-4:],
+                            "account_id": state.account,
                             "currency": currency,
                             "cost_basis": "broker_deals_net_profit_commission_swap"
                             if mode == "demo"
                             else "broker_costs_unavailable",
-                            **metrics(selected),
+                            **metrics(
+                                selected,
+                                balance=cap["balance"] if attach_cap else None,
+                                equity=cap["equity"] if attach_cap else None,
+                                equity_provenance=cap["equity_provenance"]
+                                if attach_cap
+                                else "unavailable_without_fresh_marks",
+                            ),
+                            "initial_balance": None,
+                            "unrealized_pnl": cap["unrealized_pnl"] if attach_cap else None,
+                            "used_margin": cap["used_margin"] if attach_cap else None,
+                            "free_margin": cap["free_margin"] if attach_cap else None,
+                            "open_positions": cap["open_positions"] if attach_cap else 0,
+                            "synced_at": cap["synced_at"] if attach_cap else None,
+                            "risk_per_trade_pct": cap["risk_per_trade_pct"],
+                            "risk_cap_pct": cap["risk_cap_pct"],
                         }
                     )
     return results

@@ -17,6 +17,7 @@ import {
   fetchDemoHealth,
   fetchRiskStatus,
   getRuntimeControlDisplay,
+  type AccountCapitalsMap,
   type DemoHealthResponse,
   type ForexAccountsMap,
   type RiskStatusResponse,
@@ -30,6 +31,7 @@ interface RiskPageProps {
   envFilter: EnvFilter;
   controls: RuntimeControlItem[];
   forexAccounts?: ForexAccountsMap;
+  accountCapitals?: AccountCapitalsMap;
   controlsLoading: boolean;
   controlsError: string | null;
   onRefreshControls: () => Promise<void> | void;
@@ -165,6 +167,7 @@ export function RiskPage({
   envFilter,
   controls,
   forexAccounts,
+  accountCapitals,
   controlsLoading,
   controlsError,
   onRefreshControls,
@@ -333,6 +336,7 @@ export function RiskPage({
       <EnvironmentControlPanel
         controls={controls}
         forexAccounts={forexAccounts}
+        accountCapitals={accountCapitals}
         haltedAll={haltedAll}
         loading={controlsLoading}
         error={controlsError}

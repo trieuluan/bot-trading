@@ -260,6 +260,10 @@ def test_forex_demo_and_live_are_mutually_exclusive_and_switch_active_account(cl
     controls_payload = client.get("/api/controls").json()
     assert controls_payload["active_forex_environment"] == "forex_demo"
     assert controls_payload["forex_accounts"] == {"forex_demo": "30000149831", "forex_live": "28000110257"}
+    assert set(controls_payload["account_capitals"]) == {"futures_paper", "forex_demo", "forex_live"}
+    assert controls_payload["account_capitals"]["futures_paper"]["currency"] == "USDT"
+    assert controls_payload["account_capitals"]["forex_demo"]["account_id"] == "30000149831"
+    assert controls_payload["account_capitals"]["forex_live"]["account_id"] == "28000110257"
 
 
 def test_runner_controller_hot_swaps_and_c6_checks_expected_mode(runner_clean, monkeypatch):

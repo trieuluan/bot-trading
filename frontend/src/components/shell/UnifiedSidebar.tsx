@@ -15,7 +15,13 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import type { RuntimeDisplayState, RuntimeEnvId } from '../../lib/c7-api';
+import {
+  formatAccountMoney,
+  type AccountCapitalsMap,
+  type ForexAccountsMap,
+  type RuntimeDisplayState,
+  type RuntimeEnvId,
+} from '../../lib/c7-api';
 import {
   SHELL_NAV_ENTRIES,
   type ShellPageId,
@@ -41,11 +47,14 @@ interface UnifiedSidebarProps {
   mobileMenuOpen: boolean;
   haltedAll: boolean;
   paperLabel?: string;
+  paperState?: RuntimeDisplayState;
   demoLabel?: string;
   demoState?: RuntimeDisplayState;
   liveLabel?: string;
   liveState?: RuntimeDisplayState;
   activeForexEnv?: 'forex_demo' | 'forex_live';
+  forexAccounts?: ForexAccountsMap;
+  accountCapitals?: AccountCapitalsMap;
   onToggleCollapse: () => void;
   onCloseMobileMenu: () => void;
   onNavigate: (page: ShellPageId) => void;
@@ -58,16 +67,37 @@ export function UnifiedSidebar({
   mobileMenuOpen,
   haltedAll,
   paperLabel = 'Chờ API',
+  paperState = 'unavailable',
   demoLabel = 'Chờ API',
   demoState = 'unavailable',
   liveLabel = 'Chờ API',
   liveState = 'unavailable',
   activeForexEnv = 'forex_demo',
+  forexAccounts,
+  accountCapitals,
   onToggleCollapse,
   onCloseMobileMenu,
   onNavigate,
   onOpenControlModal,
 }: UnifiedSidebarProps) {
+  const paperCap = accountCapitals?.futures_paper;
+  const demoCap = accountCapitals?.forex_demo;
+  const liveCap = accountCapitals?.forex_live;
+
+  const paperEquityText = formatAccountMoney(
+    paperCap?.equity ?? paperCap?.balance,
+    paperCap?.currency ?? 'USDT',
+  );
+  const demoEquityText = formatAccountMoney(
+    demoCap?.equity ?? demoCap?.balance,
+    demoCap?.currency ?? 'USD',
+  );
+  const liveEquityText = formatAccountMoney(
+    liveCap?.equity ?? liveCap?.balance,
+    liveCap?.currency ?? 'USD',
+  );
+  const demoAccountTag = forexAccounts?.forex_demo ?? demoCap?.account_id ?? null;
+  const liveAccountTag = forexAccounts?.forex_live ?? liveCap?.account_id ?? null;
   return (
     <>
       {mobileMenuOpen && (
@@ -181,15 +211,40 @@ export function UnifiedSidebar({
             })}
           </nav>
 
-          {/* Environment Summary Footer — Live reflects real /api/controls state */}
+          {/* Environment Summary Footer — Live reflects real /api/controls state & capital */}
           <div className="border-t border-border-subtle pt-3 md:hidden lg:block lg:in-[[data-sidebar=collapsed]]:hidden">
             <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1 text-[11px]">
-                <span className="text-text-muted">Futures Paper</span>
-                <strong className="font-mono font-semibold text-text-primary tabular-nums">
-                  {paperLabel}
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenControlModal) {
+                    onOpenControlModal('futures_paper', paperState === 'running' ? 'stop' : 'start');
+                  } else {
+                    onNavigate('risk');
+                  }
+                }}
+                title="Bấm để Bật / Dừng Futures Paper"
+                className="flex w-full items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-border-base hover:bg-surface-3"
+              >
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-text-primary">Futures Paper</div>
+                  <div
+                    className={`truncate text-[10px] ${
+                      paperState === 'running'
+                        ? 'text-bull'
+                        : paperState === 'manage_only'
+                          ? 'text-[var(--warn-text)]'
+                          : 'text-text-muted'
+                    }`}
+                  >
+                    ● {paperLabel}
+                  </div>
+                </div>
+                <strong className="shrink-0 font-mono text-[11px] font-semibold text-text-primary tabular-nums">
+                  {paperEquityText}
                 </strong>
-              </div>
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -199,26 +254,37 @@ export function UnifiedSidebar({
                     onNavigate('risk');
                   }
                 }}
-                title="Bấm để Bật / Dừng Forex Demo (tự động tắt Live)"
-                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left text-[11px] transition-colors ${
+                title={
+                  demoAccountTag
+                    ? `Forex Demo (#${demoAccountTag}) · Bấm để Bật / Dừng (tự động tắt Live)`
+                    : 'Bấm để Bật / Dừng Forex Demo (tự động tắt Live)'
+                }
+                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left text-[11px] transition-colors ${
                   activeForexEnv === 'forex_demo'
                     ? 'border-[var(--env-demo-border)] bg-surface-3'
                     : 'border-border-subtle bg-surface-2 hover:border-border-base hover:bg-surface-3'
                 }`}
               >
-                <span className="text-text-muted">Forex Demo</span>
-                <strong
-                  className={`font-mono font-semibold tabular-nums ${
-                    demoState === 'running'
-                      ? 'text-bull'
-                      : demoState === 'manage_only'
-                        ? 'text-[var(--warn-text)]'
-                        : 'text-[var(--env-demo-fg)]'
-                  }`}
-                >
-                  {demoLabel}
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-text-primary">Forex Demo</div>
+                  <div
+                    className={`truncate text-[10px] ${
+                      demoState === 'running'
+                        ? 'text-bull'
+                        : demoState === 'manage_only'
+                          ? 'text-[var(--warn-text)]'
+                          : 'text-[var(--env-demo-fg)]'
+                    }`}
+                  >
+                    {demoState === 'running' ? '● ' : '○ '}
+                    {demoLabel}
+                  </div>
+                </div>
+                <strong className="shrink-0 font-mono text-[11px] font-semibold text-text-primary tabular-nums">
+                  {demoEquityText}
                 </strong>
               </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -228,24 +294,33 @@ export function UnifiedSidebar({
                     onNavigate('risk');
                   }
                 }}
-                title="Bấm để Bật / Dừng Forex Live (tự động tắt Demo)"
-                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left text-[11px] transition-colors ${
+                title={
+                  liveAccountTag
+                    ? `Forex Live (#${liveAccountTag}) · Bấm để Bật / Dừng (tự động tắt Demo)`
+                    : 'Bấm để Bật / Dừng Forex Live (tự động tắt Demo)'
+                }
+                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left text-[11px] transition-colors ${
                   activeForexEnv === 'forex_live'
                     ? 'border-bear-border bg-surface-3'
                     : 'border-border-subtle bg-surface-2 hover:border-border-base hover:bg-surface-3'
                 }`}
               >
-                <span className="text-text-muted">Forex Live</span>
-                <strong
-                  className={`font-mono font-semibold tabular-nums ${
-                    liveState === 'running'
-                      ? 'text-[var(--bear-text)]'
-                      : liveState === 'manage_only'
-                        ? 'text-[var(--warn-text)]'
-                        : 'text-text-muted'
-                  }`}
-                >
-                  {liveLabel}
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-text-primary">Forex Live</div>
+                  <div
+                    className={`truncate text-[10px] ${
+                      liveState === 'running'
+                        ? 'text-[var(--bear-text)]'
+                        : liveState === 'manage_only'
+                          ? 'text-[var(--warn-text)]'
+                          : 'text-text-muted'
+                    }`}
+                  >
+                    ● {liveLabel}
+                  </div>
+                </div>
+                <strong className="shrink-0 font-mono text-[11px] font-semibold text-text-primary tabular-nums">
+                  {liveEquityText}
                 </strong>
               </button>
             </div>

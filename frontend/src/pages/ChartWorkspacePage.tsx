@@ -27,7 +27,10 @@ import {
   fetchServerTimeOffset,
   fetchUnifiedOrders,
   fetchWorkspaceCandles,
+  formatAccountMoney,
   mergeSortedCandles,
+  type AccountCapitalsMap,
+  type RuntimeEnvId,
 } from '../lib/c7-api';
 import {
   buildUnavailablePairOverview,
@@ -44,6 +47,7 @@ import type {
   ChartTimeframe,
   DiagnosticUiState,
   PairBrainOverview,
+  PortfolioAccountSummary,
   StrategyId,
 } from '../types/brain';
 
@@ -51,6 +55,8 @@ interface ChartWorkspacePageProps {
   symbol: string;
   haltedAll: boolean;
   apiConnected: boolean;
+  activeForexEnv?: 'forex_demo' | 'forex_live';
+  accountCapitals?: AccountCapitalsMap;
   onSelectPair: (pair: UnifiedPair) => void;
   onNavigateBrainOverview: () => void;
 }
@@ -59,6 +65,8 @@ export function ChartWorkspacePage({
   symbol,
   haltedAll,
   apiConnected,
+  activeForexEnv = 'forex_demo',
+  accountCapitals,
   onSelectPair,
   onNavigateBrainOverview,
 }: ChartWorkspacePageProps) {
@@ -88,7 +96,19 @@ export function ChartWorkspacePage({
   });
   const [apiError, setApiError] = useState<string | null>(null);
   const [isStale, setIsStale] = useState(false);
-  const [portfolioEquityUsd, setPortfolioEquityUsd] = useState(5691.02);
+  const [fetchedAccount, setFetchedAccount] = useState<PortfolioAccountSummary | null>(null);
+
+  const isFutures = pair.market === 'futures';
+  const walletEnvKey: RuntimeEnvId = isFutures
+    ? 'futures_paper'
+    : activeForexEnv === 'forex_live'
+      ? 'forex_live'
+      : 'forex_demo';
+  const portfolioQueryEnv = isFutures
+    ? 'paper'
+    : walletEnvKey === 'forex_live'
+      ? 'live'
+      : 'demo';
 
   const rawCandlesRef = useRef<Candle[]>([]);
   const nextBeforeRef = useRef<number | null>(null);
@@ -170,7 +190,7 @@ export function ChartWorkspacePage({
     try {
       const [candleRes, portfolioRes, , brainRes] = await Promise.all([
         fetchWorkspaceCandles(pair, timeframe, 360),
-        fetchPortfolioOverview(pair.env).catch(() => null),
+        fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 10 }).catch(() => null),
         fetchBrainOverview().catch(() => null),
       ]);
@@ -184,10 +204,9 @@ export function ChartWorkspacePage({
       setCandles(candleRes.candles);
       setIsStale(candleRes.isStale);
       if (portfolioRes && portfolioRes.accounts.length > 0) {
-        const bal = portfolioRes.accounts[0].balance;
-        if (typeof bal === 'number' && bal > 0) {
-          setPortfolioEquityUsd(bal);
-        }
+        setFetchedAccount(portfolioRes.accounts[0]);
+      } else {
+        setFetchedAccount(null);
       }
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
@@ -196,6 +215,7 @@ export function ChartWorkspacePage({
       setHasMoreCandles(false);
       setCandles([]);
       setIsStale(false);
+      setFetchedAccount(null);
       setApiError(
         err instanceof Error ? err.message : 'Không tải được dữ liệu nến C7.',
       );
@@ -204,7 +224,7 @@ export function ChartWorkspacePage({
         setLoading(false);
       }
     }
-  }, [pair, timeframe]);
+  }, [pair, portfolioQueryEnv, timeframe]);
 
   const loadOlderCandles = useCallback(async () => {
     const cursor = nextBeforeRef.current;
@@ -265,6 +285,37 @@ export function ChartWorkspacePage({
   }, [forcedState, loading, apiError, candles.length, isStale]);
 
   const displayPrice = latestCandle?.close ?? overview.price;
+  const shellCap = accountCapitals?.[walletEnvKey];
+  const expectedApiEnv = isFutures
+    ? 'paper'
+    : walletEnvKey === 'forex_live'
+      ? 'live'
+      : 'demo';
+  const matchedFetchedAccount =
+    fetchedAccount && fetchedAccount.environment === expectedApiEnv ? fetchedAccount : null;
+  const activeCurrency =
+    matchedFetchedAccount?.currency ?? shellCap?.currency ?? (isFutures ? 'USDT' : 'USD');
+  const activeEquity =
+    matchedFetchedAccount?.equity ??
+    matchedFetchedAccount?.balance ??
+    shellCap?.equity ??
+    shellCap?.balance ??
+    null;
+  const activeBalance = matchedFetchedAccount?.balance ?? shellCap?.balance ?? null;
+  const activeAccountId = matchedFetchedAccount?.account_id ?? shellCap?.account_id ?? null;
+  const activeRiskPct =
+    overview.orderRiskPct > 0
+      ? overview.orderRiskPct
+      : (matchedFetchedAccount?.risk_per_trade_pct ?? shellCap?.risk_per_trade_pct ?? 0.5);
+  const activeRiskBudget =
+    typeof activeEquity === 'number' && Number.isFinite(activeEquity) && activeEquity > 0
+      ? (activeEquity * activeRiskPct) / 100
+      : null;
+  const walletTag = isFutures
+    ? 'PAPER'
+    : walletEnvKey === 'forex_live'
+      ? `LIVE${activeAccountId ? ` #${activeAccountId}` : ''}`
+      : `DEMO${activeAccountId ? ` #${activeAccountId}` : ''}`;
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -297,6 +348,28 @@ export function ChartWorkspacePage({
             <ChevronDown size={14} className="text-text-muted" aria-hidden="true" />
           </button>
 
+          <div
+            title={`Ví áp dụng: ${walletTag} · Equity ${formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}`}
+            className="inline-flex min-h-[36px] flex-wrap items-center gap-1.5 rounded-lg border border-border-base bg-surface-1 px-2.5 py-1 font-mono text-xs tabular-nums"
+          >
+            <span className="font-sans text-[11px] font-semibold text-text-muted">
+              Vốn {walletTag}:
+            </span>
+            <strong className="font-semibold text-text-primary">
+              {formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}
+            </strong>
+            {activeRiskBudget !== null && (
+              <>
+                <span className="text-text-muted">·</span>
+                <span className="text-[11px] text-text-secondary">
+                  {activeRiskPct.toFixed(1)}% Risk:{' '}
+                  <strong className="font-semibold text-text-primary">
+                    {formatAccountMoney(activeRiskBudget, activeCurrency)}
+                  </strong>
+                </span>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -628,7 +701,20 @@ export function ChartWorkspacePage({
         currentPrice={displayPrice}
         haltedAll={haltedAll}
         apiConnected={apiConnected}
-        portfolioEquityUsd={portfolioEquityUsd}
+        accountCapital={{
+          venueLabel: isFutures
+            ? 'MEXC Futures Paper'
+            : walletEnvKey === 'forex_live'
+              ? 'Exness Forex Live'
+              : 'Exness Forex Demo',
+          envBadge: isFutures ? 'paper' : walletEnvKey === 'forex_live' ? 'live' : 'demo',
+          envLabel: walletTag,
+          accountId: activeAccountId,
+          currency: activeCurrency,
+          equity: activeEquity,
+          balance: activeBalance,
+          riskPerTradePct: activeRiskPct,
+        }}
         riskUsedPct={overview.riskUsedPct}
         riskCapPct={overview.riskCapPct}
         isStale={effectiveUiState === 'stale'}

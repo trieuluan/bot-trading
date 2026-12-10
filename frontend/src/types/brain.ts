@@ -197,10 +197,19 @@ export interface PortfolioEquityPoint {
 export interface PortfolioAccountSummary {
   environment: EnvMode | 'live';
   account: string;
+  account_id?: string | null;
   currency: string | null;
   cost_basis?: string;
   balance: number | null;
   equity: number | null;
+  initial_balance?: number | null;
+  unrealized_pnl?: number | null;
+  used_margin?: number | null;
+  free_margin?: number | null;
+  open_positions?: number;
+  synced_at?: number | null;
+  risk_per_trade_pct?: number;
+  risk_cap_pct?: number;
   closed_trades: number;
   low_sample?: boolean;
   independent_sample_count?: number | null;

@@ -3,19 +3,18 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
-  CheckCircle2,
   Inbox,
-  Lock,
   OctagonAlert,
   RefreshCw,
-  ShieldAlert,
   WifiOff,
 } from 'lucide-react';
 import { DemoHealthCard } from '../components/shell/DemoHealthCard';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import {
   fetchDemoHealth,
+  formatAccountMoney,
   getRuntimeControlDisplay,
+  type AccountCapitalsMap,
   type DemoHealthResponse,
   type ForexAccountsMap,
   type RuntimeControlItem,
@@ -43,7 +42,9 @@ interface ShellPageProps {
   haltedAll: boolean;
   apiConnected: boolean;
   controls: RuntimeControlItem[];
+  activeForexEnv?: 'forex_demo' | 'forex_live';
   forexAccounts?: ForexAccountsMap;
+  accountCapitals?: AccountCapitalsMap;
   controlsLoading: boolean;
   controlsError: string | null;
   onRefreshControls: () => Promise<void> | void;
@@ -106,7 +107,9 @@ export function ShellPageContent({
   haltedAll,
   apiConnected,
   controls,
+  activeForexEnv,
   forexAccounts,
+  accountCapitals,
   controlsLoading,
   controlsError,
   onRefreshControls,
@@ -149,6 +152,8 @@ export function ShellPageContent({
         symbol={symbol}
         haltedAll={haltedAll}
         apiConnected={apiConnected}
+        activeForexEnv={activeForexEnv}
+        accountCapitals={accountCapitals}
         onSelectPair={onSelectPair}
         onNavigateBrainOverview={() => onNavigate('brain')}
       />
@@ -170,7 +175,14 @@ export function ShellPageContent({
   }
 
   if (page === 'analytics') {
-    return <AnalyticsPage envFilter={envFilter} onNavigate={onNavigate} />;
+    return (
+      <AnalyticsPage
+        envFilter={envFilter}
+        controls={controls}
+        haltedAll={haltedAll}
+        onNavigate={onNavigate}
+      />
+    );
   }
 
   if (page === 'login') {
@@ -291,6 +303,7 @@ export function ShellPageContent({
         envFilter={envFilter}
         controls={controls}
         forexAccounts={forexAccounts}
+        accountCapitals={accountCapitals}
         controlsLoading={controlsLoading}
         controlsError={controlsError}
         onRefreshControls={onRefreshControls}
@@ -313,6 +326,27 @@ export function ShellPageContent({
         ? UNIFIED_PAIRS
         : UNIFIED_PAIRS.filter((p) => p.env === envFilter);
 
+    const paperCap = accountCapitals?.futures_paper;
+    const demoCap = accountCapitals?.forex_demo;
+    const liveCap = accountCapitals?.forex_live;
+    const paperDisplay = getRuntimeControlDisplay(
+      controls.find((c) => c.environment === 'futures_paper'),
+      haltedAll,
+      controlsError,
+    );
+    const demoDisplay = getRuntimeControlDisplay(
+      controls.find((c) => c.environment === 'forex_demo'),
+      haltedAll,
+      controlsError,
+    );
+    const liveDisplay = getRuntimeControlDisplay(
+      controls.find((c) => c.environment === 'forex_live'),
+      haltedAll,
+      controlsError,
+    );
+    const demoAcctId = forexAccounts?.forex_demo ?? demoCap?.account_id ?? '30000149831';
+    const liveAcctId = forexAccounts?.forex_live ?? liveCap?.account_id ?? '28000110257';
+
     return (
       <>
         <PageHeader
@@ -320,9 +354,6 @@ export function ShellPageContent({
           subtitle={meta.subtitle}
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 rounded border border-warn-border bg-warn-bg px-2 py-1 font-mono text-[11px] font-semibold text-[var(--warn-text)]">
-                DỮ LIỆU MINH HỌA (SHELL)
-              </span>
               <button
                 type="button"
                 onClick={() => onNavigate('chart')}
@@ -354,101 +385,145 @@ export function ShellPageContent({
 
         {/* 4 Account Environment Cards */}
         <section aria-label="Tổng quan 4 môi trường" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
+          <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-primary">MEXC Futures Paper</h2>
-                <p className="text-[11px] text-text-muted">10 cặp Perpetual · 0.5%/lệnh</p>
+                <p className="text-[11px] text-text-muted">Ví ảo #1 · 10 cặp Perpetual · USDT</p>
               </div>
-              <EnvironmentBadge env="paper" />
+              <EnvironmentBadge env="paper" label={paperDisplay.shortLabel.toUpperCase()} />
             </div>
-            <div className="mt-1 font-mono text-2xl font-bold text-text-primary tabular-nums">
-              {apiConnected ? 'Đã kết nối' : 'Chờ API'}
+            <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
+              <div className="text-[11px] text-text-muted">Equity hiện tại</div>
+              <div className="mt-0.5 font-mono text-xl font-bold text-text-primary tabular-nums">
+                {formatAccountMoney(paperCap?.equity ?? paperCap?.balance, paperCap?.currency ?? 'USDT', {
+                  fallback: apiConnected ? 'Chưa đồng bộ' : 'Chờ API',
+                })}
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-text-muted tabular-nums">
+                Balance chốt: {formatAccountMoney(paperCap?.balance, paperCap?.currency ?? 'USDT')}
+              </div>
             </div>
-            <div className="flex items-center justify-between text-xs text-text-muted">
-              <span>Trạng thái</span>
-              <span className="inline-flex items-center gap-1 text-bull">
-                <CheckCircle2 size={13} aria-hidden="true" />
-                <span>Paper sẵn sàng</span>
-              </span>
+            <div className="space-y-1 text-xs text-text-muted">
+              <div className="flex items-center justify-between gap-2">
+                <span>PnL nổi / Lệnh mở</span>
+                <span className="font-mono text-text-primary tabular-nums">
+                  {formatAccountMoney(paperCap?.unrealized_pnl, paperCap?.currency ?? 'USDT', { signed: true })} · {paperCap?.open_positions ?? 0} lệnh
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>1 lệnh ({paperCap?.risk_per_trade_pct ?? 0.5}%) · Trần {paperCap?.risk_cap_pct ?? 4}%</span>
+                <span className="font-mono text-text-secondary tabular-nums">
+                  {formatAccountMoney(paperCap?.risk_per_trade_amount, paperCap?.currency ?? 'USDT')}
+                </span>
+              </div>
             </div>
           </article>
 
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
+          <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-primary">Exness Forex Demo</h2>
-                <p className="text-[11px] text-text-muted">#30000149831 · 0.5%/lệnh</p>
+                <p className="text-[11px] text-text-muted">#{demoAcctId} · 11 cặp Forex/Vàng · USD</p>
               </div>
-              <EnvironmentBadge env="demo" />
+              <EnvironmentBadge
+                env={demoDisplay.isOpen ? 'demo' : 'stopped'}
+                label={demoDisplay.shortLabel.toUpperCase()}
+              />
             </div>
-            <div className="mt-1 font-mono text-2xl font-bold text-text-primary tabular-nums">
-              {apiConnected ? 'Đã kết nối' : 'Chờ API'}
+            <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
+              <div className="text-[11px] text-text-muted">Equity hiện tại</div>
+              <div className="mt-0.5 font-mono text-xl font-bold text-text-primary tabular-nums">
+                {formatAccountMoney(demoCap?.equity ?? demoCap?.balance, demoCap?.currency ?? 'USD', {
+                  fallback: apiConnected ? 'Chưa đồng bộ' : 'Chờ API',
+                })}
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-text-muted tabular-nums">
+                Balance chốt: {formatAccountMoney(demoCap?.balance, demoCap?.currency ?? 'USD')}
+              </div>
             </div>
-            <div className="flex items-center justify-between text-xs text-text-muted">
-              <span>Trạng thái</span>
-              <span className="text-[var(--env-demo-fg)]">Demo H4/D1</span>
+            <div className="space-y-1 text-xs text-text-muted">
+              <div className="flex items-center justify-between gap-2">
+                <span>Margin dùng / Free</span>
+                <span className="font-mono text-text-primary tabular-nums">
+                  {formatAccountMoney(demoCap?.used_margin, 'USD')} / {formatAccountMoney(demoCap?.free_margin, 'USD')}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>1 lệnh ({demoCap?.risk_per_trade_pct ?? 0.5}%) · Trần {demoCap?.risk_cap_pct ?? 4}%</span>
+                <span className="font-mono text-text-secondary tabular-nums">
+                  {formatAccountMoney(demoCap?.risk_per_trade_amount, 'USD')}
+                </span>
+              </div>
             </div>
           </article>
 
-          <article className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-4">
+          <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-text-primary">Forex Shadow</h2>
-                <p className="text-[11px] text-text-muted">Read-only · Không gửi lệnh</p>
+                <p className="text-[11px] text-text-muted">Đối chứng · Không gửi lệnh</p>
               </div>
               <EnvironmentBadge env="shadow" />
             </div>
-            <div className="mt-1 font-mono text-2xl font-bold text-text-primary">
-              Shadow
+            <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
+              <div className="text-[11px] text-text-muted">Vốn quản lý</div>
+              <div className="mt-0.5 font-mono text-xl font-bold text-text-primary">
+                Không giữ vốn
+              </div>
+              <div className="mt-0.5 text-[11px] text-text-muted">
+                Chấm điểm tín hiệu bị chặn (counterfactual)
+              </div>
             </div>
-            <div className="flex items-center justify-between text-xs text-text-muted">
+            <div className="mt-auto flex items-center justify-between text-xs text-text-muted">
               <span>Trạng thái</span>
-              <span className="text-[var(--env-shadow-fg)]">Chỉ ghi Trace</span>
+              <span className="text-[var(--env-shadow-fg)]">Chỉ ghi Trace · Tách ví</span>
             </div>
           </article>
 
-          {(() => {
-            const liveControl = controls.find((c) => c.environment === 'forex_live');
-            const liveDisplay = getRuntimeControlDisplay(liveControl, haltedAll, controlsError);
-            return (
-              <article className="flex flex-col gap-2 rounded-xl border border-bear-border/80 bg-surface-1 p-4">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
-                    <p className="text-[11px] text-text-muted">
-                      {forexAccounts?.forex_live ? `#${forexAccounts.forex_live} · ` : ''}Tiền thật · Xác nhận 2 bước
-                    </p>
-                  </div>
-                  <EnvironmentBadge
-                    env={liveDisplay.isOpen && !haltedAll ? 'live' : 'stopped'}
-                    label={liveDisplay.shortLabel.toUpperCase()}
-                  />
-                </div>
-                <div
-                  className={`mt-1 font-mono text-2xl font-bold ${
-                    liveDisplay.state === 'running'
-                      ? 'text-[var(--bear-text)]'
-                      : liveDisplay.state === 'manage_only'
-                        ? 'text-[var(--warn-text)]'
-                        : 'text-text-muted'
-                  }`}
+          <article className="flex flex-col gap-2.5 rounded-xl border border-bear-border/80 bg-surface-1 p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
+                <p className="text-[11px] text-text-muted">
+                  #{liveAcctId} · Tiền thật · Xác nhận 2 bước
+                </p>
+              </div>
+              <EnvironmentBadge
+                env={liveDisplay.isOpen && !haltedAll ? 'live' : 'stopped'}
+                label={liveDisplay.shortLabel.toUpperCase()}
+              />
+            </div>
+            <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
+              <div className="text-[11px] text-text-muted">Equity hiện tại</div>
+              <div className="mt-0.5 font-mono text-xl font-bold text-text-primary tabular-nums">
+                {formatAccountMoney(liveCap?.equity ?? liveCap?.balance, liveCap?.currency ?? 'USD', {
+                  fallback: apiConnected ? 'Chưa đồng bộ' : 'Chờ API',
+                })}
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-text-muted tabular-nums">
+                Balance chốt: {formatAccountMoney(liveCap?.balance, liveCap?.currency ?? 'USD')}
+              </div>
+            </div>
+            <div className="space-y-1 text-xs text-text-muted">
+              <div className="flex items-center justify-between gap-2">
+                <span>Margin dùng / Free</span>
+                <span className="font-mono text-text-primary tabular-nums">
+                  {formatAccountMoney(liveCap?.used_margin, 'USD')} / {formatAccountMoney(liveCap?.free_margin, 'USD')}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>1 lệnh ({liveCap?.risk_per_trade_pct ?? 0.5}%): {formatAccountMoney(liveCap?.risk_per_trade_amount, 'USD')}</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('risk')}
+                  className="font-semibold text-text-primary underline-offset-2 hover:underline"
                 >
-                  {liveDisplay.label}
-                </div>
-                <div className="flex items-center justify-between text-xs text-text-muted">
-                  <span>{liveDisplay.isOpen ? 'Mở mới tiền thật' : 'Giữ SL/TP · Ngừng mở mới'}</span>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('risk')}
-                    className="font-semibold text-text-primary underline-offset-2 hover:underline"
-                  >
-                    Start/Stop →
-                  </button>
-                </div>
-              </article>
-            );
-          })()}
+                  Start/Stop →
+                </button>
+              </div>
+            </div>
+          </article>
         </section>
 
         {/* Exness Demo Health (C6) + Quick Links to Data & Runner */}

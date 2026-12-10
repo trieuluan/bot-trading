@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type {
+  AccountCapitalsMap,
   ForexAccountsMap,
   RuntimeControlItem,
   RuntimeDisplayState,
@@ -19,6 +20,7 @@ interface AppShellProps {
   envFilter: EnvFilter;
   apiConnected: boolean;
   paperLabel?: string;
+  paperState?: RuntimeDisplayState;
   demoLabel?: string;
   demoState?: RuntimeDisplayState;
   liveLabel?: string;
@@ -26,6 +28,7 @@ interface AppShellProps {
   activeForexEnv?: 'forex_demo' | 'forex_live';
   controls?: RuntimeControlItem[];
   forexAccounts?: ForexAccountsMap;
+  accountCapitals?: AccountCapitalsMap;
   onRefreshControls?: () => Promise<void> | void;
   onNavigate: (page: ShellPageId) => void;
   onSelectPair: (pair: UnifiedPair) => void;
@@ -57,6 +60,7 @@ export function AppShell({
   envFilter,
   apiConnected,
   paperLabel,
+  paperState,
   demoLabel,
   demoState,
   liveLabel,
@@ -64,6 +68,7 @@ export function AppShell({
   activeForexEnv,
   controls,
   forexAccounts,
+  accountCapitals,
   onRefreshControls,
   onNavigate,
   onSelectPair,
@@ -208,11 +213,14 @@ export function AppShell({
         mobileMenuOpen={mobileMenuOpen}
         haltedAll={haltedAll}
         paperLabel={paperLabel}
+        paperState={paperState}
         demoLabel={demoLabel}
         demoState={demoState}
         liveLabel={liveLabel}
         liveState={liveState}
         activeForexEnv={activeForexEnv}
+        forexAccounts={forexAccounts}
+        accountCapitals={accountCapitals}
         onToggleCollapse={() => setCollapsed((prev) => !prev)}
         onCloseMobileMenu={() => setMobileMenuOpen(false)}
         onNavigate={handleNavigate}
@@ -230,6 +238,7 @@ export function AppShell({
           demoState={demoState}
           liveLabel={liveLabel}
           liveState={liveState}
+          accountCapitals={accountCapitals}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenCmdk={() => setCmdkOpen(true)}
           onChangeEnvFilter={onChangeEnvFilter}

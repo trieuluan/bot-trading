@@ -1,7 +1,9 @@
 import { AlertTriangle, OctagonAlert, Play, RefreshCw, ShieldAlert, Square } from 'lucide-react';
 import { useState } from 'react';
 import {
+  formatAccountMoney,
   getRuntimeControlDisplay,
+  type AccountCapitalsMap,
   type ForexAccountsMap,
   type RuntimeControlItem,
   type RuntimeEnvId,
@@ -14,6 +16,7 @@ interface EnvironmentControlPanelProps {
   loading: boolean;
   error: string | null;
   forexAccounts?: ForexAccountsMap;
+  accountCapitals?: AccountCapitalsMap;
   onRefresh: () => Promise<void> | void;
 }
 
@@ -32,6 +35,7 @@ export function EnvironmentControlPanel({
   loading,
   error,
   forexAccounts,
+  accountCapitals,
   onRefresh,
 }: EnvironmentControlPanelProps) {
   const [modalEnv, setModalEnv] = useState<RuntimeEnvId | null>(null);
@@ -103,6 +107,8 @@ export function EnvironmentControlPanel({
           const display = getRuntimeControlDisplay(control, haltedAll, error);
           const isLive = meta.isLive;
           const changedAtText = formatChangedAt(control?.changed_at ?? null);
+          const cap = accountCapitals?.[envId];
+          const capCcy = cap?.currency ?? (envId === 'futures_paper' ? 'USDT' : 'USD');
 
           const badgeClass =
             display.state === 'running'
@@ -147,6 +153,32 @@ export function EnvironmentControlPanel({
                 >
                   {display.label}
                 </span>
+              </div>
+
+              <div className="rounded-lg border border-border-subtle bg-surface-1 p-2.5 text-[11px] space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-text-muted">Equity hiện tại</span>
+                  <strong className="font-mono text-xs font-bold text-text-primary tabular-nums">
+                    {formatAccountMoney(cap?.equity ?? cap?.balance, capCcy)}
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-text-muted">1 lệnh ({cap?.risk_per_trade_pct ?? 0.5}% risk)</span>
+                  <span className="font-mono font-semibold text-text-primary tabular-nums">
+                    {formatAccountMoney(cap?.risk_per_trade_amount, capCcy)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-text-muted">Trần mở cùng lúc ({cap?.risk_cap_pct ?? 4}%)</span>
+                  <span className="font-mono text-text-secondary tabular-nums">
+                    {formatAccountMoney(cap?.risk_cap_amount, capCcy)}
+                  </span>
+                </div>
+                <div className="border-t border-border-subtle pt-1 font-mono text-[10px] text-text-muted tabular-nums">
+                  {envId === 'futures_paper'
+                    ? `PnL nổi: ${formatAccountMoney(cap?.unrealized_pnl, capCcy, { signed: true })} · Mở: ${cap?.open_positions ?? 0} lệnh`
+                    : `Margin giữ: ${formatAccountMoney(cap?.used_margin, capCcy)} · Free: ${formatAccountMoney(cap?.free_margin, capCcy)}`}
+                </div>
               </div>
 
               <div className="rounded-lg border border-border-subtle bg-surface-1 px-3 py-2 text-[11px] leading-relaxed text-text-secondary">

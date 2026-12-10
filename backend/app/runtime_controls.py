@@ -66,11 +66,13 @@ def _view(row):
 @router.get("")
 def list_controls():
     from .exness_mode import demo_account_id, live_account_id
+    from .portfolio_analytics import read_account_capitals
 
     with Session() as session:
         rows = {r.environment: r for r in session.scalars(select(RuntimeControl))}
         halt = session.get(RiskHaltState, 1)
         active_fx = exness_environment(session)
+        account_capitals = read_account_capitals(session)
     items = [_view(rows[e]) if e in rows else
              {"environment": e, "enabled": False, "mode": "manage_only", "changed_by": None,
               "changed_at": None, "reason": "missing row: treated as off"} for e in ENVIRONMENTS]
@@ -79,6 +81,7 @@ def list_controls():
         "halt": {"latched": True if halt is None else halt.halted, "reason": halt.reason if halt else "state unavailable"},
         "active_forex_environment": active_fx,
         "forex_accounts": {"forex_demo": demo_account_id() or None, "forex_live": live_account_id() or None},
+        "account_capitals": account_capitals,
     }
 
 

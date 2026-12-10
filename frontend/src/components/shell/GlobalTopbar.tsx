@@ -1,5 +1,10 @@
 import { Menu, Moon, OctagonAlert, Search, Sun } from 'lucide-react';
-import type { RuntimeDisplayState, RuntimeEnvId } from '../../lib/c7-api';
+import {
+  formatAccountMoney,
+  type AccountCapitalsMap,
+  type RuntimeDisplayState,
+  type RuntimeEnvId,
+} from '../../lib/c7-api';
 import { findPair, type EnvFilter } from '../../lib/shell-config';
 
 interface GlobalTopbarProps {
@@ -12,6 +17,7 @@ interface GlobalTopbarProps {
   demoState?: RuntimeDisplayState;
   liveLabel?: string;
   liveState?: RuntimeDisplayState;
+  accountCapitals?: AccountCapitalsMap;
   onOpenMobileMenu: () => void;
   onOpenCmdk: () => void;
   onChangeEnvFilter: (env: EnvFilter) => void;
@@ -37,6 +43,7 @@ export function GlobalTopbar({
   activeForexEnv = 'forex_demo',
   demoState = 'unavailable',
   liveState = 'unavailable',
+  accountCapitals,
   onOpenMobileMenu,
   onOpenCmdk,
   onChangeEnvFilter,
@@ -50,6 +57,12 @@ export function GlobalTopbar({
   const liveRunning = liveState === 'running' && !haltedAll;
   const demoAttachedManage = activeForexEnv === 'forex_demo' && demoState !== 'running';
   const liveAttachedManage = activeForexEnv === 'forex_live' && liveState !== 'running';
+  const demoCap = accountCapitals?.forex_demo;
+  const liveCap = accountCapitals?.forex_live;
+  const demoTitleCap = demoCap?.equity ?? demoCap?.balance;
+  const liveTitleCap = liveCap?.equity ?? liveCap?.balance;
+  const demoCapHint = demoTitleCap != null ? ` (${formatAccountMoney(demoTitleCap, demoCap?.currency ?? 'USD')})` : '';
+  const liveCapHint = liveTitleCap != null ? ` (${formatAccountMoney(liveTitleCap, liveCap?.currency ?? 'USD')})` : '';
 
   return (
     <header className="sticky top-0 z-30 flex min-h-[var(--topbar-h)] items-center justify-between gap-2 border-b border-border-base bg-surface-1 px-3 py-1.5 lg:px-5">
@@ -121,8 +134,8 @@ export function GlobalTopbar({
             }}
             title={
               demoState === 'running'
-                ? 'Forex Demo đang bật · Bấm để dừng mở mới (hoặc giữ SL/TP)'
-                : 'Bấm để bật Forex Demo (tự động tắt Live nếu đang chạy)'
+                ? `Forex Demo đang bật${demoCapHint} · Bấm để dừng mở mới (hoặc giữ SL/TP)`
+                : `Bấm để bật Forex Demo${demoCapHint} (tự động tắt Live nếu đang chạy)`
             }
             className={`inline-flex h-7 items-center gap-1.5 rounded px-2.5 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors ${
               demoRunning
@@ -156,8 +169,8 @@ export function GlobalTopbar({
             }}
             title={
               liveState === 'running'
-                ? 'Forex Live TIỀN THẬT đang bật · Bấm để dừng mở mới'
-                : 'Bấm để bật Forex Live (tự động tắt Demo · yêu cầu xác nhận 2 bước)'
+                ? `Forex Live TIỀN THẬT đang bật${liveCapHint} · Bấm để dừng mở mới`
+                : `Bấm để bật Forex Live${liveCapHint} (tự động tắt Demo · yêu cầu xác nhận 2 bước)`
             }
             className={`inline-flex h-7 items-center gap-1.5 rounded px-2.5 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors ${
               liveRunning

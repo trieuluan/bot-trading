@@ -11,7 +11,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
-import { fetchAnalyticsSummary } from '../lib/c7-api';
+import {
+  fetchAnalyticsSummary,
+  formatAccountMoney,
+  getRuntimeControlDisplay,
+  type RuntimeControlItem,
+} from '../lib/c7-api';
 import {
   DEMO_ANALYTICS_SUMMARY,
   ILLUSTRATIVE_VALIDATION_REPORT,
@@ -31,6 +36,8 @@ import type {
 
 interface AnalyticsPageProps {
   envFilter: EnvFilter;
+  controls?: RuntimeControlItem[];
+  haltedAll?: boolean;
   onNavigate: (page: ShellPageId) => void;
 }
 
@@ -67,11 +74,34 @@ function GateStatusPill({
   );
 }
 
-function AccountEnvBadge({ env }: { env: PortfolioAccountSummary['environment'] }) {
+function AccountEnvBadge({
+  env,
+  liveControl,
+  haltedAll = false,
+}: {
+  env: PortfolioAccountSummary['environment'];
+  liveControl?: RuntimeControlItem;
+  haltedAll?: boolean;
+}) {
   if (env === 'live') {
-    return <EnvironmentBadge env="stopped" label="LIVE · ĐÃ DỪNG" />;
+    const display = getRuntimeControlDisplay(liveControl, haltedAll);
+    const isRunning = display.isOpen && !haltedAll;
+    return (
+      <EnvironmentBadge
+        env={isRunning ? 'live' : 'stopped'}
+        label={`LIVE · ${display.shortLabel.toUpperCase()}`}
+      />
+    );
   }
   return <EnvironmentBadge env={env} />;
+}
+
+function accountDisplayTitle(acc: PortfolioAccountSummary): string {
+  const id = acc.account_id ?? acc.account;
+  if (acc.environment === 'paper') return 'MEXC Futures Paper';
+  if (acc.environment === 'demo') return `Exness Demo #${id}`;
+  if (acc.environment === 'live') return `Exness Live #${id}`;
+  return acc.account;
 }
 
 function PerformanceEquitySvg({
@@ -123,7 +153,7 @@ function PerformanceEquitySvg({
         viewBox={`0 0 ${W} ${H}`}
         className="h-auto w-full select-none"
         role="img"
-        aria-label={`Biểu đồ đường vốn tài khoản ${accountLabel} (${currency ?? 'N/A'}), từ ${formatUsdSigned(points[0].equity)} đến ${formatUsdSigned(points[points.length - 1].equity)}`}
+        aria-label={`Biểu đồ đường vốn tài khoản ${accountLabel} (${currency ?? 'N/A'}), từ ${formatAccountMoney(points[0].equity, currency)} đến ${formatAccountMoney(points[points.length - 1].equity, currency)}`}
       >
         <title>Đường vốn {accountLabel}</title>
         <defs>
@@ -216,7 +246,7 @@ function PerformanceEquitySvg({
                       : 'Baseline'}
                   </td>
                   <td className="py-1 text-right text-text-primary tabular-nums">
-                    {formatUsdSigned(pt.equity)}
+                    {formatAccountMoney(pt.equity, currency)}
                   </td>
                 </tr>
               ))}
@@ -385,7 +415,12 @@ function ValidationEquityDrawdownSvg({ points }: { points: ValidationEquityPoint
   );
 }
 
-export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
+export function AnalyticsPage({
+  envFilter,
+  controls = [],
+  haltedAll = false,
+  onNavigate,
+}: AnalyticsPageProps) {
   const [demoMode, setDemoMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('demo') === '1';
@@ -495,7 +530,7 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
             <div className="flex items-start gap-2.5">
               <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
               <div>
-                <strong>Lưu ý dữ liệu chi phí &amp; tách biệt tài khoản:</strong> Các tài khoản khác tiền tệ (USDT vs USD) không cộng gộp. Forex Exness thiếu chuỗi swap lịch sử; Exness Live đã dừng hoàn toàn.
+                <strong>Lưu ý dữ liệu chi phí &amp; tách biệt tài khoản:</strong> Các tài khoản khác tiền tệ (USDT vs USD) không cộng gộp. Forex Exness thiếu chuỗi swap lịch sử đầy đủ theo kỳ đóng; đọc quyền bật/tắt Live từ Rủi ro &amp; Dừng.
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -588,17 +623,19 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
                   const pnlNeg = typeof acc.realized_pnl === 'number' && acc.realized_pnl < 0;
                   const expPos = typeof acc.expectancy_r === 'number' && acc.expectancy_r > 0;
                   const expNeg = typeof acc.expectancy_r === 'number' && acc.expectancy_r < 0;
+                  const liveControl = controls.find((c) => c.environment === 'forex_live');
+                  const liveDisplay = getRuntimeControlDisplay(liveControl, haltedAll);
 
                   return (
                     <article
-                      key={`${acc.environment}-${acc.account}-${acc.currency ?? 'none'}`}
+                      key={`${acc.environment}-${acc.account_id ?? acc.account}-${acc.currency ?? 'none'}`}
                       className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-4"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
                           <div className="flex items-center gap-2">
                             <h2 className="text-sm font-bold text-text-primary">
-                              {acc.account}
+                              {accountDisplayTitle(acc)}
                             </h2>
                             <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-text-muted">
                               {acc.currency ?? 'N/A'}
@@ -609,12 +646,29 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <AccountEnvBadge env={acc.environment} />
+                          <AccountEnvBadge env={acc.environment} liveControl={liveControl} haltedAll={haltedAll} />
                           <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
                             n={acc.closed_trades}
                           </span>
                         </div>
                       </div>
+
+                      {acc.environment !== 'shadow' && (
+                        <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-border-base bg-surface-2 px-3 py-2.5">
+                          <div>
+                            <div className="text-[11px] text-text-muted">Equity hiện tại</div>
+                            <div className="mt-0.5 font-mono text-base font-bold text-text-primary tabular-nums">
+                              {formatAccountMoney(acc.equity ?? acc.balance, acc.currency)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-text-muted">Balance chốt</div>
+                            <div className="mt-0.5 font-mono text-base font-semibold text-text-secondary tabular-nums">
+                              {formatAccountMoney(acc.balance, acc.currency)}
+                            </div>
+                          </div>
+                        </div>
+                      )}
 
                       {lowSample && (
                         <div className="flex items-center gap-1.5 rounded-lg border border-warn-border bg-warn-bg px-2.5 py-1.5 text-[11px] font-medium text-[var(--warn-text)]">
@@ -633,7 +687,11 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
                       {acc.environment === 'live' && (
                         <div className="flex items-center gap-1.5 rounded-lg border border-bear-border/70 bg-bear-bg px-2.5 py-1.5 text-[11px] text-[var(--bear-text)]">
                           <Lock size={12} className="shrink-0" aria-hidden="true" />
-                          <span>Tài khoản Live đã dừng · Chỉ đọc lịch sử đối soát.</span>
+                          <span>
+                            {liveDisplay.isOpen && !haltedAll
+                              ? 'Tài khoản Live đang bật quyền mở mới tiền thật.'
+                              : `Tài khoản Live (${liveDisplay.label}) · Chỉ đọc lịch sử đối soát.`}
+                          </span>
                         </div>
                       )}
 
@@ -650,7 +708,7 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
                             }`}
                           >
                             {acc.realized_pnl !== null
-                              ? formatUsdSigned(acc.realized_pnl, true)
+                              ? formatAccountMoney(acc.realized_pnl, acc.currency, { signed: true })
                               : 'unavailable'}
                           </div>
                         </div>
@@ -677,6 +735,7 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
                               acc.fee_drag,
                               acc.fee_sample_count,
                               acc.closed_trades,
+                              acc.currency,
                             )}
                           </div>
                         </div>
@@ -685,7 +744,7 @@ export function AnalyticsPage({ envFilter, onNavigate }: AnalyticsPageProps) {
                           <div className="text-[11px] text-text-muted">Max Drawdown</div>
                           <div className="mt-0.5 font-mono text-sm font-bold text-[var(--bear-text)] tabular-nums">
                             {acc.max_drawdown !== null
-                              ? `-${formatUsdSigned(acc.max_drawdown)}`
+                              ? `-${formatAccountMoney(Math.abs(acc.max_drawdown), acc.currency)}`
                               : 'unavailable'}
                           </div>
                         </div>

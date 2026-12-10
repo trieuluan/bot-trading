@@ -365,6 +365,44 @@ export interface ForexAccountsMap {
   forex_live?: string | null;
 }
 
+export interface AccountCapitalSnapshot {
+  environment: RuntimeEnvId;
+  account_id: string | null;
+  currency: string | null;
+  balance: number | null;
+  equity: number | null;
+  initial_balance: number | null;
+  unrealized_pnl: number | null;
+  used_margin: number | null;
+  free_margin: number | null;
+  open_positions: number;
+  risk_per_trade_pct: number;
+  risk_cap_pct: number;
+  risk_per_trade_amount: number | null;
+  risk_cap_amount: number | null;
+  synced_at: number | null;
+  equity_provenance?: string;
+}
+
+export type AccountCapitalsMap = Partial<Record<RuntimeEnvId, AccountCapitalSnapshot>>;
+
+export function formatAccountMoney(
+  value: number | null | undefined,
+  currency?: string | null,
+  opts?: { signed?: boolean; fallback?: string },
+): string {
+  const fallback = opts?.fallback ?? '—';
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const ccy = (currency ?? 'USD').toUpperCase();
+  const abs = Math.abs(value).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const sign = value < 0 ? '-' : opts?.signed && value > 0 ? '+' : '';
+  if (ccy === 'USD') return `${sign}$${abs}`;
+  return `${sign}${abs} ${ccy}`;
+}
+
 export interface RuntimeControlsResponse {
   controls: RuntimeControlItem[];
   halt: {
@@ -373,6 +411,7 @@ export interface RuntimeControlsResponse {
   };
   active_forex_environment?: 'forex_demo' | 'forex_live';
   forex_accounts?: ForexAccountsMap;
+  account_capitals?: AccountCapitalsMap;
 }
 
 export interface ControlActionPayload {

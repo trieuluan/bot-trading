@@ -1,3 +1,4 @@
+import { formatAccountMoney } from './c7-api';
 import type {
   AnalyticsSummaryResponse,
   PortfolioAccountSummary,
@@ -142,14 +143,16 @@ export function formatFeeDrag(
   feeDrag: number | null | undefined,
   sampleCount: number | undefined,
   totalTrades: number,
+  currency?: string | null,
 ): string {
   if (typeof feeDrag !== 'number' || !Number.isFinite(feeDrag)) {
     return 'unavailable';
   }
+  const formatted = formatAccountMoney(feeDrag, currency ?? 'USD');
   if (typeof sampleCount === 'number' && totalTrades > 0 && sampleCount < totalTrades) {
-    return `${formatUsdSigned(feeDrag)} (${sampleCount}/${totalTrades} lệnh)`;
+    return `${formatted} (${sampleCount}/${totalTrades} lệnh)`;
   }
-  return formatUsdSigned(feeDrag);
+  return formatted;
 }
 
 export const DEMO_UNIFIED_ORDERS: UnifiedOrderRow[] = [
@@ -364,7 +367,7 @@ export const DEMO_ANALYTICS_SUMMARY: AnalyticsSummaryResponse = {
       currency: 'USDT',
       cost_basis: 'modeled_exchange_fees_excludes_funding_and_slippage',
       balance: 5691.02,
-      equity: null,
+      equity: 5691.02,
       closed_trades: 78,
       low_sample: true,
       independent_sample_count: 42,
@@ -397,7 +400,7 @@ export const DEMO_ANALYTICS_SUMMARY: AnalyticsSummaryResponse = {
       currency: 'USD',
       cost_basis: 'broker_costs_unavailable',
       balance: 12768.49,
-      equity: null,
+      equity: 12768.49,
       closed_trades: 68,
       low_sample: true,
       independent_sample_count: 39,
