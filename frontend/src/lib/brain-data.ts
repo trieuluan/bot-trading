@@ -171,6 +171,7 @@ export function buildUnavailablePairOverview(
 export function mapBrainOverviewResponse(
   apiPairs: Array<{
     symbol: string;
+    env?: string;
     price: number | null;
     change_24h_pct: number | null;
     spread: number | null;
@@ -252,9 +253,13 @@ export function mapBrainOverviewResponse(
         baseline2rOutcome: ev.baseline_2r_outcome ?? null,
       };
     }
+    const pairForOverview: UnifiedPair =
+      pair.market === 'forex' && raw.env === 'live'
+        ? { ...pair, envLabel: 'LIVE' }
+        : pair;
     const primaryEval = evaluations[raw.primary_strategy_id];
     return {
-      pair,
+      pair: pairForOverview,
       price: raw.price,
       change24hPct: raw.change_24h_pct,
       spread: raw.spread,

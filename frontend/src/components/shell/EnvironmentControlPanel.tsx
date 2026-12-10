@@ -2,16 +2,18 @@ import { AlertTriangle, OctagonAlert, Play, RefreshCw, ShieldAlert, Square } fro
 import { useState } from 'react';
 import {
   getRuntimeControlDisplay,
+  type ForexAccountsMap,
   type RuntimeControlItem,
   type RuntimeEnvId,
 } from '../../lib/c7-api';
-import { EnvironmentControlModal, RUNTIME_ENV_META } from './EnvironmentControlModal';
+import { EnvironmentControlModal, getEnvironmentMeta } from './EnvironmentControlModal';
 
 interface EnvironmentControlPanelProps {
   controls: RuntimeControlItem[];
   haltedAll: boolean;
   loading: boolean;
   error: string | null;
+  forexAccounts?: ForexAccountsMap;
   onRefresh: () => Promise<void> | void;
 }
 
@@ -29,12 +31,15 @@ export function EnvironmentControlPanel({
   haltedAll,
   loading,
   error,
+  forexAccounts,
   onRefresh,
 }: EnvironmentControlPanelProps) {
   const [modalEnv, setModalEnv] = useState<RuntimeEnvId | null>(null);
   const [modalAction, setModalAction] = useState<'start' | 'stop'>('start');
 
   const controlMap = new Map(controls.map((c) => [c.environment, c]));
+  const demoOpen = Boolean(controlMap.get('forex_demo')?.enabled && controlMap.get('forex_demo')?.mode === 'open');
+  const liveOpen = Boolean(controlMap.get('forex_live')?.enabled && controlMap.get('forex_live')?.mode === 'open');
 
   function openModal(env: RuntimeEnvId, action: 'start' | 'stop') {
     setModalEnv(env);
@@ -52,7 +57,7 @@ export function EnvironmentControlPanel({
             Điều khiển Môi trường (Start / Stop)
           </h2>
           <p className="mt-0.5 text-xs text-text-muted">
-            Bật/tắt quyền mở lệnh mới độc lập theo từng môi trường · Stop = ngừng mở mới, vẫn giữ SL/TP bảo vệ.
+            Futures Paper chạy độc lập · Forex Demo và Forex Live loại trừ lẫn nhau (bật bên này tự tắt bên kia, điều khiển hoàn toàn trên UI).
           </p>
         </div>
 
@@ -93,7 +98,7 @@ export function EnvironmentControlPanel({
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
         {ENV_ORDER.map((envId) => {
-          const meta = RUNTIME_ENV_META[envId];
+          const meta = getEnvironmentMeta(envId, forexAccounts);
           const control = controlMap.get(envId);
           const display = getRuntimeControlDisplay(control, haltedAll, error);
           const isLive = meta.isLive;
@@ -187,7 +192,15 @@ export function EnvironmentControlPanel({
                   }`}
                 >
                   <Play size={13} aria-hidden="true" />
-                  <span>{isLive ? 'Start Live' : 'Start'}</span>
+                  <span>
+                    {envId === 'forex_demo' && liveOpen
+                      ? 'Bật Demo (Tắt Live)'
+                      : envId === 'forex_live' && demoOpen
+                        ? 'Bật Live (Tắt Demo)'
+                        : isLive
+                          ? 'Start Live'
+                          : 'Start'}
+                  </span>
                 </button>
 
                 <button
@@ -211,6 +224,8 @@ export function EnvironmentControlPanel({
         environment={modalEnv}
         action={modalAction}
         haltedAll={haltedAll}
+        controls={controls}
+        forexAccounts={forexAccounts}
         onClose={() => setModalEnv(null)}
         onCompleted={onRefresh}
       />

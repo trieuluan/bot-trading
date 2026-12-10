@@ -204,3 +204,111 @@ def test_worker_tick_blocked_when_switch_off(runner_clean):
     assert res and res[0]["status"] == "blocked"
     with db.Session() as s:
         assert s.query(RunnerPosition).count() == 0
+
+
+def test_forex_demo_and_live_are_mutually_exclusive_and_switch_active_account(client, monkeypatch):
+    monkeypatch.setenv("EXNESS_ACCOUNT_ID", "30000149831")
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "28000110257")
+    monkeypatch.setenv("EXNESS_API_KEY", "demo-key")
+    monkeypatch.setenv("EXNESS_PRIVATE_KEY", "00" * 32)
+    monkeypatch.setenv("EXNESS_LIVE_API_KEY", "live-key")
+    monkeypatch.setenv("EXNESS_LIVE_PRIVATE_KEY", "11" * 32)
+
+    start_demo = go(client, "forex_demo", "start", "fx-mutex-001").json()
+    assert start_demo["enabled"] is True
+    assert start_demo["active_forex_environment"] == "forex_demo"
+    assert exness_mode.active_mode() == "demo"
+    assert exness_mode.active_account_id() == "30000149831"
+    assert exness_mode.opening_configured() is True
+
+    # Step 1 for Live signals that forex_demo will be auto-stopped
+    live_ch = client.post("/api/controls/forex_live/start", json={}).json()
+    assert live_ch["requires_typed_environment"] is True
+    assert live_ch["will_auto_stop"] == "forex_demo"
+
+    # Step 2 for Live enables Live and auto-stops Demo in one atomic transaction
+    start_live = go(client, "forex_live", "start", "fx-mutex-002", confirm_environment="forex_live").json()
+    assert start_live["enabled"] is True
+    assert start_live["auto_stopped"] == "forex_demo"
+    assert start_live["active_forex_environment"] == "forex_live"
+    assert entries_open("forex_live") is True
+    assert entries_open("forex_demo") is False
+    assert exness_mode.active_mode() == "real"
+    assert exness_mode.active_account_id() == "28000110257"
+    assert exness_mode.opening_configured() is True
+
+    with Session() as s:
+        auto_audits = s.query(RuntimeControlAudit).filter_by(environment="forex_demo", action="stop").all()
+        assert len(auto_audits) >= 1 and auto_audits[-1].now_enabled is False
+
+    # Stopping Live keeps Exness attached to Live in manage_only mode until Demo is started
+    stop_live = go(client, "forex_live", "stop", "fx-mutex-003").json()
+    assert stop_live["enabled"] is False
+    assert entries_open("forex_live") is False
+    assert entries_open("forex_demo") is False
+    assert exness_mode.active_mode() == "real"
+    assert exness_mode.execution_configured() is True
+    assert exness_mode.opening_configured() is False
+
+    # Re-starting Demo switches back to Demo seamlessly
+    back_demo = go(client, "forex_demo", "start", "fx-mutex-004").json()
+    assert back_demo["enabled"] is True
+    assert back_demo["active_forex_environment"] == "forex_demo"
+    assert exness_mode.active_mode() == "demo"
+    assert exness_mode.active_account_id() == "30000149831"
+
+    controls_payload = client.get("/api/controls").json()
+    assert controls_payload["active_forex_environment"] == "forex_demo"
+    assert controls_payload["forex_accounts"] == {"forex_demo": "30000149831", "forex_live": "28000110257"}
+
+
+def test_runner_controller_hot_swaps_and_c6_checks_expected_mode(runner_clean, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from backend.app.db import ExnessExecutionState
+
+    monkeypatch.setenv("EXNESS_ACCOUNT_ID", "30000149831")
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "28000110257")
+    monkeypatch.setenv("EXNESS_API_KEY", "demo-key")
+    monkeypatch.setenv("EXNESS_PRIVATE_KEY", "00" * 32)
+    monkeypatch.setenv("EXNESS_LIVE_API_KEY", "live-key")
+    monkeypatch.setenv("EXNESS_LIVE_PRIVATE_KEY", "11" * 32)
+
+    connected = []
+    closed = []
+
+    def fake_connect(mode=None):
+        acc = "28000110257" if mode == "real" else "30000149831"
+        connected.append((mode, acc))
+        return SimpleNamespace(
+            account_id=acc,
+            client=SimpleNamespace(close=lambda: closed.append(acc)),
+        )
+
+    monkeypatch.setattr("backend.app.exness_feed.connect_exness", fake_connect)
+    ctrl = w.ExnessRuntimeController(["XAUUSD"])
+
+    set_switch("forex_live", False)
+    set_switch("forex_demo", True)
+    targets_demo, c6_demo = ctrl.sync_targets()
+    assert len(targets_demo) == 4
+    assert all(t.account == "30000149831" and t.mode == "demo" for t in targets_demo)
+
+    now = int(time.time())
+    with Session.begin() as s:
+        s.add(ExnessExecutionState(account="30000149831", enabled=True, started_at=1, snapshot={
+            "stop_management_available": True, "account_mode": "demo", "verified_at": now}))
+        s.add(ExnessExecutionState(account="28000110257", enabled=True, started_at=1, snapshot={
+            "stop_management_available": True, "account_mode": "real", "verified_at": now}))
+    assert c6_demo() is True
+    assert w.c6_passed("28000110257", now=now, expected_mode="demo") is False
+    assert w.c6_passed("28000110257", now=now, expected_mode="real") is True
+
+    set_switch("forex_demo", False)
+    set_switch("forex_live", True)
+    targets_live, c6_live = ctrl.sync_targets()
+    assert "30000149831" in closed
+    assert all(t.account == "28000110257" and t.mode == "live" for t in targets_live)
+    assert c6_live() is True
+    ctrl.close()

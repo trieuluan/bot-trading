@@ -3,7 +3,6 @@
 import argparse
 import json
 import math
-import os
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
@@ -12,7 +11,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .db import Session, Workspace, WorkspaceCandle, WorkspaceFeedState, utcnow
 from .exness import ExnessError, ExnessReadOnly
-from .exness_mode import live_mode, verify_live_account
+from .exness_mode import active_mode, live_mode, verify_live_account
 from .forex_symbols import checked_symbol, configured_symbols
 
 WORKSPACE = "exness_forex"
@@ -20,14 +19,22 @@ FRAMES = {"15m": ("M15", 900), "1h": ("H1", 3600), "4h": ("H4", 14400)}
 HISTORY_FRAMES = {**FRAMES, "1m": ("M1", 60)}
 
 
-def connect_exness():
-    if os.getenv("EXNESS_ENVIRONMENT", "demo") not in ("demo", "real"):
+def connect_exness(mode=None):
+    target_mode = mode or active_mode()
+    if target_mode not in ("demo", "real"):
         raise ExnessError("Unsupported Exness environment")
-    api = ExnessReadOnly.from_env()
+    if mode is None:
+        api = ExnessReadOnly.from_env()
+    else:
+        try:
+            api = ExnessReadOnly.from_env(mode=target_mode)
+        except TypeError:
+            api = ExnessReadOnly.from_env()
     try:
         api.use_access_point()
-        if live_mode():
+        if target_mode == "real" or live_mode():
             verify_live_account(api)
+        api._mode = target_mode
         limits = api.limits()["limits"]["rest"]
         method = next(row for row in limits["methods"] if row["api_operation_id"] == "getCandleHistory")
         cap = method["limits"]["max_candles_per_request"]

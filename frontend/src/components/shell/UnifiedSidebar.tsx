@@ -15,7 +15,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import type { RuntimeDisplayState } from '../../lib/c7-api';
+import type { RuntimeDisplayState, RuntimeEnvId } from '../../lib/c7-api';
 import {
   SHELL_NAV_ENTRIES,
   type ShellPageId,
@@ -42,11 +42,14 @@ interface UnifiedSidebarProps {
   haltedAll: boolean;
   paperLabel?: string;
   demoLabel?: string;
+  demoState?: RuntimeDisplayState;
   liveLabel?: string;
   liveState?: RuntimeDisplayState;
+  activeForexEnv?: 'forex_demo' | 'forex_live';
   onToggleCollapse: () => void;
   onCloseMobileMenu: () => void;
   onNavigate: (page: ShellPageId) => void;
+  onOpenControlModal?: (env: RuntimeEnvId, action: 'start' | 'stop') => void;
 }
 
 export function UnifiedSidebar({
@@ -56,11 +59,14 @@ export function UnifiedSidebar({
   haltedAll,
   paperLabel = 'Chờ API',
   demoLabel = 'Chờ API',
+  demoState = 'unavailable',
   liveLabel = 'Chờ API',
   liveState = 'unavailable',
+  activeForexEnv = 'forex_demo',
   onToggleCollapse,
   onCloseMobileMenu,
   onNavigate,
+  onOpenControlModal,
 }: UnifiedSidebarProps) {
   return (
     <>
@@ -184,17 +190,50 @@ export function UnifiedSidebar({
                   {paperLabel}
                 </strong>
               </div>
-              <div className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1 text-[11px]">
-                <span className="text-text-muted">Forex Demo</span>
-                <strong className="font-mono font-semibold text-[var(--env-demo-fg)] tabular-nums">
-                  {demoLabel}
-                </strong>
-              </div>
               <button
                 type="button"
-                onClick={() => onNavigate('risk')}
-                title="Mở điều khiển môi trường tại Rủi ro & Dừng"
-                className="flex w-full items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1 text-left text-[11px] transition-colors hover:border-border-base hover:bg-surface-3"
+                onClick={() => {
+                  if (onOpenControlModal) {
+                    onOpenControlModal('forex_demo', demoState === 'running' ? 'stop' : 'start');
+                  } else {
+                    onNavigate('risk');
+                  }
+                }}
+                title="Bấm để Bật / Dừng Forex Demo (tự động tắt Live)"
+                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left text-[11px] transition-colors ${
+                  activeForexEnv === 'forex_demo'
+                    ? 'border-[var(--env-demo-border)] bg-surface-3'
+                    : 'border-border-subtle bg-surface-2 hover:border-border-base hover:bg-surface-3'
+                }`}
+              >
+                <span className="text-text-muted">Forex Demo</span>
+                <strong
+                  className={`font-mono font-semibold tabular-nums ${
+                    demoState === 'running'
+                      ? 'text-bull'
+                      : demoState === 'manage_only'
+                        ? 'text-[var(--warn-text)]'
+                        : 'text-[var(--env-demo-fg)]'
+                  }`}
+                >
+                  {demoLabel}
+                </strong>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenControlModal) {
+                    onOpenControlModal('forex_live', liveState === 'running' ? 'stop' : 'start');
+                  } else {
+                    onNavigate('risk');
+                  }
+                }}
+                title="Bấm để Bật / Dừng Forex Live (tự động tắt Demo)"
+                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left text-[11px] transition-colors ${
+                  activeForexEnv === 'forex_live'
+                    ? 'border-bear-border bg-surface-3'
+                    : 'border-border-subtle bg-surface-2 hover:border-border-base hover:bg-surface-3'
+                }`}
               >
                 <span className="text-text-muted">Forex Live</span>
                 <strong

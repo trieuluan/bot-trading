@@ -3,6 +3,7 @@ import { AppShell } from './components/shell/AppShell';
 import {
   fetchRuntimeControls,
   getRuntimeControlDisplay,
+  type ForexAccountsMap,
   type RuntimeControlItem,
 } from './lib/c7-api';
 import { useShellRoute } from './lib/shell-router';
@@ -14,6 +15,8 @@ export default function App() {
   const [haltModalOpen, setHaltModalOpen] = useState(false);
   const [haltedAll, setHaltedAll] = useState(false);
   const [controls, setControls] = useState<RuntimeControlItem[]>([]);
+  const [activeForexEnv, setActiveForexEnv] = useState<'forex_demo' | 'forex_live'>('forex_demo');
+  const [forexAccounts, setForexAccounts] = useState<ForexAccountsMap>({});
   const [controlsLoading, setControlsLoading] = useState(true);
   const [controlsError, setControlsError] = useState<string | null>(null);
 
@@ -22,6 +25,12 @@ export default function App() {
     try {
       const data = await fetchRuntimeControls();
       setControls(data.controls ?? []);
+      if (data.active_forex_environment) {
+        setActiveForexEnv(data.active_forex_environment);
+      }
+      if (data.forex_accounts) {
+        setForexAccounts(data.forex_accounts);
+      }
       setControlsError(null);
       if (typeof data.halt?.latched === 'boolean') {
         setHaltedAll(data.halt.latched);
@@ -83,8 +92,13 @@ export default function App() {
       apiConnected={apiConnected}
       paperLabel={paperDisplay.shortLabel}
       demoLabel={demoDisplay.shortLabel}
+      demoState={demoDisplay.state}
       liveLabel={liveDisplay.shortLabel}
       liveState={liveDisplay.state}
+      activeForexEnv={activeForexEnv}
+      controls={controls}
+      forexAccounts={forexAccounts}
+      onRefreshControls={loadControls}
       haltModalOpen={haltModalOpen}
       onHaltModalOpenChange={setHaltModalOpen}
       haltedAll={haltedAll}
@@ -100,6 +114,7 @@ export default function App() {
         haltedAll={haltedAll}
         apiConnected={apiConnected}
         controls={controls}
+        forexAccounts={forexAccounts}
         controlsLoading={controlsLoading}
         controlsError={controlsError}
         onRefreshControls={loadControls}

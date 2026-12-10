@@ -206,7 +206,10 @@ export function ChartWorkspacePage({
             <span className="font-mono text-xs font-semibold text-text-primary tabular-nums">
               {formatPairPrice(displayPrice, pair.decimals)}
             </span>
-            <EnvironmentBadge env={pair.env} label={pair.envLabel} />
+            <EnvironmentBadge
+              env={overview.pair.envLabel === 'LIVE' ? 'live' : pair.env}
+              label={overview.pair.envLabel}
+            />
             <EvalStateBadge
               state={overview.evalState}
               label={overview.signalLabel}

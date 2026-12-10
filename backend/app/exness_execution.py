@@ -26,7 +26,14 @@ from .db import (
 )
 from .exness import ExnessError
 from .exness_demo_client import ExnessDemoClient, ExnessLiveClient, positive_decimal, validate_quote
-from .exness_mode import execution_configured, live_mode, live_risk_limits, opening_configured
+from .exness_mode import (
+    active_account_id,
+    demo_account_id,
+    execution_configured,
+    live_mode,
+    live_risk_limits,
+    opening_configured,
+)
 from .forex_position_groups import group_page, position_groups
 from .forex_symbols import configured_symbols, request_symbol
 
@@ -34,11 +41,7 @@ router = APIRouter(prefix="/api/workspaces/exness_forex/execution")
 
 
 def enabled():
-    return (
-        os.getenv("EXNESS_ENVIRONMENT") in ("demo", "real")
-        and execution_configured()
-        and bool(configured_symbols())
-    )
+    return bool(active_account_id()) and execution_configured() and bool(configured_symbols())
 
 
 def execution_client(api):
@@ -77,7 +80,8 @@ def live_quote(symbol="XAUUSD"):
             if line.startswith(b"data: "):
                 data = json.loads(line[6:])
                 if data.get("symbol") == symbol and data.get("status") == "live":
-                    if live_mode() and data.get("account") != os.getenv("EXNESS_ACCOUNT_ID", "").strip():
+                    expected_acc = active_account_id()
+                    if live_mode() and expected_acc and data.get("account") != expected_acc:
                         raise ExnessError("Live quote account mismatch")
                     return validate_quote(data.get("quote") or {})
     raise ExnessError(f"Fresh {symbol} quote unavailable")
@@ -168,20 +172,31 @@ def verify_and_sync_account(api, now=None):
     if not enabled():
         return "disabled"
     beat(api.account_id, now)
+    is_live = live_mode()
     client = execution_client(api)
     client.verify_account()
-    probe_symbol = next(
-        (sym for sym in configured_symbols() if sym in getattr(api, "available_instruments", configured_symbols())),
-        configured_symbols()[0],
-    )
-    client.prepare(probe_symbol, require_flat=False)
+    avail = getattr(api, "available_instruments", configured_symbols())
+    candidates = [sym for sym in configured_symbols() if sym in avail] or [configured_symbols()[0]]
+    last_market_err = None
+    for probe_symbol in candidates:
+        try:
+            client.prepare(probe_symbol, require_flat=False)
+            last_market_err = None
+            break
+        except ExnessError as exc:
+            if "Market execution unavailable" in str(exc):
+                last_market_err = exc
+                continue
+            raise
+    if last_market_err is not None:
+        raise last_market_err
     broker = client.snapshot()
     with Session.begin() as session:
         state = session.get(ExnessExecutionState, api.account_id)
         if state is None:
             state = ExnessExecutionState(
                 account=api.account_id,
-                enabled=not live_mode(),
+                enabled=not is_live,
                 started_at=now,
                 snapshot={"history_from": now - 86400},
             )
@@ -191,8 +206,8 @@ def verify_and_sync_account(api, now=None):
             "heartbeat": now,
             "broker": broker,
             "error": None,
-            "demo_verified": not live_mode(),
-            "account_mode": "real" if live_mode() else "demo",
+            "demo_verified": not is_live,
+            "account_mode": "real" if is_live else "demo",
             "verified_at": now,
             "stop_management_available": bool(getattr(client, "can_modify", False)),
         }
@@ -356,8 +371,9 @@ def execution_account_rows(account, symbol):
 @router.get("/history/demo")
 def demo_history(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), symbol: str = "XAUUSD"):
     request_symbol(symbol)
-    active_account = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
-    account = os.getenv("EXNESS_PREVIOUS_DEMO_ACCOUNT_ID", "").strip() if live_mode() else active_account
+    active_account = active_account_id()
+    prev_demo = os.getenv("EXNESS_PREVIOUS_DEMO_ACCOUNT_ID", "").strip()
+    account = (prev_demo or demo_account_id()) if live_mode() else active_account
     if not account or (live_mode() and account == active_account):
         raise HTTPException(404, "Demo history is not configured")
 
@@ -391,7 +407,7 @@ def execution_summary(
     if view not in ("tickets", "setups") or status not in ("all", "open", "closed", "bot"):
         raise HTTPException(422, "Unsupported execution view or status")
     request_symbol(symbol)
-    account = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+    account = active_account_id()
     state, broker, runner_rows, rows = execution_account_rows(account, symbol)
     meta = state.snapshot if state else {}
     heartbeat = meta.get("heartbeat")
@@ -501,7 +517,7 @@ def control(body: ExecutionControl, symbol: str = "XAUUSD", account: str | None 
     request_symbol(symbol)
     if not enabled():
         raise HTTPException(409, "Exness execution not configured")
-    selected_account = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+    selected_account = active_account_id()
     if (live_mode() or account is not None) and account != selected_account:
         raise HTTPException(409, "Exness account selection changed")
     with Session.begin() as session:

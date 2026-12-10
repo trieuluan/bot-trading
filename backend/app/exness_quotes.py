@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import math
-import os
 import time
 from collections import deque
 from datetime import datetime
@@ -15,7 +14,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from .exness import ExnessError, ExnessReadOnly, signed_headers
-from .exness_mode import live_mode, verify_live_account
+from .exness_mode import active_account_id, data_enabled, live_mode, verify_live_account
 from .forex_symbols import SYMBOLS, configured_symbols, request_symbol
 
 TICKS_PATH = "/v1/server-events/accounts/{account_id}/ws/ticks"
@@ -85,6 +84,24 @@ class QuoteStream:
         self.recovery_api = None
         self.recovery_after = 0
         self.recovery_attempts = {}
+        self.active_account = None
+        self._ws = None
+        self._loop = None
+        self._wakeup = None
+        self._mode_switch_requested = False
+
+    def notify_mode_changed(self):
+        """Interrupt active WebSocket stream so quotes reconnect to the newly selected Demo/Live account."""
+        target_acc = active_account_id()
+        if not data_enabled() or (self.active_account and self.active_account == target_acc):
+            return
+        self._mode_switch_requested = True
+        loop, ws, wakeup = self._loop, self._ws, self._wakeup
+        if loop is not None and not loop.is_closed():
+            if ws is not None:
+                loop.call_soon_threadsafe(lambda s=ws: asyncio.create_task(s.close()))
+            if wakeup is not None:
+                loop.call_soon_threadsafe(wakeup.set)
 
     def accept_quote(self, quote, symbol="XAUUSD"):
         if symbol != "XAUUSD":
@@ -196,9 +213,32 @@ class QuoteStream:
         }
 
     def start(self):
-        if os.getenv("EXNESS_DATA_ENABLED", "false").lower() == "true":
+        if data_enabled():
             self.status = "connecting"
             self.task = asyncio.create_task(self.run())
+
+    async def _sleep_or_wakeup(self, seconds):
+        if self._wakeup is None:
+            await asyncio.sleep(seconds)
+            return
+        self._wakeup.clear()
+        sleep_task = asyncio.create_task(asyncio.sleep(seconds))
+        wake_task = asyncio.create_task(self._wakeup.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (sleep_task, wake_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if sleep_task in done:
+                sleep_task.result()
+        except BaseException:
+            for task in (sleep_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            raise
 
     async def stop(self):
         if self.task:
@@ -209,6 +249,8 @@ class QuoteStream:
                 pass
             self.task = None
         self.status = "disabled"
+        self.active_account = None
+        self._ws = None
         if self.recovery_task:
             await self.recovery_task
             self.recovery_task = None
@@ -217,20 +259,26 @@ class QuoteStream:
             self.recovery_api = None
 
     async def run(self):
+        self._loop = asyncio.get_running_loop()
+        self._wakeup = asyncio.Event()
         while True:
+            self._mode_switch_requested = False
             await self.run_once()
+            if self._mode_switch_requested:
+                continue
             if self.status not in ("unavailable", "rate_limited"):
                 return
-            await asyncio.sleep(60)
+            await self._sleep_or_wakeup(60)
 
     async def run_once(self):
         api = None
         try:
-            if os.getenv("EXNESS_ENVIRONMENT", "demo") not in ("demo", "real"):
-                raise ValueError("Unsupported Exness environment")
             api = ExnessReadOnly.from_env()
+            self.active_account = api.account_id
             setup_delay = 60
             while True:
+                if self._mode_switch_requested:
+                    return
                 try:
                     minimum_delay, subscription = await asyncio.to_thread(stream_config, api)
                     break
@@ -238,11 +286,13 @@ class QuoteStream:
                     if not exc.rate_limited:
                         raise
                     self.status = "rate_limited"
-                    await asyncio.sleep(max(setup_delay, exc.retry_after))
+                    await self._sleep_or_wakeup(max(setup_delay, exc.retry_after))
                     setup_delay = min(setup_delay * 2, 300)
             delay = minimum_delay
             path = TICKS_PATH.format(account_id=api.account_id)
             while True:
+                if self._mode_switch_requested:
+                    return
                 self.status = "connecting"
                 opened, cause = time.time(), "closed"
                 self.markets.clear()
@@ -262,9 +312,13 @@ class QuoteStream:
                         ping_interval=20,
                         ping_timeout=20,
                     ) as socket:
+                        self._ws = socket
                         await socket.send(subscription)
                         self.status = "connected"
                         async for raw in socket:
+                            if self._mode_switch_requested:
+                                cause = "mode_switch"
+                                break
                             message = json.loads(raw)
                             if isinstance(message, dict) and message.get("error"):
                                 error = message["error"]
@@ -299,7 +353,7 @@ class QuoteStream:
                             return
                 except ConnectionClosed as exc:
                     cause = f"ws_close_{exc.rcvd.code if exc.rcvd else 'none'}"
-                    if exc.rcvd and exc.rcvd.code not in (1000, 1001, 1006, 1011, 1012, 1013):
+                    if not self._mode_switch_requested and exc.rcvd and exc.rcvd.code not in (1000, 1001, 1006, 1011, 1012, 1013):
                         self.status = "rejected"
                         return
                 except (OSError, TimeoutError) as exc:
@@ -311,21 +365,28 @@ class QuoteStream:
                     self.status = "rate_limited"
                     delay = max(delay, exc.retry_after)
                 finally:
+                    self._ws = None
                     logging.warning("Exness quote websocket ended: cause=%s uptime=%.1fs retry_in=%ss",
                                     cause, time.time() - opened, delay)
                     for symbol in tuple(entry_subscribers):
                         publish_entry({"status": "disconnected", "symbol": symbol})
                         for symbol in tuple(chart_subscribers):
                             publish_chart(symbol)
+                if self._mode_switch_requested:
+                    return
                 if self.status != "rate_limited":
                     self.status = "reconnecting"
-                await asyncio.sleep(delay)
+                await self._sleep_or_wakeup(delay)
                 delay = max(minimum_delay, min(delay * 2, 300))
         except ExnessError as exc:
             self.status = "rate_limited" if "rate limit" in str(exc) else "unavailable"
         except (ValueError, KeyError, TypeError, StopIteration, InvalidHandshake):
             self.status = "unavailable"
         finally:
+            self._ws = None
+            if self.recovery_api is not None:
+                self.recovery_api.client.close()
+                self.recovery_api = None
             if api:
                 api.client.close()
 
@@ -354,7 +415,7 @@ async def quote_events(symbol: str = "XAUUSD", purpose: str = "chart", frame: st
     request_symbol(symbol)
     if frame not in CHART_FRAMES:
         raise HTTPException(422, "Unsupported chart timeframe")
-    account = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+    account = quotes.active_account or active_account_id()
     async def events():
         if purpose == "entry":
             queue = asyncio.Queue(maxsize=256)

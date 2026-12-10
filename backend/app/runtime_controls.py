@@ -24,6 +24,7 @@ from .db import (
 )
 
 ENVIRONMENTS = ("futures_paper", "forex_demo", "forex_live")
+FOREX_MUTEX = {"forex_demo": "forex_live", "forex_live": "forex_demo"}
 CHALLENGE_TTL = 300
 
 router = APIRouter(prefix="/api/controls", tags=["controls"])
@@ -46,8 +47,10 @@ def require_entry_switch(session, environment):
         raise RuntimeError(f"Runtime switch off or unavailable: {environment}")
 
 
-def exness_environment():
-    return "forex_live" if os.getenv("EXNESS_ENVIRONMENT") == "real" else "forex_demo"
+def exness_environment(session=None):
+    from .exness_mode import active_exness_environment
+
+    return active_exness_environment(session)
 
 
 def _principal(request):
@@ -62,14 +65,21 @@ def _view(row):
 
 @router.get("")
 def list_controls():
+    from .exness_mode import demo_account_id, live_account_id
+
     with Session() as session:
         rows = {r.environment: r for r in session.scalars(select(RuntimeControl))}
         halt = session.get(RiskHaltState, 1)
+        active_fx = exness_environment(session)
     items = [_view(rows[e]) if e in rows else
              {"environment": e, "enabled": False, "mode": "manage_only", "changed_by": None,
               "changed_at": None, "reason": "missing row: treated as off"} for e in ENVIRONMENTS]
-    return {"controls": items, "halt": {"latched": True if halt is None else halt.halted,
-                                        "reason": halt.reason if halt else "state unavailable"}}
+    return {
+        "controls": items,
+        "halt": {"latched": True if halt is None else halt.halted, "reason": halt.reason if halt else "state unavailable"},
+        "active_forex_environment": active_fx,
+        "forex_accounts": {"forex_demo": demo_account_id() or None, "forex_live": live_account_id() or None},
+    }
 
 
 class ControlAction(BaseModel):
@@ -90,14 +100,22 @@ def _apply(environment, action: Literal["start", "stop"], payload: ControlAction
     if not os.getenv("APP_PASSWORD"):
         raise HTTPException(503, "Runtime controls require configured authentication")
     principal, now = _principal(request), datetime.now(timezone.utc)
+    auto_stopped = None
+    active_fx = None
     with Session.begin() as session:
         if payload.confirmation_token is None:
             token = secrets.token_urlsafe(32)
             session.add(RuntimeControlChallenge(
                 token_hash=hashlib.sha256(token.encode()).hexdigest(), environment=environment, action=action,
                 principal=principal, expires_at=now + timedelta(seconds=CHALLENGE_TTL), consumed=False))
+            will_auto_stop = None
+            if environment in FOREX_MUTEX and action == "start":
+                peer = session.get(RuntimeControl, FOREX_MUTEX[environment])
+                if peer and peer.enabled and peer.mode == "open":
+                    will_auto_stop = FOREX_MUTEX[environment]
             return {"confirmation_required": True, "confirmation_token": token, "expires_in_seconds": CHALLENGE_TTL,
-                    "requires_typed_environment": environment == "forex_live" and action == "start"}
+                    "requires_typed_environment": environment == "forex_live" and action == "start",
+                    "will_auto_stop": will_auto_stop}
         if not payload.idempotency_key:
             raise HTTPException(422, "idempotency_key required")
         done = session.scalar(select(RuntimeControlAudit).where(
@@ -106,7 +124,7 @@ def _apply(environment, action: Literal["start", "stop"], payload: ControlAction
             if (done.environment, done.action, done.principal) != (environment, action, principal):
                 raise HTTPException(409, "Idempotency key already used for another request")
             return {"confirmation_required": False, "replayed": True, "environment": environment,
-                    "enabled": done.now_enabled}
+                    "enabled": done.now_enabled, "active_forex_environment": exness_environment(session)}
         if environment == "forex_live" and action == "start" and not hmac.compare_digest(
                 (payload.confirm_environment or "").encode(), environment.encode()):
             raise HTTPException(422, "Type the environment name to enable Live")
@@ -117,7 +135,21 @@ def _apply(environment, action: Literal["start", "stop"], payload: ControlAction
                 != (environment, action, principal) or _aware(challenge.expires_at) <= now):
             raise HTTPException(409, "Invalid, used or expired confirmation token")
         challenge.consumed = True
-        row = session.scalar(select(RuntimeControl).where(RuntimeControl.environment == environment).with_for_update())
+        if environment in FOREX_MUTEX and action == "start":
+            locked_rows = list(
+                session.scalars(
+                    select(RuntimeControl)
+                    .where(RuntimeControl.environment.in_(("forex_demo", "forex_live")))
+                    .order_by(RuntimeControl.environment)
+                    .with_for_update()
+                )
+            )
+            rows_by_env = {r.environment: r for r in locked_rows}
+            row = rows_by_env.get(environment)
+            peer = rows_by_env.get(FOREX_MUTEX[environment])
+        else:
+            row = session.scalar(select(RuntimeControl).where(RuntimeControl.environment == environment).with_for_update())
+            peer = None
         if row is None:
             raise HTTPException(503, "Runtime control row missing; run migrations")
         was, enabled = row.enabled and row.mode == "open", action == "start"
@@ -128,9 +160,31 @@ def _apply(environment, action: Literal["start", "stop"], payload: ControlAction
             at=now, environment=environment, action=action, principal=principal,
             idempotency_key=payload.idempotency_key, token_hash=digest, was_enabled=was, now_enabled=enabled,
             halted=None if halt is None else halt.halted, reason=payload.reason))
+        if peer is not None and (peer.enabled or peer.mode == "open"):
+            peer_was = bool(peer.enabled and peer.mode == "open")
+            auto_reason = f"Tự động tắt khi bật {environment}"
+            peer.enabled, peer.mode = False, "manage_only"
+            peer.changed_by, peer.changed_at, peer.reason = principal, now, auto_reason
+            session.add(RuntimeControlAudit(
+                at=now, environment=peer.environment, action="stop", principal=principal,
+                idempotency_key=f"{payload.idempotency_key[:57]}:auto", token_hash=digest,
+                was_enabled=peer_was, now_enabled=False,
+                halted=None if halt is None else halt.halted, reason=auto_reason))
+            auto_stopped = peer.environment
+        session.flush()
+        active_fx = exness_environment(session)
         # Start never clears the HALT latch; entries stay blocked until a manual rearm.
-        return {"confirmation_required": False, "environment": environment, "enabled": enabled,
-                "halted": True if halt is None else halt.halted}
+        result = {"confirmation_required": False, "environment": environment, "enabled": enabled,
+                  "halted": True if halt is None else halt.halted, "auto_stopped": auto_stopped,
+                  "active_forex_environment": active_fx}
+    if environment in FOREX_MUTEX:
+        try:
+            from .exness_quotes import quotes
+
+            quotes.notify_mode_changed()
+        except Exception:
+            pass
+    return result
 
 
 @router.post("/{environment}/start")

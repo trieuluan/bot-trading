@@ -1,12 +1,11 @@
 """Bot Brain live API endpoints: 21-pair evaluation overview and 4-plugin validation telemetry."""
 
 import math
-import os
 import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from . import risk_caps, strategies
 from .db import (
@@ -17,11 +16,13 @@ from .db import (
     PaperWallet,
     RiskCapEpoch,
     RiskCapEpochRuntime,
+    RunnerEvaluation,
     RunnerPosition,
     Session,
     WorkspaceCandle,
 )
 from .execution_policy import policy_summary
+from .exness_mode import active_account_id, live_mode
 from .exness_quotes import quotes
 from .forex_symbols import SYMBOLS as FOREX_SYMBOLS
 from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
@@ -419,7 +420,8 @@ def brain_overview():
         except Exception:
             mexc_equity = 10000.0
 
-        exness_acc = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+        exness_acc = active_account_id()
+        is_fx_live = live_mode(session)
         exness_state = session.get(ExnessExecutionState, exness_acc) if exness_acc else None
         exness_broker_eq = (
             (((exness_state.snapshot if exness_state else None) or {}).get("broker") or {}).get("account_state") or {}
@@ -435,6 +437,8 @@ def brain_overview():
         pos_by_key: dict[tuple[str, str], list[RunnerPosition]] = {}
         risk_sum_by_venue = {"mexc": 0.0, "exness": 0.0}
         for p in active_pos:
+            if p.venue == "exness" and exness_acc and p.account != exness_acc:
+                continue
             pos_by_key.setdefault((p.venue, p.symbol), []).append(p)
             if p.venue in risk_sum_by_venue and p.risk and math.isfinite(p.risk):
                 risk_sum_by_venue[p.venue] += float(p.risk)
@@ -442,12 +446,17 @@ def brain_overview():
         mexc_risk_pct = (risk_sum_by_venue["mexc"] / mexc_equity * 100.0) if mexc_equity > 0 else None
         exness_risk_pct = (risk_sum_by_venue["exness"] / exness_equity * 100.0) if exness_equity > 0 else None
 
-        all_traces = session.scalars(
-            select(EvaluationTrace)
-            .where(EvaluationTrace.strategy.in_(STRATEGY_IDS))
-            .order_by(EvaluationTrace.as_of.desc())
-            .limit(800)
-        ).all()
+        trace_stmt = select(EvaluationTrace).where(EvaluationTrace.strategy.in_(STRATEGY_IDS))
+        if exness_acc:
+            trace_stmt = trace_stmt.outerjoin(
+                RunnerEvaluation, RunnerEvaluation.id == EvaluationTrace.id
+            ).order_by(
+                EvaluationTrace.as_of.desc(),
+                case((RunnerEvaluation.account == exness_acc, 1), else_=0).desc(),
+            )
+        else:
+            trace_stmt = trace_stmt.order_by(EvaluationTrace.as_of.desc())
+        all_traces = session.scalars(trace_stmt.limit(1200)).all()
         traces_map: dict[tuple[str, str, str], list[EvaluationTrace]] = {}
         for tr in all_traces:
             bucket = traces_map.setdefault((tr.market, tr.symbol, tr.strategy), [])
@@ -478,7 +487,7 @@ def brain_overview():
                     symbol=sym,
                     market="forex",
                     venue="Exness",
-                    env="demo",
+                    env="live" if is_fx_live else "demo",
                     market_info=_exness_market_info(session, sym, now),
                     traces_by_strat=per_strat,
                     active_positions=pos_by_key.get(("exness", sym), []),

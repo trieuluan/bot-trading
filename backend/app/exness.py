@@ -85,13 +85,22 @@ class ExnessReadOnly:
         self.rate_limit_until = 0
 
     @classmethod
-    def from_env(cls):
-        names = ("EXNESS_API_KEY", "EXNESS_PRIVATE_KEY", "EXNESS_ACCOUNT_ID", "EXNESS_API_BASE_URL")
-        values = [os.getenv(name, "").strip() for name in names]
+    def from_env(cls, mode=None):
+        from .exness_mode import active_credentials, active_mode
+
+        target_mode = mode or active_mode()
+        values = active_credentials(target_mode)
+        names = (
+            ("EXNESS_LIVE_API_KEY", "EXNESS_LIVE_PRIVATE_KEY", "EXNESS_LIVE_ACCOUNT_ID", "EXNESS_LIVE_API_BASE_URL")
+            if target_mode == "real" and os.getenv("EXNESS_LIVE_ACCOUNT_ID", "").strip()
+            else ("EXNESS_API_KEY", "EXNESS_PRIVATE_KEY", "EXNESS_ACCOUNT_ID", "EXNESS_API_BASE_URL")
+        )
         missing = [name for name, value in zip(names, values) if not value]
         if missing:
             raise ExnessError("Missing " + ", ".join(missing))
-        return cls(*values)
+        inst = cls(*values)
+        inst._mode = target_mode
+        return inst
 
     def get(self, path, params=None):
         if not path.startswith("/v1/") or "?" in path or "#" in path:

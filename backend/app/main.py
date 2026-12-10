@@ -31,6 +31,7 @@ from .exness_execution import enabled as demo_execution_enabled
 from .exness_execution import max_positions, max_positions_per_symbol
 from .exness_execution import router as execution_router
 from .exness_feed import feed_summary
+from .exness_mode import active_account_id, active_mode
 from .exness_quotes import quotes
 from .exness_quotes import router as quotes_router
 from .feed import load_candles, save_candles
@@ -410,7 +411,7 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
                     instrument["profile"],
                     int(time.time()),
                     session,
-                    account=os.getenv("EXNESS_ACCOUNT_ID", "unconfigured"),
+                    account=active_account_id() or "unconfigured",
                     symbol=symbol,
                 ),
             }
@@ -431,7 +432,7 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
         status = "error"
     return {
         "workspace": identity,
-        "account_mode": "real" if os.getenv("EXNESS_ENVIRONMENT") == "real" else "demo",
+        "account_mode": active_mode(),
         "instrument": instrument,
         "market_session": session_status,
         "mode": "demo_execution" if demo_execution_enabled() else "demo_read_only",
@@ -450,7 +451,7 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
 @app.get("/api/workspaces/exness_forex/markets")
 def forex_markets():
     now = int(time.time())
-    account = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+    account = active_account_id()
     with Session() as session:
         state = session.get(ExnessExecutionState, account)
         meta = state.snapshot if state else {}

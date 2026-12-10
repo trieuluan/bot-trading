@@ -287,7 +287,10 @@ class ExnessDemoBroker:
         }
         if target is not None:
             body["take_profit_price"] = format(Decimal(str(target)).quantize(tick), "f")
-        self.client.mutate("POST", key, body, quote_source=self.quote_source, build=lambda _q: body)
+        kwargs = {"quote_source": self.quote_source, "build": lambda _q: body}
+        if getattr(self.client, "is_live", False):
+            kwargs["on_submit"] = lambda _s: None
+        self.client.mutate("POST", key, body, **kwargs)
         return {"status": "accepted", "broker_order_id": f"pending:{key[:32]}", "stop_attached": True}
 
     def submit_dynamic(self, key, symbol, side, size, stop, tp1, tp2, split=False):
@@ -329,8 +332,9 @@ class ExnessDemoBroker:
         if tp2 is not None:
             body2["take_profit_price"] = format(Decimal(str(tp2)).quantize(tick), "f")
 
-        self.client.mutate("POST", f"{key}:tp1", body1, quote_source=self.quote_source, build=lambda _q: body1)
-        self.client.mutate("POST", key, body2, quote_source=self.quote_source, build=lambda _q: body2)
+        on_sub = {"on_submit": lambda _s: None} if getattr(self.client, "is_live", False) else {}
+        self.client.mutate("POST", f"{key}:tp1", body1, quote_source=self.quote_source, build=lambda _q: body1, **on_sub)
+        self.client.mutate("POST", key, body2, quote_source=self.quote_source, build=lambda _q: body2, **on_sub)
         return {
             "status": "accepted",
             "broker_order_id": f"pending:{key[:32]}",

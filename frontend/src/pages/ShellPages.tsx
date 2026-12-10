@@ -17,6 +17,7 @@ import {
   fetchDemoHealth,
   getRuntimeControlDisplay,
   type DemoHealthResponse,
+  type ForexAccountsMap,
   type RuntimeControlItem,
 } from '../lib/c7-api';
 import {
@@ -42,6 +43,7 @@ interface ShellPageProps {
   haltedAll: boolean;
   apiConnected: boolean;
   controls: RuntimeControlItem[];
+  forexAccounts?: ForexAccountsMap;
   controlsLoading: boolean;
   controlsError: string | null;
   onRefreshControls: () => Promise<void> | void;
@@ -104,6 +106,7 @@ export function ShellPageContent({
   haltedAll,
   apiConnected,
   controls,
+  forexAccounts,
   controlsLoading,
   controlsError,
   onRefreshControls,
@@ -287,6 +290,7 @@ export function ShellPageContent({
         haltedAll={haltedAll}
         envFilter={envFilter}
         controls={controls}
+        forexAccounts={forexAccounts}
         controlsLoading={controlsLoading}
         controlsError={controlsError}
         onRefreshControls={onRefreshControls}
@@ -412,10 +416,12 @@ export function ShellPageContent({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
-                    <p className="text-[11px] text-text-muted">#28000110257 · Tiền thật · Xác nhận 2 bước</p>
+                    <p className="text-[11px] text-text-muted">
+                      {forexAccounts?.forex_live ? `#${forexAccounts.forex_live} · ` : ''}Tiền thật · Xác nhận 2 bước
+                    </p>
                   </div>
                   <EnvironmentBadge
-                    env={liveDisplay.isOpen && !haltedAll ? 'paper' : 'stopped'}
+                    env={liveDisplay.isOpen && !haltedAll ? 'live' : 'stopped'}
                     label={liveDisplay.shortLabel.toUpperCase()}
                   />
                 </div>

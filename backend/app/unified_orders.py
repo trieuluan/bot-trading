@@ -137,10 +137,20 @@ def orders():
                 )
             )
 
-        active = os.getenv("EXNESS_ACCOUNT_ID", "").strip()
+        from .exness_mode import active_account_id, demo_account_id, live_account_id
+
+        active = active_account_id()
+        demo_acc = demo_account_id()
+        live_acc = live_account_id()
         previous = os.getenv("EXNESS_PREVIOUS_DEMO_ACCOUNT_ID", "").strip()
-        accounts = {active: "live" if live_mode() else "demo"} if active else {}
-        if previous and previous != active:
+        accounts = {}
+        if demo_acc:
+            accounts[demo_acc] = "demo"
+        if live_acc:
+            accounts[live_acc] = "live"
+        if active and active not in accounts:
+            accounts[active] = "live" if live_mode() else "demo"
+        if previous and previous not in accounts:
             accounts[previous] = "demo"
         symbols = {account: set() for account in accounts}
         for deal in deals:
@@ -198,7 +208,7 @@ def orders():
                     "ticket": str(rp.broker_order_id or rp.id[:12]),
                     "symbol": rp.symbol,
                     "market": "forex",
-                    "environment": "demo",
+                    "environment": "live" if live_acc and rp.account == live_acc else "demo",
                     "side": rp.side,
                     "status": rp.status,
                     "strategy": rp.strategy,

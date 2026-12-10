@@ -1,7 +1,7 @@
-import { Activity, Eye, Lock, Shield } from 'lucide-react';
+import { Activity, Eye, Lock, Shield, ShieldAlert } from 'lucide-react';
 import type { EnvMode } from '../../lib/shell-config';
 
-export type BadgeEnv = EnvMode | 'stopped';
+export type BadgeEnv = EnvMode | 'live' | 'stopped';
 
 interface EnvironmentBadgeProps {
   env: BadgeEnv;
@@ -31,6 +31,13 @@ const ENV_META: Record<
     border: 'border-[var(--env-demo-border)]',
     fg: 'text-[var(--env-demo-fg)]',
     Icon: Eye,
+  },
+  live: {
+    defaultLabel: 'LIVE',
+    bg: 'bg-bear-bg',
+    border: 'border-[var(--accent-danger)]',
+    fg: 'text-[var(--bear-text)]',
+    Icon: ShieldAlert,
   },
   shadow: {
     defaultLabel: 'SHADOW',

@@ -12,13 +12,25 @@ os.environ["TRADING_MODE"] = "paper"
 
 @pytest.fixture(autouse=True)
 def database(monkeypatch):
-    monkeypatch.delenv("EXNESS_SYMBOLS", raising=False)
-    monkeypatch.delenv("APP_PASSWORD", raising=False)
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
-    monkeypatch.delenv("EXNESS_COMMISSION_PER_LOT_USD", raising=False)
-    monkeypatch.setenv("EXNESS_DEMO_EXECUTION_ENABLED", "false")
-    monkeypatch.setenv("EXNESS_DEMO_ORDERS_ENABLED", "false")
+    for var in (
+        "EXNESS_SYMBOLS",
+        "APP_PASSWORD",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "EXNESS_COMMISSION_PER_LOT_USD",
+        "EXNESS_ENVIRONMENT",
+        "EXNESS_ACCOUNT_ID",
+        "EXNESS_DEMO_ACCOUNT_ID",
+        "EXNESS_LIVE_ACCOUNT_ID",
+        "EXNESS_API_KEY",
+        "EXNESS_LIVE_API_KEY",
+        "EXNESS_PRIVATE_KEY",
+        "EXNESS_LIVE_PRIVATE_KEY",
+        "EXNESS_DEMO_EXECUTION_ENABLED",
+        "EXNESS_DEMO_ORDERS_ENABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("EXNESS_DATA_ENABLED", "false")
     from alembic import command
     from alembic.config import Config
 
@@ -75,10 +87,13 @@ def database(monkeypatch):
             session.add(RiskHaltState(id=1, halted=False, reason=None, updated_at=utcnow(), version=0))
         else:
             halt.halted, halt.reason, halt.version = False, None, 0
-        # Migration seeds every switch OFF; the suite starts with entries open (new tests turn them off).
+        # Migration seeds every switch OFF; tests start futures_paper and forex_demo open, forex_live manage_only (mutually exclusive).
         from backend.app.db import RuntimeControl
         for control in session.query(RuntimeControl).all():
-            control.enabled, control.mode = True, "open"
+            if control.environment == "forex_live":
+                control.enabled, control.mode = False, "manage_only"
+            else:
+                control.enabled, control.mode = True, "open"
         from backend.app.db import Workspace
         session.query(Workspace).filter(Workspace.id == "coverage").delete()  # leaked by test_status_api
         state = session.get(BotState, 1)

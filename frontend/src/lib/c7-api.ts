@@ -338,12 +338,19 @@ export interface RuntimeControlItem {
   reason: string | null;
 }
 
+export interface ForexAccountsMap {
+  forex_demo?: string | null;
+  forex_live?: string | null;
+}
+
 export interface RuntimeControlsResponse {
   controls: RuntimeControlItem[];
   halt: {
     latched: boolean;
     reason: string | null;
   };
+  active_forex_environment?: 'forex_demo' | 'forex_live';
+  forex_accounts?: ForexAccountsMap;
 }
 
 export interface ControlActionPayload {
@@ -358,6 +365,9 @@ export interface ControlActionResponse {
   confirmation_token?: string;
   expires_in_seconds?: number;
   requires_typed_environment?: boolean;
+  will_auto_stop?: RuntimeEnvId | null;
+  auto_stopped?: RuntimeEnvId | null;
+  active_forex_environment?: 'forex_demo' | 'forex_live';
   replayed?: boolean;
   environment?: RuntimeEnvId;
   enabled?: boolean;

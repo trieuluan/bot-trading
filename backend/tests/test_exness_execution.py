@@ -74,11 +74,8 @@ def dummy_api(positions=(), orders=(), is_demo=True, account_id="31000117657", e
 
 @pytest.fixture(autouse=True)
 def setup_env(monkeypatch):
-    monkeypatch.setenv("EXNESS_ENVIRONMENT", "demo")
     monkeypatch.setenv("EXNESS_SYMBOL", "XAUUSD")
     monkeypatch.delenv("EXNESS_SYMBOLS", raising=False)
-    monkeypatch.setenv("EXNESS_DEMO_EXECUTION_ENABLED", "true")
-    monkeypatch.setenv("EXNESS_DEMO_ORDERS_ENABLED", "true")
     monkeypatch.setenv("EXNESS_ACCOUNT_ID", "31000117657")
     monkeypatch.setenv("EXNESS_DEMO_MAX_POSITIONS", "1")
     monkeypatch.setenv("EXNESS_DEMO_MAX_LOT", "0.01")
@@ -100,7 +97,7 @@ def setup_env(monkeypatch):
 
 
 def test_disabled_by_default(monkeypatch):
-    monkeypatch.delenv("EXNESS_DEMO_EXECUTION_ENABLED", raising=False)
+    monkeypatch.delenv("EXNESS_ACCOUNT_ID", raising=False)
     api = dummy_api()
     assert ee.verify_and_sync_account(api, now=NOW) == "disabled"
 
@@ -114,6 +111,24 @@ def test_verify_and_sync_account_sets_c6_snapshot():
         assert state.snapshot["demo_verified"] is True
         assert state.snapshot["stop_management_available"] is True
         assert state.snapshot["verified_at"] == NOW
+
+
+def test_verify_and_sync_account_falls_back_when_first_symbol_in_break(monkeypatch):
+    monkeypatch.setenv("EXNESS_SYMBOLS", "XAUUSD,EURUSD")
+    api = dummy_api()
+    orig_condition = api.condition
+
+    def condition_with_metal_break(sym):
+        row = orig_condition(sym)
+        if sym == "XAUUSD":
+            row["trade_mode"] = "disabled"
+        return row
+
+    api.condition = condition_with_metal_break
+    assert ee.verify_and_sync_account(api, now=NOW) == "verified"
+    with Session() as session:
+        state = session.get(ExnessExecutionState, api.account_id)
+        assert state.snapshot["stop_management_available"] is True
 
 
 def test_demo_history_is_read_only_account_scoped_and_paginated(monkeypatch):

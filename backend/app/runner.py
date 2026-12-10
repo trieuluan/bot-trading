@@ -34,7 +34,7 @@ from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit
 from .risk_halt import require_entries_allowed
 
 TIMEFRAMES = (14400, 86400)
-MODES = ("shadow", "paper", "demo")
+MODES = ("shadow", "paper", "demo", "live")
 POS = RunnerPosition.__table__
 EV = RunnerEvaluation.__table__
 ACTIVE = ("staging", "pending", "open", "closing")
@@ -288,7 +288,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     if entry and held:
         blocked = blocked or "pair occupied"
     elif entry and not blocked:
-        blocked = (("C6 not passed" if mode == "demo" and not c6_passed else None)
+        blocked = (("C6 not passed" if mode in ("demo", "live") and not c6_passed else None)
                    or ("health: " + ",".join(health_issues) if health_issues else None)
                    or (_epoch_blocker(epoch_id, candle_close, entry_from) if epoch_id is not None else None)
                    or (_daily_loss_blocker(equity, equity_at, now, caps.daily_loss if caps else 0.05)

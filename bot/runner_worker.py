@@ -457,8 +457,8 @@ def main(targets, interval=5, c6_passed=lambda: False, stop=None, run_id=None):
 
 
 # --- process entrypoint: python -m bot.runner_worker ---------------------------------------------
-def c6_passed(account, now=None, max_age=300):
-    """Real C6 gate: the executor recently verified this demo account AND broker stop modification works."""
+def c6_passed(account, now=None, max_age=300, expected_mode="demo"):
+    """Real C6 gate: the executor recently verified this broker account AND stop modification works."""
     from backend.app.db import ExnessExecutionState, Session
 
     now = time.time() if now is None else now
@@ -470,7 +470,7 @@ def c6_passed(account, now=None, max_age=300):
         return False
     return (
         snap.get("stop_management_available") is True
-        and snap.get("account_mode") == "demo"
+        and snap.get("account_mode") == expected_mode
         and 0 <= now - snap.get("verified_at", 0) <= max_age
     )
 
@@ -997,6 +997,74 @@ def exness_targets(api, symbols, size, strategy="donchian_ts_momentum"):
     return out
 
 
+class ExnessRuntimeController:
+    """Dynamically switches runner Exness targets and broker client between Demo, Live, and Shadow."""
+
+    def __init__(self, symbols, *, caps=None, epoch_id=None, entry_from=0):
+        self.symbols = list(symbols)
+        self.caps = caps
+        self.epoch_id = epoch_id
+        self.entry_from = entry_from
+        self.current_mode = None
+        self.current_account = None
+        self.api = None
+        self.targets = []
+
+    def close(self):
+        if self.api is not None:
+            try:
+                self.api.client.close()
+            except Exception:
+                pass
+            self.api = None
+
+    def sync_targets(self):
+        from backend.app.exness_feed import connect_exness
+        from backend.app.exness_mode import active_credentials, active_mode
+
+        if os.getenv("RUNNER_EXNESS_MODE", "").strip().lower() == "shadow":
+            desired_mode, creds = "shadow", ("", "", "", "")
+            desired_account = "exness_shadow"
+        else:
+            desired_mode = active_mode()
+            creds = active_credentials(desired_mode)
+            desired_account = creds[2]
+
+        if (desired_mode, desired_account) != (self.current_mode, self.current_account):
+            self.close()
+            if desired_mode == "shadow" or not all(creds[:3]):
+                self.api = None
+                runner_mode = "shadow"
+            else:
+                try:
+                    self.api = connect_exness(desired_mode)
+                except Exception:
+                    log.exception("Failed connecting Exness (%s); disabling Exness targets for this tick", desired_mode)
+                    self.api = None
+                    self.targets = []
+                    self.current_mode = None
+                    self.current_account = None
+                    return [], (lambda: False)
+                runner_mode = "live" if desired_mode == "real" else "demo"
+            self.targets = fwd_exness_targets(
+                self.api,
+                self.symbols,
+                caps=self.caps,
+                epoch_id=self.epoch_id,
+                entry_from=self.entry_from,
+                mode=runner_mode,
+            )
+            startup(self.targets)
+            self.current_mode = desired_mode
+            self.current_account = desired_account
+            log.info("Runner switched Exness target mode=%s account=%s", runner_mode, desired_account or "shadow")
+
+        def c6_fn(acc=desired_account, em=desired_mode):
+            return bool(acc) and em in ("demo", "real") and c6_passed(acc, expected_mode=em)
+
+        return self.targets, c6_fn
+
+
 def run():
     import signal
     import threading
@@ -1005,35 +1073,42 @@ def run():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    targets, accounts, run_id = [], set(), None
+    futures_targets_list, accounts, legacy_exness_targets = [], set(), []
     caps, epoch_id = load_epoch()
     run_id, entry_from = start_epoch_run(epoch_id, int(time.time()))
     fsyms = [x for x in os.getenv("RUNNER_FUTURES_SYMBOLS", "").split(",") if x]
     if fsyms and os.getenv("RUNNER_FUTURES_START_AT"):
-        targets += fwd1_targets(fsyms, int(os.environ["RUNNER_FUTURES_START_AT"]), caps, epoch_id, entry_from)
+        futures_targets_list += fwd1_targets(fsyms, int(os.environ["RUNNER_FUTURES_START_AT"]), caps, epoch_id, entry_from)
     elif fsyms:
-        targets += futures_targets(fsyms, float(os.environ["RUNNER_FUTURES_SIZE"]))
+        futures_targets_list += futures_targets(fsyms, float(os.environ["RUNNER_FUTURES_SIZE"]))
     esyms = [x for x in os.getenv("RUNNER_EXNESS_SYMBOLS", "").split(",") if x]
-    if esyms:
-        exness_mode = os.getenv("RUNNER_EXNESS_MODE", "demo")
-        if os.getenv("RUNNER_EXNESS_SIZE"):
-            from backend.app.exness_feed import connect_exness
+    if esyms and os.getenv("RUNNER_EXNESS_SIZE"):
+        from backend.app.exness_feed import connect_exness
 
-            api = connect_exness()
-            targets += exness_targets(api, esyms, float(os.environ["RUNNER_EXNESS_SIZE"]))
-            accounts.add(api.account_id)
-        else:
-            api = None
-            if exness_mode == "demo" and os.getenv("EXNESS_API_KEY") and os.getenv("EXNESS_ACCOUNT_ID"):
-                from backend.app.exness_feed import connect_exness
-
-                api = connect_exness()
-                accounts.add(api.account_id)
-            else:
-                exness_mode = "shadow"
-            targets += fwd_exness_targets(api, esyms, caps=caps, epoch_id=epoch_id, entry_from=entry_from, mode=exness_mode)
-    if not targets:
+        api = connect_exness()
+        legacy_exness_targets += exness_targets(api, esyms, float(os.environ["RUNNER_EXNESS_SIZE"]))
+        accounts.add(api.account_id)
+    if not futures_targets_list and not esyms:
         raise SystemExit("No runner targets: set RUNNER_FUTURES_SYMBOLS and/or RUNNER_EXNESS_SYMBOLS")
+
+    if esyms and not os.getenv("RUNNER_EXNESS_SIZE"):
+        fx_ctrl = ExnessRuntimeController(esyms, caps=caps, epoch_id=epoch_id, entry_from=entry_from)
+        startup(futures_targets_list)
+        try:
+            while not stop.is_set():
+                try:
+                    ex_targets, c6_fn = fx_ctrl.sync_targets()
+                    tick(futures_targets_list + ex_targets, c6_passed=c6_fn)
+                    if run_id is not None:
+                        touch_epoch_run(run_id, int(time.time()))
+                except Exception:
+                    log.exception("runner tick failed")
+                stop.wait(5)
+        finally:
+            fx_ctrl.close()
+        return
+
+    targets = futures_targets_list + legacy_exness_targets
     main(
         targets,
         c6_passed=lambda: bool(accounts) and all(c6_passed(a) for a in accounts),

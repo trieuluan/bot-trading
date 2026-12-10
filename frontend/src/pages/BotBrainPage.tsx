@@ -322,7 +322,10 @@ export function BotBrainPage({
                       </div>
                     </td>
                     <td className="px-3 py-3">
-                      <EnvironmentBadge env={item.pair.env} label={item.pair.envLabel} />
+                      <EnvironmentBadge
+                        env={item.pair.envLabel === 'LIVE' ? 'live' : item.pair.env}
+                        label={item.pair.envLabel}
+                      />
                     </td>
                     <td className="px-3 py-3">
                       <EvalStateBadge state={item.evalState} label={item.signalLabel} />
@@ -369,7 +372,10 @@ export function BotBrainPage({
                   <span className="font-mono text-sm font-bold text-text-primary">
                     {item.pair.display}
                   </span>
-                  <EnvironmentBadge env={item.pair.env} label={item.pair.envLabel} />
+                  <EnvironmentBadge
+                    env={item.pair.envLabel === 'LIVE' ? 'live' : item.pair.env}
+                    label={item.pair.envLabel}
+                  />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <EvalStateBadge state={item.evalState} label={item.signalLabel} />

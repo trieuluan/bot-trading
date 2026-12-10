@@ -66,7 +66,7 @@ class ExnessDemoClient:
         return bool(account and account[1])
 
     def verify_demo(self):
-        if os.getenv("EXNESS_ENVIRONMENT") != "demo":
+        if live_mode():
             raise ExnessError("Demo XAUUSD configuration required")
         account = self.api.account()
         if account.get("is_demo") is not True or str(account.get("account_id")) != self.api.account_id:
@@ -79,8 +79,10 @@ class ExnessDemoClient:
         return self.verify_demo()
 
     def require_mutation_enabled(self, method, build, on_submit):
-        if os.getenv("EXNESS_DEMO_ORDERS_ENABLED") != "true":
+        if os.getenv("EXNESS_DEMO_ORDERS_ENABLED", "").strip().lower() == "false":
             raise ExnessError("Demo execution is disabled")
+        if live_mode():
+            raise ExnessError("Demo execution is inactive while Forex Live is active")
 
     def snapshot(self):
         snapshot = self.api.get(f"/v1/trading/accounts/{self.api.account_id}/snapshot")
@@ -92,7 +94,7 @@ class ExnessDemoClient:
 
     def prepare(self, symbol="XAUUSD", *, require_flat=True):
         checked_symbol(symbol)
-        if os.getenv("EXNESS_ENVIRONMENT") != ("real" if self.is_live else "demo"):
+        if live_mode() != self.is_live:
             raise ExnessError("Live configuration required" if self.is_live else "Demo XAUUSD configuration required")
         identity = (self.api.account_id, self.api.base_url, self.api.api_key, self.is_live)
         account = getattr(self.api, "_prepared_account", None)
@@ -195,7 +197,7 @@ class ExnessDemoClient:
                     or ((condition is not None or build is None) and volume > Decimal("0.01"))):
                 raise ValueError("Invalid demo lot or direction")
             positive_decimal(body.get("stop_loss_price"))
-            if self.is_live:
+            if self.is_live and body.get("take_profit_price") is not None:
                 positive_decimal(body.get("take_profit_price"))
         if method == "PATCH":
             validate_quote(quote)

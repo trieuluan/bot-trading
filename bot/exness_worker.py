@@ -1,7 +1,6 @@
 """Independent Exness feed & C6 verification worker; entry/exit logic lives in bot/runner_worker.py."""
 
 import logging
-import os
 import signal
 import threading
 import time
@@ -17,6 +16,7 @@ from backend.app.exness_feed import (
     worker_heartbeat,
 )
 from backend.app.exness_gaps import recheck_h4_gaps
+from backend.app.exness_mode import active_account_id, active_mode, data_enabled
 from backend.app.forex_costs import sync_specs
 from backend.app.forex_symbols import configured_symbols
 from backend.app.settings import validate_mode
@@ -52,11 +52,27 @@ def main():
     history_after = 0.0
     try:
         while not stop.is_set():
-            enabled = os.getenv("EXNESS_DATA_ENABLED", "false").lower() == "true"
+            desired_mode = active_mode()
+            desired_account = active_account_id(desired_mode)
+            enabled = data_enabled()
             delay = 15
             try:
                 worker_heartbeat(enabled)
                 if enabled:
+                    switched_mode = False
+                    if api is not None and (
+                        (desired_account and getattr(api, "account_id", None) and api.account_id != desired_account)
+                        or getattr(api, "_mode", desired_mode) != desired_mode
+                    ):
+                        logging.info(
+                            "Exness mode switched to %s (%s); reconnecting feed worker",
+                            desired_mode,
+                            desired_account,
+                        )
+                        api.client.close()
+                        api = None
+                        retry_until = 0
+                        switched_mode = True
                     if time.monotonic() < retry_until:
                         stop.wait(15)
                         continue
@@ -65,6 +81,12 @@ def main():
                         continue
                     if api is None:
                         api = connect_exness()
+                        api._mode = desired_mode
+                        if switched_mode:
+                            retry_until = max(retry_until, run_account_sync(api))
+                            if time.monotonic() < retry_until:
+                                stop.wait(15)
+                                continue
                     throttled = False
                     symbols = configured_symbols()
                     for symbol in symbols[symbol_index:] + symbols[:symbol_index]:

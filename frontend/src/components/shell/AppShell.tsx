@@ -1,7 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import type { RuntimeDisplayState } from '../../lib/c7-api';
+import type {
+  ForexAccountsMap,
+  RuntimeControlItem,
+  RuntimeDisplayState,
+  RuntimeEnvId,
+} from '../../lib/c7-api';
 import type { EnvFilter, ShellPageId, UnifiedPair } from '../../lib/shell-config';
 import { CommandPaletteModal } from './CommandPaletteModal';
+import { EnvironmentControlModal } from './EnvironmentControlModal';
 import { GlobalTopbar } from './GlobalTopbar';
 import { HaltConfirmModal } from './HaltConfirmModal';
 import { MobileBottomNav } from './MobileBottomNav';
@@ -14,8 +20,13 @@ interface AppShellProps {
   apiConnected: boolean;
   paperLabel?: string;
   demoLabel?: string;
+  demoState?: RuntimeDisplayState;
   liveLabel?: string;
   liveState?: RuntimeDisplayState;
+  activeForexEnv?: 'forex_demo' | 'forex_live';
+  controls?: RuntimeControlItem[];
+  forexAccounts?: ForexAccountsMap;
+  onRefreshControls?: () => Promise<void> | void;
   onNavigate: (page: ShellPageId) => void;
   onSelectPair: (pair: UnifiedPair) => void;
   onChangeEnvFilter: (env: EnvFilter) => void;
@@ -47,8 +58,13 @@ export function AppShell({
   apiConnected,
   paperLabel,
   demoLabel,
+  demoState,
   liveLabel,
   liveState,
+  activeForexEnv,
+  controls,
+  forexAccounts,
+  onRefreshControls,
   onNavigate,
   onSelectPair,
   onChangeEnvFilter,
@@ -77,6 +93,8 @@ export function AppShell({
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [controlModalEnv, setControlModalEnv] = useState<RuntimeEnvId | null>(null);
+  const [controlModalAction, setControlModalAction] = useState<'start' | 'stop'>('start');
   const [internalHaltOpen, setInternalHaltOpen] = useState(false);
   const [internalHalted, setInternalHalted] = useState(false);
 
@@ -142,7 +160,7 @@ export function AppShell({
         return;
       }
 
-      if (cmdkOpen || haltOpen) return;
+      if (cmdkOpen || haltOpen || controlModalEnv !== null) return;
 
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
@@ -171,6 +189,12 @@ export function AppShell({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [cmdkOpen, haltOpen, onNavigate, setHaltOpen]);
 
+  function handleOpenControlModal(env: RuntimeEnvId, action: 'start' | 'stop') {
+    setMobileMenuOpen(false);
+    setControlModalEnv(env);
+    setControlModalAction(action);
+  }
+
   function handleNavigate(nextPage: ShellPageId) {
     setMobileMenuOpen(false);
     onNavigate(nextPage);
@@ -185,11 +209,14 @@ export function AppShell({
         haltedAll={haltedAll}
         paperLabel={paperLabel}
         demoLabel={demoLabel}
+        demoState={demoState}
         liveLabel={liveLabel}
         liveState={liveState}
+        activeForexEnv={activeForexEnv}
         onToggleCollapse={() => setCollapsed((prev) => !prev)}
         onCloseMobileMenu={() => setMobileMenuOpen(false)}
         onNavigate={handleNavigate}
+        onOpenControlModal={handleOpenControlModal}
       />
 
       <div className="flex min-w-0 flex-1 flex-col pb-[calc(var(--mobile-nav-h)+12px)] md:pb-0">
@@ -199,6 +226,8 @@ export function AppShell({
           theme={theme}
           haltedAll={haltedAll}
           apiConnected={apiConnected}
+          activeForexEnv={activeForexEnv}
+          demoState={demoState}
           liveLabel={liveLabel}
           liveState={liveState}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -207,6 +236,7 @@ export function AppShell({
           onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
           onOpenHaltModal={() => setHaltOpen(true)}
           onOpenRiskPage={() => handleNavigate('risk')}
+          onOpenControlModal={handleOpenControlModal}
         />
 
         <main
@@ -233,6 +263,19 @@ export function AppShell({
         haltedAll={haltedAll}
         onClose={() => setHaltOpen(false)}
         onHalted={(nextHalted) => setHaltedAll(nextHalted)}
+      />
+
+      <EnvironmentControlModal
+        open={controlModalEnv !== null}
+        environment={controlModalEnv}
+        action={controlModalAction}
+        haltedAll={haltedAll}
+        controls={controls}
+        forexAccounts={forexAccounts}
+        onClose={() => setControlModalEnv(null)}
+        onCompleted={async () => {
+          await onRefreshControls?.();
+        }}
       />
     </div>
   );

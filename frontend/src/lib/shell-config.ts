@@ -20,7 +20,7 @@ export interface UnifiedPair {
   market: 'futures' | 'forex';
   venue: 'MEXC' | 'Exness';
   env: EnvMode;
-  envLabel: 'PAPER' | 'DEMO' | 'SHADOW';
+  envLabel: 'PAPER' | 'DEMO' | 'LIVE' | 'SHADOW';
   decimals: number;
 }
 

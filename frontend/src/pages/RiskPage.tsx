@@ -18,6 +18,7 @@ import {
   fetchRiskStatus,
   getRuntimeControlDisplay,
   type DemoHealthResponse,
+  type ForexAccountsMap,
   type RiskStatusResponse,
   type RuntimeControlItem,
 } from '../lib/c7-api';
@@ -28,6 +29,7 @@ interface RiskPageProps {
   haltedAll: boolean;
   envFilter: EnvFilter;
   controls: RuntimeControlItem[];
+  forexAccounts?: ForexAccountsMap;
   controlsLoading: boolean;
   controlsError: string | null;
   onRefreshControls: () => Promise<void> | void;
@@ -162,6 +164,7 @@ export function RiskPage({
   haltedAll,
   envFilter,
   controls,
+  forexAccounts,
   controlsLoading,
   controlsError,
   onRefreshControls,
@@ -329,6 +332,7 @@ export function RiskPage({
       {/* Environment Start / Stop Control Panel (S1/S2) */}
       <EnvironmentControlPanel
         controls={controls}
+        forexAccounts={forexAccounts}
         haltedAll={haltedAll}
         loading={controlsLoading}
         error={controlsError}
@@ -459,10 +463,10 @@ export function RiskPage({
             <article className="flex flex-col gap-2.5 rounded-xl border border-bear-border bg-surface-1 p-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-bold text-text-primary">
-                  Exness Forex Live (#28000110257)
+                  Exness Forex Live{forexAccounts?.forex_live ? ` (#${forexAccounts.forex_live})` : ''}
                 </h2>
                 <EnvironmentBadge
-                  env={liveDisplay.isOpen && !haltedAll ? 'paper' : 'stopped'}
+                  env={liveDisplay.isOpen && !haltedAll ? 'live' : 'stopped'}
                   label={liveDisplay.label.toUpperCase()}
                 />
               </div>

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createIdempotencyKey,
   postRuntimeControlAction,
+  type ForexAccountsMap,
+  type RuntimeControlItem,
   type RuntimeEnvId,
 } from '../../lib/c7-api';
 
@@ -23,22 +25,45 @@ export const RUNTIME_ENV_META: Record<RuntimeEnvId, EnvironmentMeta> = {
   forex_demo: {
     id: 'forex_demo',
     title: 'Forex Demo',
-    subtitle: 'Exness #30000149831 · Tiền ảo',
+    subtitle: 'Exness Demo · Tiền ảo',
     isLive: false,
   },
   forex_live: {
     id: 'forex_live',
     title: 'Forex Live',
-    subtitle: 'Exness #28000110257 · TIỀN THẬT',
+    subtitle: 'Exness Live · TIỀN THẬT',
     isLive: true,
   },
 };
+
+export function getEnvironmentMeta(
+  envId: RuntimeEnvId,
+  forexAccounts?: ForexAccountsMap,
+): EnvironmentMeta {
+  const base = RUNTIME_ENV_META[envId];
+  const acc =
+    envId === 'forex_demo'
+      ? forexAccounts?.forex_demo
+      : envId === 'forex_live'
+        ? forexAccounts?.forex_live
+        : null;
+  if (!acc) return base;
+  return {
+    ...base,
+    subtitle:
+      envId === 'forex_demo'
+        ? `Exness #${acc} · Tiền ảo`
+        : `Exness #${acc} · TIỀN THẬT`,
+  };
+}
 
 interface EnvironmentControlModalProps {
   open: boolean;
   environment: RuntimeEnvId | null;
   action: 'start' | 'stop';
   haltedAll: boolean;
+  controls?: RuntimeControlItem[];
+  forexAccounts?: ForexAccountsMap;
   onClose: () => void;
   onCompleted: () => Promise<void> | void;
 }
@@ -48,12 +73,15 @@ export function EnvironmentControlModal({
   environment,
   action,
   haltedAll,
+  controls,
+  forexAccounts,
   onClose,
   onCompleted,
 }: EnvironmentControlModalProps) {
   const [challengeLoading, setChallengeLoading] = useState(false);
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [requiresTypedEnv, setRequiresTypedEnv] = useState(false);
+  const [willAutoStop, setWillAutoStop] = useState<RuntimeEnvId | null>(null);
   const [expiresIn, setExpiresIn] = useState<number | null>(null);
   const [idempotencyKey, setIdempotencyKey] = useState<string>('');
   const [checked, setChecked] = useState(false);
@@ -75,6 +103,7 @@ export function EnvironmentControlModal({
         setRequiresTypedEnv(
           Boolean(res.requires_typed_environment ?? (environment === 'forex_live' && action === 'start')),
         );
+        setWillAutoStop(res.will_auto_stop ?? null);
         setExpiresIn(res.expires_in_seconds ?? 300);
         setIdempotencyKey(createIdempotencyKey());
         requestAnimationFrame(() => checkboxRef.current?.focus());
@@ -97,13 +126,24 @@ export function EnvironmentControlModal({
     setSubmitting(false);
     setError('');
     setRequiresTypedEnv(environment === 'forex_live' && action === 'start');
+    if (action === 'start' && (environment === 'forex_demo' || environment === 'forex_live')) {
+      const peerId: RuntimeEnvId = environment === 'forex_demo' ? 'forex_live' : 'forex_demo';
+      const peerRow = controls?.find((c) => c.environment === peerId);
+      setWillAutoStop(peerRow && peerRow.enabled && peerRow.mode === 'open' ? peerId : null);
+    } else {
+      setWillAutoStop(null);
+    }
     void requestChallenge();
-  }, [open, environment, action, requestChallenge]);
+  }, [open, environment, action, controls, requestChallenge]);
 
   if (!open || !environment) return null;
 
-  const meta = RUNTIME_ENV_META[environment];
+  const meta = getEnvironmentMeta(environment, forexAccounts);
   const isLiveStart = environment === 'forex_live' && action === 'start';
+  const isForexStart = action === 'start' && (environment === 'forex_demo' || environment === 'forex_live');
+  const peerEnv: RuntimeEnvId | null =
+    environment === 'forex_demo' ? 'forex_live' : environment === 'forex_live' ? 'forex_demo' : null;
+  const peerAcc = peerEnv ? forexAccounts?.[peerEnv] : null;
   const typedEnvOk = !requiresTypedEnv || typedEnv.trim() === environment;
   const canSubmit = Boolean(challengeToken) && checked && typedEnvOk && !submitting && !challengeLoading;
 
@@ -195,7 +235,11 @@ export function EnvironmentControlModal({
               <div>
                 <strong className="block text-[13px]">CẢNH BÁO GIAO DỊCH TIỀN THẬT (REAL MONEY)</strong>
                 <span className="mt-1 block">
-                  Thao tác này mở công tắc gửi lệnh mới trên tài khoản thật <strong>Exness Live (#28000110257)</strong>. Lỗ/lãi phát sinh là tiền thật. Yêu cầu xác nhận 2 bước và gõ lại chính xác tên môi trường.
+                  Thao tác này mở công tắc gửi lệnh mới trên tài khoản thật{' '}
+                  <strong>
+                    {forexAccounts?.forex_live ? `Exness Live (#${forexAccounts.forex_live})` : 'Exness Live'}
+                  </strong>
+                  . Lỗ/lãi phát sinh là tiền thật. Yêu cầu xác nhận 2 bước và gõ lại chính xác tên môi trường.
                 </span>
               </div>
             </div>
@@ -213,6 +257,35 @@ export function EnvironmentControlModal({
               <span>
                 Mở công tắc nhận tín hiệu và mở vị thế mới cho <strong>{meta.title}</strong> ({meta.subtitle}).
               </span>
+            </div>
+          )}
+
+          {isForexStart && peerEnv && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-xs leading-relaxed ${
+                willAutoStop
+                  ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                  : 'border-border-base bg-surface-2 text-text-secondary'
+              }`}
+            >
+              {willAutoStop === 'forex_live' ? (
+                <span>
+                  <strong>Chế độ loại trừ (Demo ⇄ Live):</strong> Bật <strong>Forex Demo</strong> sẽ{' '}
+                  <strong>tự động tắt mở lệnh mới trên Forex Live</strong>
+                  {peerAcc ? ` (#${peerAcc})` : ''} và chuyển bot sang kết nối Demo.
+                </span>
+              ) : willAutoStop === 'forex_demo' ? (
+                <span>
+                  <strong>Chế độ loại trừ (Demo ⇄ Live):</strong> Bật <strong>Forex Live (TIỀN THẬT)</strong> sẽ{' '}
+                  <strong>tự động tắt Forex Demo</strong>
+                  {peerAcc ? ` (#${peerAcc})` : ''} và chuyển kết nối bot sang tài khoản thật.
+                </span>
+              ) : (
+                <span>
+                  <strong>Loại trừ lẫn nhau:</strong> Forex Demo và Forex Live không chạy song song — bật{' '}
+                  <strong>{meta.title}</strong> sẽ chuyển feed, C6 và runner sang tài khoản này.
+                </span>
+              )}
             </div>
           )}
 

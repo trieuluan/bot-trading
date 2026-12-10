@@ -1,5 +1,5 @@
 import { Menu, Moon, OctagonAlert, Search, Sun } from 'lucide-react';
-import type { RuntimeDisplayState } from '../../lib/c7-api';
+import type { RuntimeDisplayState, RuntimeEnvId } from '../../lib/c7-api';
 import { findPair, type EnvFilter } from '../../lib/shell-config';
 
 interface GlobalTopbarProps {
@@ -8,6 +8,8 @@ interface GlobalTopbarProps {
   theme: 'dark' | 'light';
   haltedAll: boolean;
   apiConnected: boolean;
+  activeForexEnv?: 'forex_demo' | 'forex_live';
+  demoState?: RuntimeDisplayState;
   liveLabel?: string;
   liveState?: RuntimeDisplayState;
   onOpenMobileMenu: () => void;
@@ -16,6 +18,7 @@ interface GlobalTopbarProps {
   onToggleTheme: () => void;
   onOpenHaltModal: () => void;
   onOpenRiskPage?: () => void;
+  onOpenControlModal?: (env: RuntimeEnvId, action: 'start' | 'stop') => void;
 }
 
 const ENV_FILTER_OPTIONS: { id: EnvFilter; label: string }[] = [
@@ -31,7 +34,8 @@ export function GlobalTopbar({
   theme,
   haltedAll,
   apiConnected,
-  liveLabel = 'Chờ API',
+  activeForexEnv = 'forex_demo',
+  demoState = 'unavailable',
   liveState = 'unavailable',
   onOpenMobileMenu,
   onOpenCmdk,
@@ -39,8 +43,13 @@ export function GlobalTopbar({
   onToggleTheme,
   onOpenHaltModal,
   onOpenRiskPage,
+  onOpenControlModal,
 }: GlobalTopbarProps) {
   const pair = findPair(symbol);
+  const demoRunning = demoState === 'running' && !haltedAll;
+  const liveRunning = liveState === 'running' && !haltedAll;
+  const demoAttachedManage = activeForexEnv === 'forex_demo' && demoState !== 'running';
+  const liveAttachedManage = activeForexEnv === 'forex_live' && liveState !== 'running';
 
   return (
     <header className="sticky top-0 z-30 flex min-h-[var(--topbar-h)] items-center justify-between gap-2 border-b border-border-base bg-surface-1 px-3 py-1.5 lg:px-5">
@@ -96,30 +105,81 @@ export function GlobalTopbar({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        <button
-          type="button"
-          onClick={onOpenRiskPage}
-          title="Trạng thái công tắc Forex Live (bấm để mở Rủi ro & Dừng)"
-          className={`hidden h-9 items-center gap-1.5 rounded-md border px-2.5 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors md:inline-flex ${
-            liveState === 'running' && !haltedAll
-              ? 'border-[var(--accent-danger)] bg-bear-bg text-[var(--bear-text)]'
-              : liveState === 'manage_only'
-                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
-                : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3'
-          }`}
+        <div
+          role="group"
+          aria-label="Chuyển đổi nhanh Forex Demo và Live"
+          className="hidden h-9 items-center gap-0.5 rounded-md border border-border-base bg-surface-2 p-0.5 md:inline-flex"
         >
-          <span
-            className={`size-1.5 shrink-0 rounded-full ${
-              liveState === 'running' && !haltedAll
-                ? 'bg-[var(--accent-danger)]'
-                : liveState === 'manage_only'
-                  ? 'bg-[var(--warn)]'
-                  : 'bg-text-muted'
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenControlModal) {
+                onOpenControlModal('forex_demo', demoState === 'running' ? 'stop' : 'start');
+              } else {
+                onOpenRiskPage?.();
+              }
+            }}
+            title={
+              demoState === 'running'
+                ? 'Forex Demo đang bật · Bấm để dừng mở mới (hoặc giữ SL/TP)'
+                : 'Bấm để bật Forex Demo (tự động tắt Live nếu đang chạy)'
+            }
+            className={`inline-flex h-7 items-center gap-1.5 rounded px-2.5 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors ${
+              demoRunning
+                ? 'border border-bull-border bg-bull-bg text-bull'
+                : demoAttachedManage
+                  ? 'border border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                  : 'border border-transparent text-text-muted hover:bg-surface-3 hover:text-text-primary'
             }`}
-            aria-hidden="true"
-          />
-          <span>Live: {liveLabel}</span>
-        </button>
+          >
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                demoRunning
+                  ? 'bg-bull'
+                  : demoAttachedManage
+                    ? 'bg-[var(--warn)]'
+                    : 'bg-text-muted'
+              }`}
+              aria-hidden="true"
+            />
+            <span>{demoRunning ? 'DEMO ● Chạy' : demoAttachedManage ? 'DEMO · Quản lý' : 'Bật DEMO'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenControlModal) {
+                onOpenControlModal('forex_live', liveState === 'running' ? 'stop' : 'start');
+              } else {
+                onOpenRiskPage?.();
+              }
+            }}
+            title={
+              liveState === 'running'
+                ? 'Forex Live TIỀN THẬT đang bật · Bấm để dừng mở mới'
+                : 'Bấm để bật Forex Live (tự động tắt Demo · yêu cầu xác nhận 2 bước)'
+            }
+            className={`inline-flex h-7 items-center gap-1.5 rounded px-2.5 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors ${
+              liveRunning
+                ? 'border border-[var(--accent-danger)] bg-bear-bg text-[var(--bear-text)]'
+                : liveAttachedManage
+                  ? 'border border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                  : 'border border-transparent text-text-muted hover:bg-surface-3 hover:text-text-primary'
+            }`}
+          >
+            <span
+              className={`size-1.5 shrink-0 rounded-full ${
+                liveRunning
+                  ? 'bg-[var(--accent-danger)]'
+                  : liveAttachedManage
+                    ? 'bg-[var(--warn)]'
+                    : 'bg-text-muted'
+              }`}
+              aria-hidden="true"
+            />
+            <span>{liveRunning ? 'LIVE ● TIỀN THẬT' : liveAttachedManage ? 'LIVE · Quản lý' : 'LIVE'}</span>
+          </button>
+        </div>
 
         <div
           className="hidden h-9 items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-secondary sm:inline-flex"

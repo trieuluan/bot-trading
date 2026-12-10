@@ -8,7 +8,7 @@ from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from .db import ForexInstrumentState, Session
 from .exness import ExnessError
 from .exness_feed import WORKSPACE
-from .exness_mode import live_mode, verify_live_account
+from .exness_mode import active_account_id, live_mode, verify_live_account
 from .forex_symbols import checked_symbol
 
 SPEC_TTL = 3600
@@ -19,7 +19,7 @@ def account_tag(account_id):
 def standard_zero_commission(account_id):
     pinned = os.getenv("EXNESS_LIVE_ZERO_COMMISSION_ACCOUNT_ID", "").strip()
     return (live_mode() and pinned.isascii() and pinned.isdigit()
-            and pinned == str(account_id) == os.getenv("EXNESS_ACCOUNT_ID", "").strip())
+            and pinned == str(account_id) == active_account_id("real"))
 
 def decimal_value(value, positive=False):
     if isinstance(value, bool):
