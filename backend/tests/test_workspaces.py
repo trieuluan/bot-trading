@@ -162,3 +162,70 @@ def test_mexc_candles_backfill_older_page_into_db(monkeypatch):
         assert all(bar["time"] >= oldest - 49 * 900 for bar in page["candles"])
         client.get(f"/api/workspaces/mexc_futures/candles?limit=50&before={oldest + 900}")
         assert len(calls) == 1  # enough stored history: no second MEXC call
+
+
+def test_exness_candles_backfill_older_page_on_scroll_when_data_enabled(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    import backend.app.exness_feed as exness_feed
+
+    monkeypatch.setenv("EXNESS_DATA_ENABLED", "true")
+    monkeypatch.setenv("EXNESS_SYMBOLS", "XAUUSD,GBPUSD")
+    step = 14400
+    oldest = 1_796_803_200 // step * step
+    with Session.begin() as session:
+        session.query(WorkspaceCandle).delete()
+        for pt, price in (("bid", 1.2500), ("ask", 1.2502)):
+            session.add(
+                WorkspaceCandle(
+                    workspace_id="exness_forex",
+                    symbol="GBPUSD",
+                    timeframe="4h",
+                    price_type=pt,
+                    time=oldest,
+                    open=price,
+                    high=price + 0.001,
+                    low=price - 0.001,
+                    close=price,
+                    tick_volume=10,
+                )
+            )
+
+    calls = []
+
+    class FakeExnessApi:
+        candle_limit = 500
+        client = SimpleNamespace(close=lambda: None)
+
+        def candles(self, symbol, timeframe, start, end):
+            calls.append((symbol, timeframe, start, end))
+            rows = []
+            for t in range(max(start, end - 10 * step), end, step):
+                rows.append(
+                    {
+                        "time": datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "volume": 12,
+                        "bid": {"open": "1.24", "high": "1.245", "low": "1.235", "close": "1.242"},
+                        "ask": {"open": "1.2402", "high": "1.2452", "low": "1.2352", "close": "1.2422"},
+                    }
+                )
+            return rows
+
+    monkeypatch.setattr(exness_feed, "connect_exness", lambda mode=None: FakeExnessApi())
+    with TestClient(app) as client:
+        res = client.get(
+            f"/api/workspaces/exness_forex/candles?timeframe=4h&price_type=bid&limit=3&symbol=GBPUSD&before={oldest + step}"
+        )
+        assert res.status_code == 200
+        page = res.json()
+        assert len(calls) == 1 and calls[0][0] == "GBPUSD" and calls[0][1] == "H4"
+        assert len(page["candles"]) == 3
+        assert page["has_more"] is True
+        assert page["next_before"] == page["candles"][0]["time"]
+        # Second scroll within already-persisted history needs no broker REST call
+        older_page = client.get(
+            f"/api/workspaces/exness_forex/candles?timeframe=4h&price_type=bid&limit=2&symbol=GBPUSD&before={page['next_before']}"
+        ).json()
+        assert len(calls) == 1
+        assert len(older_page["candles"]) == 2

@@ -1,3 +1,4 @@
+import { ArrowRight, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CandlestickSeries,
@@ -10,13 +11,15 @@ import {
   type IPriceLine,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type Logical,
+  type LogicalRange,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import type { Candle } from '../../types/trading';
 import type { UnifiedPair } from '../../lib/shell-config';
-import type { StrategyEvaluation } from '../../types/brain';
+import type { ChartTimeframe, StrategyEvaluation } from '../../types/brain';
 import { formatPairPrice } from '../../lib/brain-data';
 
 export interface ChartOverlayToggles {
@@ -29,10 +32,15 @@ export interface ChartOverlayToggles {
 
 interface WorkspaceChartCanvasProps {
   pair: UnifiedPair;
+  timeframe?: ChartTimeframe;
   candles: Candle[];
   evaluation: StrategyEvaluation;
   overlays: ChartOverlayToggles;
   heightClass?: string;
+  expanded?: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 function computeEma(candles: Candle[], period: number): { time: UTCTimestamp; value: number }[] {
@@ -80,10 +88,15 @@ function readThemePalette() {
 
 export function WorkspaceChartCanvas({
   pair,
+  timeframe = 'H4',
   candles,
   evaluation,
   overlays,
-  heightClass = 'h-[340px] sm:h-[380px] lg:h-[400px]',
+  heightClass,
+  expanded = false,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
 }: WorkspaceChartCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -92,7 +105,27 @@ export function WorkspaceChartCanvas({
   const ema200SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const onLoadMoreRef = useRef(onLoadMore);
+  const hasMoreRef = useRef(hasMore);
+  const loadingMoreRef = useRef(loadingMore);
+  const scrolledBackRef = useRef(false);
+  const datasetMetaRef = useRef<{ key: string; firstTime: number | null; count: number }>({
+    key: '',
+    firstTime: null,
+    count: 0,
+  });
   const [themeTick, setThemeTick] = useState(0);
+  const [isScrolledBack, setIsScrolledBack] = useState(false);
+
+  onLoadMoreRef.current = onLoadMore;
+  hasMoreRef.current = hasMore;
+  loadingMoreRef.current = loadingMore;
+
+  const resolvedHeight =
+    heightClass ??
+    (expanded
+      ? 'h-[520px] sm:h-[640px] lg:h-[72vh] lg:min-h-[620px] lg:max-h-[840px]'
+      : 'h-[380px] sm:h-[460px] lg:h-[540px] 2xl:h-[620px]');
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -137,7 +170,7 @@ export function WorkspaceChartCanvas({
       },
       rightPriceScale: {
         borderColor: palette.border,
-        scaleMargins: { top: 0.14, bottom: 0.14 },
+        scaleMargins: { top: 0.1, bottom: 0.1 },
       },
     });
 
@@ -177,7 +210,22 @@ export function WorkspaceChartCanvas({
     ema200SeriesRef.current = ema200Series;
     markersRef.current = markers;
 
+    const handleLogicalRange = (range: LogicalRange | null) => {
+      if (!range) return;
+      const count = datasetMetaRef.current.count;
+      const nextBack = count > 0 && range.to < count - 15;
+      if (nextBack !== scrolledBackRef.current) {
+        scrolledBackRef.current = nextBack;
+        setIsScrolledBack(nextBack);
+      }
+      if (range.from < 35 && hasMoreRef.current && !loadingMoreRef.current) {
+        onLoadMoreRef.current?.();
+      }
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(handleLogicalRange);
+
     return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleLogicalRange);
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -185,6 +233,9 @@ export function WorkspaceChartCanvas({
       ema200SeriesRef.current = null;
       markersRef.current = null;
       priceLinesRef.current = [];
+      datasetMetaRef.current = { key: '', firstTime: null, count: 0 };
+      scrolledBackRef.current = false;
+      setIsScrolledBack(false);
     };
   }, [pair.decimals, pair.symbol]);
 
@@ -228,6 +279,9 @@ export function WorkspaceChartCanvas({
     if (!chart || !candleSeries || !ema50Series || !ema200Series || !markers) return;
 
     const palette = readThemePalette();
+    const datasetKey = `${pair.symbol}:${timeframe}`;
+    const prevMeta = datasetMetaRef.current;
+    const prevRange = chart.timeScale().getVisibleLogicalRange();
 
     const formattedCandles = candles.map((c) => ({
       time: c.time as UTCTimestamp,
@@ -363,15 +417,64 @@ export function WorkspaceChartCanvas({
     }
 
     if (formattedCandles.length > 0) {
-      chart.timeScale().fitContent();
+      const nextFirstTime = formattedCandles[0].time as number;
+      if (prevMeta.key !== datasetKey || prevMeta.count === 0) {
+        const visible = Math.min(140, Math.max(40, formattedCandles.length));
+        chart.timeScale().setVisibleLogicalRange({
+          from: (formattedCandles.length - visible) as Logical,
+          to: (formattedCandles.length + 6) as Logical,
+        });
+      } else if (prevMeta.firstTime !== null && nextFirstTime < prevMeta.firstTime) {
+        const foundIdx = formattedCandles.findIndex((c) => (c.time as number) === prevMeta.firstTime);
+        const prepended = foundIdx > 0 ? foundIdx : Math.max(0, formattedCandles.length - prevMeta.count);
+        if (prevRange && prepended > 0) {
+          const shiftedFrom = prevRange.from + prepended;
+          const shiftedTo = prevRange.to + prepended;
+          chart.timeScale().setVisibleLogicalRange({
+            from: shiftedFrom as Logical,
+            to: shiftedTo as Logical,
+          });
+          if (shiftedFrom < 20 && hasMoreRef.current && !loadingMoreRef.current) {
+            requestAnimationFrame(() => onLoadMoreRef.current?.());
+          }
+        }
+      }
+      datasetMetaRef.current = {
+        key: datasetKey,
+        firstTime: nextFirstTime,
+        count: formattedCandles.length,
+      };
+    } else {
+      datasetMetaRef.current = { key: datasetKey, firstTime: null, count: 0 };
     }
-  }, [candles, ema50Data, ema200Data, evaluation, overlays, pair.decimals]);
+  }, [candles, ema50Data, ema200Data, evaluation, overlays, pair.decimals, pair.symbol, timeframe]);
 
   return (
-    <div
-      ref={containerRef}
-      className={`w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas ${heightClass}`}
-      aria-label={`Biểu đồ nến ${pair.display}`}
-    />
+    <div className="relative w-full">
+      <div
+        ref={containerRef}
+        className={`w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas transition-[height] duration-200 ${resolvedHeight}`}
+        aria-label={`Biểu đồ nến ${pair.display}`}
+      />
+      {loadingMore && (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1.5 rounded-md border border-border-base bg-surface-1/90 px-2.5 py-1 font-mono text-[11px] font-medium text-text-secondary shadow-md"
+        >
+          <RefreshCw size={12} className="animate-spin text-[var(--env-demo-fg)]" aria-hidden="true" />
+          <span>Đang tải thêm nến cũ…</span>
+        </div>
+      )}
+      {isScrolledBack && (
+        <button
+          type="button"
+          onClick={() => chartRef.current?.timeScale().scrollToRealTime()}
+          className="absolute right-16 bottom-9 z-10 inline-flex items-center gap-1.5 rounded-md border border-border-active bg-surface-1/95 px-2.5 py-1.5 text-[11px] font-semibold text-text-primary shadow-md transition-colors hover:bg-surface-2"
+        >
+          <span>Về nến mới nhất</span>
+          <ArrowRight size={12} aria-hidden="true" />
+        </button>
+      )}
+    </div>
   );
 }

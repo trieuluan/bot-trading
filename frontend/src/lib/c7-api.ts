@@ -14,12 +14,21 @@ const REQUEST_TIMEOUT_MS = 8000;
 
 export interface WorkspaceCandlesResult {
   candles: Candle[];
+  rawCandles: Candle[];
   timeframe: ChartTimeframe;
   source: string;
   priceType: 'last' | 'bid' | 'ask';
   hasMore: boolean;
+  nextBefore: number | null;
   isStale: boolean;
   lastCandleTime: number | null;
+}
+
+export function mergeSortedCandles(older: Candle[], current: Candle[]): Candle[] {
+  const byTime = new Map<number, Candle>();
+  for (const c of older) byTime.set(c.time, c);
+  for (const c of current) byTime.set(c.time, c);
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
 }
 
 function timeframeStepSeconds(timeframe: ChartTimeframe): number {
@@ -122,12 +131,13 @@ export async function fetchServerTimeOffset(): Promise<{
 export async function fetchWorkspaceCandles(
   pair: UnifiedPair,
   timeframe: ChartTimeframe,
-  limit = 240,
+  limit = 360,
+  before?: number | null,
 ): Promise<WorkspaceCandlesResult> {
   const workspaceId = pair.market === 'futures' ? 'mexc_futures' : 'exness_forex';
   const priceType: 'last' | 'bid' = pair.market === 'futures' ? 'last' : 'bid';
   const apiTimeframe = timeframe === 'M15' ? '15m' : timeframe === 'H1' ? '1h' : '4h';
-  const fetchLimit = timeframe === 'D1' ? Math.min(1000, limit * 6) : limit;
+  const fetchLimit = timeframe === 'D1' ? Math.min(2400, limit * 6) : limit;
 
   const query = new URLSearchParams({
     timeframe: apiTimeframe,
@@ -135,6 +145,9 @@ export async function fetchWorkspaceCandles(
     limit: String(fetchLimit),
     symbol: pair.symbol,
   });
+  if (typeof before === 'number' && Number.isFinite(before) && before > 0) {
+    query.set('before', String(Math.floor(before)));
+  }
 
   const headers: HeadersInit = {};
   if (pair.market === 'futures') {
@@ -160,13 +173,22 @@ export async function fetchWorkspaceCandles(
   const stepSec = timeframeStepSeconds(timeframe);
   const nowSec = Math.floor(Date.now() / 1000);
   const isStale = lastCandleTime !== null && nowSec - lastCandleTime > Math.max(stepSec * 3, 3600);
+  const hasMore = Boolean(data.has_more) && rawCandles.length > 0;
+  const rawNextBefore =
+    typeof data.next_before === 'number'
+      ? data.next_before
+      : rawCandles.length > 0
+        ? rawCandles[0].time
+        : null;
 
   return {
     candles,
+    rawCandles,
     timeframe,
     source: workspaceId,
     priceType,
-    hasMore: Boolean(data.has_more),
+    hasMore,
+    nextBefore: hasMore ? rawNextBefore : null,
     isStale,
     lastCandleTime,
   };

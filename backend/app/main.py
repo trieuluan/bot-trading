@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import logging
 import os
 import threading
 import time
@@ -31,7 +32,7 @@ from .exness_execution import enabled as demo_execution_enabled
 from .exness_execution import max_positions, max_positions_per_symbol
 from .exness_execution import router as execution_router
 from .exness_feed import feed_summary
-from .exness_mode import active_account_id, active_mode
+from .exness_mode import active_account_id, active_mode, data_enabled
 from .exness_quotes import quotes
 from .exness_quotes import router as quotes_router
 from .feed import load_candles, save_candles
@@ -53,6 +54,7 @@ from .status_api import router as status_api_router
 from .unified_orders import router as unified_orders_router
 
 _backfill_lock = threading.Lock()
+_exness_backfill_lock = threading.Lock()
 
 
 @asynccontextmanager
@@ -264,6 +266,70 @@ def backfill_older_candles(before, limit):
         _backfill_lock.release()
 
 
+def backfill_older_exness_candles(symbol: str, timeframe: str, before: int, limit: int):
+    """Download one older closed bid/ask Exness page on scroll when stored history is exhausted."""
+    if timeframe not in ("15m", "1h", "4h") or not data_enabled():
+        return
+    if not _exness_backfill_lock.acquire(blocking=False):
+        return
+    api = None
+    try:
+        from sqlalchemy.dialects.postgresql import insert as postgres_insert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        from .exness_feed import FRAMES, WORKSPACE, connect_exness, normalize_rows
+
+        where = (
+            WorkspaceCandle.workspace_id == WORKSPACE,
+            WorkspaceCandle.symbol == symbol,
+            WorkspaceCandle.timeframe == timeframe,
+            WorkspaceCandle.price_type == "bid",
+        )
+        with Session() as session:
+            oldest = session.scalar(select(func.min(WorkspaceCandle.time)).where(*where))
+            older = (
+                session.scalar(select(func.count()).where(*where, WorkspaceCandle.time < before))
+                if oldest is not None
+                else 0
+            )
+        if oldest is None or older > limit:
+            return
+
+        code, step = FRAMES[timeframe]
+        api = connect_exness()
+        chunk = min(getattr(api, "candle_limit", 500), max(500, min(limit + 1, 1000)))
+        end = min(((before + step - 1) // step) * step, oldest)
+        start = max(0, end - chunk * step)
+        if end <= start:
+            return
+        raw = api.candles(symbol, code, start, end)
+        entries = normalize_rows(raw, timeframe, start, end, symbol)
+        if not entries:
+            return
+        with Session.begin() as session:
+            insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
+            for offset in range(0, len(entries), 500):
+                statement = insert(WorkspaceCandle).values(entries[offset : offset + 500])
+                session.execute(
+                    statement.on_conflict_do_update(
+                        index_elements=["workspace_id", "symbol", "timeframe", "price_type", "time"],
+                        set_={
+                            field: getattr(statement.excluded, field)
+                            for field in ("open", "high", "low", "close", "tick_volume")
+                        },
+                    )
+                )
+    except Exception as exc:
+        logging.warning("On-demand Exness older backfill skipped (%s %s): %s", symbol, timeframe, exc)
+    finally:
+        if api is not None:
+            try:
+                api.client.close()
+            except Exception:
+                pass
+        _exness_backfill_lock.release()
+
+
 @app.get("/api/workspaces/{workspace_id}/candles")
 def workspace_candles(
     workspace_id: str,
@@ -281,7 +347,14 @@ def workspace_candles(
         if mexc and price_type not in (None, "last"):
             raise HTTPException(422, "MEXC candle history uses last price, not bid/ask")
     if mexc and timeframe == TIMEFRAME and before is not None:
-        backfill_older_candles(before, limit)
+        try:
+            backfill_older_candles(before, limit)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+    if not mexc and timeframe in ("15m", "1h", "4h") and before is not None and data_enabled():
+        target_sym = request_symbol(symbol) if symbol else "XAUUSD"
+        backfill_older_exness_candles(target_sym, timeframe, before, limit)
     with Session() as session:
         workspace = session.get(Workspace, workspace_id)
         price_type = price_type or ("last" if workspace.venue == SOURCE else "bid")
@@ -322,18 +395,19 @@ def workspace_candles(
             )
             if before is not None:
                 m15_query = m15_query.where(MarketCandle.time < before)
-            need_m15 = (limit + 2) * (step // 900) + 4
+            need_m15 = (limit + 12) * (step // 900)
             m15_rows = session.scalars(m15_query.order_by(MarketCandle.time.desc()).limit(need_m15)).all()
             m15_candles = [Candle(r.time, r.open, r.high, r.low, r.close, r.volume) for r in reversed(m15_rows)]
             until_arg = (before - 900) if before is not None else (int(time.time()) // 900 * 900 - 900)
             agg = aggregate_m15(m15_candles, step, until=until_arg)
-            has_more = len(agg) > limit
+            has_more = len(agg) > limit or len(m15_rows) >= need_m15
             sliced = agg[-limit:]
+            next_before = (sliced[0].time if sliced else m15_rows[-1].time) if has_more else None
             return {
                 "workspace": workspace_values(workspace),
                 "timeframe": timeframe,
                 "has_more": has_more,
-                "next_before": sliced[0].time if has_more and sliced else None,
+                "next_before": next_before,
                 "price_type": price_type,
                 "candles": [
                     {field: getattr(c, field) for field in ("time", "open", "high", "low", "close", "volume")}

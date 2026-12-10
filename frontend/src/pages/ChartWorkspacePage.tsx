@@ -1,12 +1,15 @@
 import {
   AlertTriangle,
   ChevronDown,
+  History,
   Inbox,
+  Maximize2,
+  Minimize2,
   Plus,
   RefreshCw,
   WifiOff,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EvalStateBadge } from '../components/chart/EvalStateBadge';
 import {
@@ -17,12 +20,14 @@ import { PairSwitcherPopover } from '../components/chart/PairSwitcherPopover';
 import { ManualOrderDrawer } from '../components/chart/ManualOrderDrawer';
 import { EmbeddedBotBrain } from '../components/brain/EmbeddedBotBrain';
 import {
+  aggregateH4ToD1,
   computeNextCandleClose,
   fetchBrainOverview,
   fetchPortfolioOverview,
   fetchServerTimeOffset,
   fetchUnifiedOrders,
   fetchWorkspaceCandles,
+  mergeSortedCandles,
 } from '../lib/c7-api';
 import {
   buildUnavailablePairOverview,
@@ -72,9 +77,23 @@ export function ChartWorkspacePage({
 
   const [candles, setCandles] = useState<Candle[]>([]);
   const [loading, setLoading] = useState(false);
+  const [hasMoreCandles, setHasMoreCandles] = useState(false);
+  const [loadingMoreCandles, setLoadingMoreCandles] = useState(false);
+  const [chartExpanded, setChartExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sd_chart_expanded') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [apiError, setApiError] = useState<string | null>(null);
   const [isStale, setIsStale] = useState(false);
   const [portfolioEquityUsd, setPortfolioEquityUsd] = useState(5691.02);
+
+  const rawCandlesRef = useRef<Candle[]>([]);
+  const nextBeforeRef = useRef<number | null>(null);
+  const loadingMoreRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
   const [overlays, setOverlays] = useState<ChartOverlayToggles>({
     entryZone: true,
@@ -130,19 +149,38 @@ export function ChartWorkspacePage({
     return () => window.clearInterval(id);
   }, [timeframe, serverOffsetMs]);
 
+  const toggleChartExpanded = useCallback(() => {
+    setChartExpanded((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('sd_chart_expanded', next ? 'true' : 'false');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   const loadData = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
+    loadingMoreRef.current = false;
+    setLoadingMoreCandles(false);
     setLoading(true);
     setApiError(null);
     try {
       const [candleRes, portfolioRes, , brainRes] = await Promise.all([
-        fetchWorkspaceCandles(pair, timeframe, 240),
+        fetchWorkspaceCandles(pair, timeframe, 360),
         fetchPortfolioOverview(pair.env).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 10 }).catch(() => null),
         fetchBrainOverview().catch(() => null),
       ]);
+      if (seq !== requestSeqRef.current) return;
       if (brainRes && Array.isArray(brainRes.pairs)) {
         setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
       }
+      rawCandlesRef.current = candleRes.rawCandles;
+      nextBeforeRef.current = candleRes.nextBefore;
+      setHasMoreCandles(candleRes.hasMore);
       setCandles(candleRes.candles);
       setIsStale(candleRes.isStale);
       if (portfolioRes && portfolioRes.accounts.length > 0) {
@@ -152,15 +190,54 @@ export function ChartWorkspacePage({
         }
       }
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      rawCandlesRef.current = [];
+      nextBeforeRef.current = null;
+      setHasMoreCandles(false);
       setCandles([]);
       setIsStale(false);
       setApiError(
         err instanceof Error ? err.message : 'Không tải được dữ liệu nến C7.',
       );
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [pair, timeframe]);
+
+  const loadOlderCandles = useCallback(async () => {
+    const cursor = nextBeforeRef.current;
+    if (loadingMoreRef.current || loading || cursor === null) return;
+    const seq = requestSeqRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMoreCandles(true);
+    try {
+      const olderRes = await fetchWorkspaceCandles(pair, timeframe, 360, cursor);
+      if (seq !== requestSeqRef.current) return;
+      const prevLen = rawCandlesRef.current.length;
+      const mergedRaw = mergeSortedCandles(olderRes.rawCandles, rawCandlesRef.current);
+      const grew = mergedRaw.length > prevLen;
+      rawCandlesRef.current = mergedRaw;
+      if (grew) {
+        setCandles(timeframe === 'D1' ? aggregateH4ToD1(mergedRaw) : mergedRaw);
+      }
+      const nextCursor =
+        olderRes.nextBefore !== null && olderRes.nextBefore < cursor
+          ? olderRes.nextBefore
+          : null;
+      const canContinue = grew && olderRes.hasMore && nextCursor !== null;
+      nextBeforeRef.current = canContinue ? nextCursor : null;
+      setHasMoreCandles(canContinue);
+    } catch {
+      // keep existing candles intact if an older page fetch fails transiently
+    } finally {
+      if (seq === requestSeqRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMoreCandles(false);
+      }
+    }
+  }, [loading, pair, timeframe]);
 
   useEffect(() => {
     loadData();
@@ -250,6 +327,21 @@ export function ChartWorkspacePage({
 
           <button
             type="button"
+            onClick={toggleChartExpanded}
+            aria-pressed={chartExpanded}
+            title={chartExpanded ? 'Thu chiều cao biểu đồ về chuẩn' : 'Mở rộng chiều cao biểu đồ'}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border-base bg-surface-1 px-2.5 text-xs font-semibold text-text-secondary transition-colors hover:border-border-active hover:bg-surface-2 hover:text-text-primary"
+          >
+            {chartExpanded ? (
+              <Minimize2 size={14} aria-hidden="true" />
+            ) : (
+              <Maximize2 size={14} aria-hidden="true" />
+            )}
+            <span>{chartExpanded ? 'Thu chuẩn' : 'Mở rộng'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setOrderDrawerOpen(true)}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary transition-colors hover:border-border-active hover:bg-surface-3"
           >
@@ -306,6 +398,27 @@ export function ChartWorkspacePage({
                 ? ` · +${(overview.fundingRate * 100).toFixed(4)}%`
                 : ''}
             </span>
+            {candles.length > 0 && (
+              <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[11px] text-text-secondary">
+                {candles.length.toLocaleString('en-US')} nến
+              </span>
+            )}
+            {hasMoreCandles && (
+              <button
+                type="button"
+                disabled={loadingMoreCandles}
+                onClick={() => void loadOlderCandles()}
+                title="Tải thêm dữ liệu nến cũ hơn (hoặc kéo biểu đồ sang trái)"
+                className="inline-flex items-center gap-1 rounded border border-border-base bg-surface-2 px-2 py-0.5 font-sans text-[11px] font-semibold text-text-primary transition-colors hover:border-border-active hover:bg-surface-3 disabled:opacity-60"
+              >
+                {loadingMoreCandles ? (
+                  <RefreshCw size={11} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <History size={11} aria-hidden="true" />
+                )}
+                <span>{loadingMoreCandles ? 'Đang tải…' : '← Tải thêm'}</span>
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -363,7 +476,11 @@ export function ChartWorkspacePage({
           <div
             role="status"
             aria-label="Đang tải dữ liệu biểu đồ"
-            className="flex h-[340px] flex-col justify-between rounded-lg border border-border-subtle bg-canvas p-4 sm:h-[380px] lg:h-[400px]"
+            className={`flex flex-col justify-between rounded-lg border border-border-subtle bg-canvas p-4 ${
+              chartExpanded
+                ? 'h-[520px] sm:h-[640px] lg:h-[72vh] lg:min-h-[620px] lg:max-h-[840px]'
+                : 'h-[380px] sm:h-[460px] lg:h-[540px] 2xl:h-[620px]'
+            }`}
           >
             <div className="h-4 w-48 animate-pulse rounded bg-surface-3" />
             <div className="grid grid-cols-12 items-end gap-2 py-6">
@@ -427,9 +544,14 @@ export function ChartWorkspacePage({
           <>
             <WorkspaceChartCanvas
               pair={pair}
+              timeframe={timeframe}
               candles={candles}
               evaluation={activeEvaluation}
               overlays={overlays}
+              expanded={chartExpanded}
+              hasMore={hasMoreCandles}
+              loadingMore={loadingMoreCandles}
+              onLoadMore={() => void loadOlderCandles()}
             />
             {activeEvaluation.execution && (
               <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
