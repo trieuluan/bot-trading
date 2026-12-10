@@ -90,7 +90,7 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
     recording false missing_candle errors; returns a list ending at `candle_close - timeframe` when active,
     or fails closed with incomplete/gapped data if an unscheduled data hole is present.
     """
-    from backend.app.exness_sessions import _closed_bucket, regular_session_gap
+    from backend.app.exness_sessions import _closed_bucket, holiday_gap, regular_session_gap
 
     if timeframe == 14400:
         if _closed_bucket(candle_close - 14400, 14400, symbol=symbol):
@@ -106,7 +106,8 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
             diff = cur.time - prev.time
             if diff == 14400:
                 seq.append(cur)
-            elif diff > 14400 and regular_session_gap(prev.time, cur.time, step=14400, symbol=symbol):
+            elif diff > 14400 and (regular_session_gap(prev.time, cur.time, step=14400, symbol=symbol)
+                                   or holiday_gap(prev.time, cur.time, step=14400, symbol=symbol)):
                 seq.append(cur)
             elif diff > 14400:
                 seq = [cur]

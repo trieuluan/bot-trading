@@ -270,3 +270,32 @@ def test_brain_and_observed_status_apis():
     run_st = client.get("/api/system/runner").json()
     assert run_st["heartbeat"]["status"] == "observed"
     assert run_st["worker_status"]["value"] in ("online", "stale")
+
+
+def _h4_run(start, hours, skip=lambda t: False):
+    return [Candle(t, 1.0, 1.0, 1.0, 1.0, 1.0) for t in range(start, start + hours * 3600, H4) if not skip(t)]
+
+
+def test_prepare_forex_candles_holiday_gap_xauusd_only():
+    from backend.app.exness_sessions import holiday_gap
+    base = int(datetime(2026, 11, 23, 0, 0, tzinfo=timezone.utc).timestamp())  # Monday
+    end = base + 5 * 86400
+    start = base + 4 * 3600
+
+    def run(symbol, hole_h):
+        raw = _h4_run(base, 120, lambda t: start < t < start + hole_h * 3600)
+        return len(raw), len(w.prepare_forex_candles(raw, H4, end, symbol))
+
+    for hole in (52, 76):  # Thanksgiving, Christmas/New Year
+        n, kept = run("XAUUSD", hole)
+        assert kept == n
+        assert run("EURUSD", hole)[1] < n  # other symbols unchanged
+    for hole in (8, 20, 24, 32, 84, 92):  # below 36h or above 80h: still reset
+        n, kept = run("XAUUSD", hole)
+        assert kept < n
+    # exact bounds, incl. 80h+1s and non-H4 step / other symbol
+    a = base
+    assert holiday_gap(a, a + 36 * 3600) and holiday_gap(a, a + 80 * 3600)
+    assert not holiday_gap(a, a + 32 * 3600) and not holiday_gap(a, a + 80 * 3600 + 1)
+    assert not holiday_gap(a, a + 52 * 3600, symbol="EURUSD")
+    assert not holiday_gap(a, a + 52 * 3600, step=3600)
