@@ -16,9 +16,27 @@ class RiskCaps:
     daily_loss_mode: str = "would_halt"  # would_halt (observe) | halt
 
 DEFAULTS = RiskCaps()
+ENV_DEFAULTS = {
+    "futures_paper": DEFAULTS,
+    "forex_demo": RiskCaps(gross_max=6.0),
+    "forex_live": RiskCaps(
+        risk_per_trade=0.005,
+        risk_per_pair=0.015,
+        risk_total=0.03,
+        beta_max=2,
+        gross_max=4.0,
+        daily_loss=0.03,
+        daily_loss_mode="halt",
+    ),
+}
+CAPS_ENVIRONMENTS = tuple(ENV_DEFAULTS.keys())
 MODES = ("would_halt", "halt")
 # Raise-above-default fields; daily_loss counts only when raised (a lower loss limit is safer).
 ABOVE_FIELDS = ("risk_per_trade", "risk_per_pair", "risk_total", "beta_max", "gross_max", "daily_loss")
+
+
+def defaults_for(environment="futures_paper"):
+    return ENV_DEFAULTS.get(environment, DEFAULTS)
 
 def _num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
@@ -42,8 +60,9 @@ def validate_caps(c):
         raise ValueError("daily_loss_mode must be would_halt or halt")
     return c
 
-def above_default(c):
-    return [f for f in ABOVE_FIELDS if getattr(c, f) > getattr(DEFAULTS, f)]
+def above_default(c, defaults=None):
+    base = defaults or DEFAULTS
+    return [f for f in ABOVE_FIELDS if getattr(c, f) > getattr(base, f)]
 
 def as_dict(c):
     return asdict(c)

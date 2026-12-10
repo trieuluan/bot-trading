@@ -1,4 +1,6 @@
 // Pure risk-cap form logic (mirrors backend/app/risk_caps.py). No React: tested with node:test.
+export type RiskCapEnvId = 'futures_paper' | 'forex_demo' | 'forex_live';
+
 export interface RiskCaps {
   risk_per_trade: number;
   risk_per_pair: number;
@@ -29,6 +31,27 @@ export const DEFAULT_CAPS: RiskCaps = {
   daily_loss: 0.05,
   daily_loss_mode: 'would_halt',
 };
+
+export const ENV_DEFAULT_CAPS: Record<RiskCapEnvId, RiskCaps> = {
+  futures_paper: DEFAULT_CAPS,
+  forex_demo: {
+    ...DEFAULT_CAPS,
+    gross_max: 6,
+  },
+  forex_live: {
+    risk_per_trade: 0.005,
+    risk_per_pair: 0.015,
+    risk_total: 0.03,
+    beta_max: 2,
+    gross_max: 4,
+    daily_loss: 0.03,
+    daily_loss_mode: 'halt',
+  },
+};
+
+export function defaultCapsFor(env: RiskCapEnvId): RiskCaps {
+  return ENV_DEFAULT_CAPS[env] ?? DEFAULT_CAPS;
+}
 
 const PCT_FIELDS = ['risk_per_trade', 'risk_per_pair', 'risk_total', 'daily_loss'] as const;
 export const FIELD_LABELS: Record<keyof RiskCaps, string> = {

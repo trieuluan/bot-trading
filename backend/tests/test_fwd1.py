@@ -302,7 +302,7 @@ def test_epoch_tags_position_and_trace_and_old_position_keeps_epoch():
     seed(close)
     caps = risk_caps.DEFAULTS
     with db.Session() as s:
-        cur = s.execute(text("SELECT max(id) FROM risk_cap_epochs")).scalar()  # shared DB: other test files append epochs
+        cur = s.execute(text("SELECT max(id) FROM risk_cap_epochs WHERE environment = 'futures_paper'")).scalar()  # shared DB: other test files append epochs
     assert _with_ready(lambda: _epoch_call(cur, caps, close, broker=t.broker))["status"] == "opened"
     with db.Session() as s:
         assert s.execute(select(RunnerPosition.epoch_id)).scalar_one() == cur

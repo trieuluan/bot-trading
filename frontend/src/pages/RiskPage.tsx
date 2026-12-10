@@ -344,7 +344,7 @@ export function RiskPage({
       />
 
       {/* Paper-futures risk caps by epoch (UI1): locked while futures_paper runs */}
-      <RiskCapsPanel />
+      <RiskCapsPanel accountCapitals={accountCapitals} />
 
       {/* Row 1: 3 Portfolio Risk Gate Cards */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">

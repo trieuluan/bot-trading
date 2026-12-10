@@ -288,9 +288,14 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     if entry and held:
         blocked = blocked or "pair occupied"
     elif entry and not blocked:
+        caps_env = (
+            "futures_paper"
+            if ev["venue"] == "mexc"
+            else ("forex_live" if mode == "live" else "forex_demo")
+        )
         blocked = (("C6 not passed" if mode in ("demo", "live") and not c6_passed else None)
                    or ("health: " + ",".join(health_issues) if health_issues else None)
-                   or (_epoch_blocker(epoch_id, candle_close, entry_from) if epoch_id is not None else None)
+                   or (_epoch_blocker(epoch_id, candle_close, entry_from, caps_env=caps_env) if epoch_id is not None else None)
                    or (_daily_loss_blocker(equity, equity_at, now, caps.daily_loss if caps else 0.05)
                        if daily_loss == "halt" else None)
                    or ("brain_gate:" + ",".join(would_block) if gate_mode == "enforce" and would_block else None))
@@ -310,12 +315,17 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     return {"status": "shadow" if mode == "shadow" and state == "ready" else
             "blocked" if blocked and state == "blocked" else state, "reason": blocked}
 
-def _epoch_blocker(epoch_id, candle_close, entry_from):
-    """New entries only under the CURRENT epoch and from the first H4 close after (re)start. Exits skip this."""
+def _epoch_blocker(epoch_id, candle_close, entry_from, caps_env="futures_paper"):
+    """New entries only under the CURRENT epoch for this environment and from the first H4 close after (re)start."""
     if candle_close < entry_from:
         return "epoch pending: new caps apply from the next H4 bar"
     with db.Session() as s:
-        latest = s.scalar(select(db.RiskCapEpoch.id).order_by(db.RiskCapEpoch.id.desc()).limit(1))
+        latest = s.scalar(
+            select(db.RiskCapEpoch.id)
+            .where(db.RiskCapEpoch.environment == caps_env)
+            .order_by(db.RiskCapEpoch.id.desc())
+            .limit(1)
+        )
     return None if latest == epoch_id else "epoch_mismatch: restart the runner to load the current caps"
 
 def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now,

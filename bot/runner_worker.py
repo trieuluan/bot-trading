@@ -573,17 +573,24 @@ FWD1_TIMEFRAMES = {
 FWD1_RISK_PCT = 0.005
 
 
-def load_epoch(now=None):
-    """Current risk cap epoch -> (RiskCaps, epoch_id). Read once at startup; caps change only while the bot is stopped."""
+def load_epoch(now=None, environment="futures_paper"):
+    """Current risk cap epoch for an environment -> (RiskCaps, epoch_id)."""
     from sqlalchemy import select
 
     from backend.app import risk_caps
     from backend.app.db import RiskCapEpoch, Session
 
     with Session() as s:
-        e = s.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+        e = s.scalar(
+            select(RiskCapEpoch)
+            .where(RiskCapEpoch.environment == environment)
+            .order_by(RiskCapEpoch.id.desc())
+            .limit(1)
+        )
         if e is None:
-            raise SystemExit("No risk cap epoch: run migrations")
+            if environment == "futures_paper":
+                raise SystemExit("No risk cap epoch: run migrations")
+            return risk_caps.defaults_for(environment), None
         return risk_caps.validate_caps(risk_caps.from_row(e)), e.id
 
 
@@ -998,7 +1005,7 @@ def exness_targets(api, symbols, size, strategy="donchian_ts_momentum"):
 
 
 class ExnessRuntimeController:
-    """Dynamically switches runner Exness targets and broker client between Demo, Live, and Shadow."""
+    """Dynamically switches runner Exness targets, broker client, and per-env risk cap epochs between Demo, Live, and Shadow."""
 
     def __init__(self, symbols, *, caps=None, epoch_id=None, entry_from=0):
         self.symbols = list(symbols)
@@ -1007,6 +1014,7 @@ class ExnessRuntimeController:
         self.entry_from = entry_from
         self.current_mode = None
         self.current_account = None
+        self.current_epoch_id = None
         self.api = None
         self.targets = []
 
@@ -1030,34 +1038,56 @@ class ExnessRuntimeController:
             creds = active_credentials(desired_mode)
             desired_account = creds[2]
 
-        if (desired_mode, desired_account) != (self.current_mode, self.current_account):
-            self.close()
-            if desired_mode == "shadow" or not all(creds[:3]):
-                self.api = None
-                runner_mode = "shadow"
-            else:
-                try:
-                    self.api = connect_exness(desired_mode)
-                except Exception:
-                    log.exception("Failed connecting Exness (%s); disabling Exness targets for this tick", desired_mode)
+        caps_env = "forex_live" if desired_mode == "real" else "forex_demo"
+        active_caps, active_epoch_id = load_epoch(environment=caps_env)
+        if active_epoch_id is None and self.caps is not None:
+            active_caps, active_epoch_id = self.caps, self.epoch_id
+
+        mode_changed = (desired_mode, desired_account) != (self.current_mode, self.current_account)
+        epoch_changed = active_epoch_id != self.current_epoch_id
+
+        if mode_changed or epoch_changed:
+            if mode_changed:
+                self.close()
+                if desired_mode == "shadow" or not all(creds[:3]):
                     self.api = None
-                    self.targets = []
-                    self.current_mode = None
-                    self.current_account = None
-                    return [], (lambda: False)
-                runner_mode = "live" if desired_mode == "real" else "demo"
+                    runner_mode = "shadow"
+                else:
+                    try:
+                        self.api = connect_exness(desired_mode)
+                    except Exception:
+                        log.exception("Failed connecting Exness (%s); disabling Exness targets for this tick", desired_mode)
+                        self.api = None
+                        self.targets = []
+                        self.current_mode = None
+                        self.current_account = None
+                        self.current_epoch_id = None
+                        return [], (lambda: False)
+                    runner_mode = "live" if desired_mode == "real" else "demo"
+            else:
+                runner_mode = "shadow" if self.api is None else ("live" if desired_mode == "real" else "demo")
+
+            if epoch_changed and not mode_changed:
+                self.entry_from = (int(time.time()) // runner.TIMEFRAMES[0] + 1) * runner.TIMEFRAMES[0]
             self.targets = fwd_exness_targets(
                 self.api,
                 self.symbols,
-                caps=self.caps,
-                epoch_id=self.epoch_id,
+                caps=active_caps,
+                epoch_id=active_epoch_id,
                 entry_from=self.entry_from,
                 mode=runner_mode,
             )
             startup(self.targets)
             self.current_mode = desired_mode
             self.current_account = desired_account
-            log.info("Runner switched Exness target mode=%s account=%s", runner_mode, desired_account or "shadow")
+            self.current_epoch_id = active_epoch_id
+            log.info(
+                "Runner synced Exness target mode=%s account=%s caps_env=%s epoch=%s",
+                runner_mode,
+                desired_account or "shadow",
+                caps_env,
+                active_epoch_id,
+            )
 
         def c6_fn(acc=desired_account, em=desired_mode):
             return bool(acc) and em in ("demo", "real") and c6_passed(acc, expected_mode=em)

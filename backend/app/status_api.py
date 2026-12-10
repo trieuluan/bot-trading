@@ -51,7 +51,12 @@ def risk_status():
             select(RunnerPosition).where(RunnerPosition.status.in_(("pending", "open", "closing")))
         ).all()
         halt = session.get(RiskHaltState, 1)
-        ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+        ep = session.scalar(
+            select(RiskCapEpoch)
+            .where(RiskCapEpoch.environment == "futures_paper")
+            .order_by(RiskCapEpoch.id.desc())
+            .limit(1)
+        )
         caps = risk_caps.from_row(ep) if ep else risk_caps.DEFAULTS
 
         # Preserve fail-closed unavailable semantics when no telemetry/state has been recorded yet.

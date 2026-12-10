@@ -432,8 +432,22 @@ def brain_overview():
     now = int(time.time())
     registry = strategies.discover()
     with Session() as session:
-        ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
-        caps = risk_caps.from_row(ep) if ep else risk_caps.DEFAULTS
+        fut_ep = session.scalar(
+            select(RiskCapEpoch)
+            .where(RiskCapEpoch.environment == "futures_paper")
+            .order_by(RiskCapEpoch.id.desc())
+            .limit(1)
+        )
+        fut_caps = risk_caps.from_row(fut_ep) if fut_ep else risk_caps.defaults_for("futures_paper")
+        is_fx_live = live_mode(session)
+        fx_env = "forex_live" if is_fx_live else "forex_demo"
+        fx_ep = session.scalar(
+            select(RiskCapEpoch)
+            .where(RiskCapEpoch.environment == fx_env)
+            .order_by(RiskCapEpoch.id.desc())
+            .limit(1)
+        )
+        fx_caps = risk_caps.from_row(fx_ep) if fx_ep else risk_caps.defaults_for(fx_env)
 
         try:
             cash, unrealized, _ = mexc_portfolio(session)
@@ -442,7 +456,6 @@ def brain_overview():
             mexc_equity = 10000.0
 
         exness_acc = active_account_id()
-        is_fx_live = live_mode(session)
         exness_state = session.get(ExnessExecutionState, exness_acc) if exness_acc else None
         exness_broker_eq = (
             (((exness_state.snapshot if exness_state else None) or {}).get("broker") or {}).get("account_state") or {}
@@ -496,7 +509,7 @@ def brain_overview():
                     market_info=_mexc_market_info(session, sym, now),
                     traces_by_strat=per_strat,
                     active_positions=pos_by_key.get(("mexc", sym), []),
-                    caps=caps,
+                    caps=fut_caps,
                     risk_used_pct=round(mexc_risk_pct, 2) if mexc_risk_pct is not None else None,
                     registry=registry,
                 )
@@ -512,7 +525,7 @@ def brain_overview():
                     market_info=_exness_market_info(session, sym, now),
                     traces_by_strat=per_strat,
                     active_positions=pos_by_key.get(("exness", sym), []),
-                    caps=caps,
+                    caps=fx_caps,
                     risk_used_pct=round(exness_risk_pct, 2) if exness_risk_pct is not None else None,
                     registry=registry,
                 )
@@ -524,7 +537,12 @@ def brain_overview():
 def brain_strategies():
     registry = strategies.discover()
     with Session() as session:
-        ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
+        ep = session.scalar(
+            select(RiskCapEpoch)
+            .where(RiskCapEpoch.environment == "futures_paper")
+            .order_by(RiskCapEpoch.id.desc())
+            .limit(1)
+        )
         epoch_id = ep.id if ep else 1
         runs = session.scalars(select(RiskCapEpochRuntime).where(RiskCapEpochRuntime.epoch_id == epoch_id)).all()
         run_sec = sum(max(0, r.ended_at - r.started_at) for r in runs)

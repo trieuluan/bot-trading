@@ -1,12 +1,13 @@
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { createIdempotencyKey, postRiskCaps, type RiskCapEpoch } from '../../lib/c7-api';
-import { FIELD_LABELS, aboveDefault, diff, type RiskCaps } from '../../lib/risk-caps';
-
-const ENV = 'futures_paper';
+import { FIELD_LABELS, aboveDefault, defaultCapsFor, diff, type RiskCapEnvId, type RiskCaps } from '../../lib/risk-caps';
 
 interface Props {
   open: boolean;
+  environment: RiskCapEnvId;
+  envTitle: string;
+  defaultCaps?: RiskCaps;
   next: RiskCaps;
   current: RiskCapEpoch;
   reason: string;
@@ -16,9 +17,21 @@ interface Props {
 }
 
 // Two-step confirm: step 1 (empty token) -> server challenge bound to this exact payload; step 2 sends token.
-export function RiskCapsModal({ open, next, current, reason, revertTo, onClose, onCompleted }: Props) {
+export function RiskCapsModal({
+  open,
+  environment,
+  envTitle,
+  defaultCaps,
+  next,
+  current,
+  reason,
+  revertTo,
+  onClose,
+  onCompleted,
+}: Props) {
   const [token, setToken] = useState<string | null>(null);
   const [serverAbove, setServerAbove] = useState<string[]>([]);
+  const [requiresTypedFromServer, setRequiresTypedFromServer] = useState(false);
   const [key, setKey] = useState('');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -31,10 +44,14 @@ export function RiskCapsModal({ open, next, current, reason, revertTo, onClose, 
     setToken(null);
     setError('');
     try {
-      const res = await postRiskCaps({ ...next, reason, ...(revertTo ? { revert_to_epoch: revertTo } : {}) });
+      const res = await postRiskCaps(
+        { ...next, reason, ...(revertTo ? { revert_to_epoch: revertTo } : {}) },
+        environment,
+      );
       if (res.confirmation_required && res.confirmation_token) {
         setToken(res.confirmation_token);
         setServerAbove(res.above_default ?? []);
+        setRequiresTypedFromServer(Boolean(res.requires_typed_environment));
         setKey(createIdempotencyKey());
         return;
       }
@@ -44,7 +61,7 @@ export function RiskCapsModal({ open, next, current, reason, revertTo, onClose, 
     } finally {
       setLoading(false);
     }
-  }, [next, reason, revertTo]);
+  }, [environment, next, reason, revertTo]);
 
   useEffect(() => {
     if (!open) return;
@@ -54,24 +71,35 @@ export function RiskCapsModal({ open, next, current, reason, revertTo, onClose, 
   }, [open, challenge]);
 
   if (!open) return null;
-  const above = serverAbove.length ? serverAbove : aboveDefault(next);
+  const baseDefaults = defaultCaps ?? defaultCapsFor(environment);
+  const above = serverAbove.length ? serverAbove : aboveDefault(next, baseDefaults);
   const danger = above.length > 0;
+  const requireTyped = danger || requiresTypedFromServer || environment === 'forex_live';
   const changes = diff(current.caps, next);
-  const canSubmit = Boolean(token) && checked && (!danger || typed.trim() === ENV) && !submitting && !loading;
+  const canSubmit =
+    Boolean(token) &&
+    checked &&
+    (!requireTyped || typed.trim() === environment) &&
+    !submitting &&
+    !loading;
 
   async function confirm() {
     if (!canSubmit || !token) return;
     setSubmitting(true);
     setError('');
     try {
-      const res = await postRiskCaps({
-        ...next,
-        reason,
-        confirmation_token: token,
-        idempotency_key: key,
-        ...(revertTo ? { revert_to_epoch: revertTo } : {}),
-        ...(danger ? { confirm_above_default: true, confirm_environment: typed.trim() } : {}),
-      });
+      const res = await postRiskCaps(
+        {
+          ...next,
+          reason,
+          confirmation_token: token,
+          idempotency_key: key,
+          ...(revertTo ? { revert_to_epoch: revertTo } : {}),
+          ...(danger ? { confirm_above_default: true } : {}),
+          ...(requireTyped ? { confirm_environment: typed.trim() } : {}),
+        },
+        environment,
+      );
       if (!res.confirmation_required && res.epoch) {
         await onCompleted();
         onClose();
@@ -108,7 +136,7 @@ export function RiskCapsModal({ open, next, current, reason, revertTo, onClose, 
       >
         <div className="flex items-center justify-between gap-2 border-b border-border-base px-4 py-3">
           <strong className="font-display text-[15px] font-bold text-text-primary">
-            Epoch mới · cap rủi ro Futures Paper
+            Epoch mới · cap rủi ro {envTitle}
           </strong>
           <button
             type="button"
@@ -172,17 +200,17 @@ export function RiskCapsModal({ open, next, current, reason, revertTo, onClose, 
                     : 'Tôi xác nhận tạo epoch mới với cap trên.'}
                 </span>
               </label>
-              {danger && (
+              {requireTyped && (
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor="caps-confirm-env" className="text-xs font-medium text-text-secondary">
-                    Gõ lại <kbd className="font-mono font-bold text-[var(--bear-text)]">{ENV}</kbd> để mở nút xác nhận
+                    Gõ lại <kbd className="font-mono font-bold text-[var(--bear-text)]">{environment}</kbd> để mở nút xác nhận
                   </label>
                   <input
                     id="caps-confirm-env"
                     type="text"
                     value={typed}
                     onChange={(e) => setTyped(e.target.value)}
-                    placeholder={ENV}
+                    placeholder={environment}
                     autoComplete="off"
                     className="w-full font-mono text-sm"
                   />

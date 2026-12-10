@@ -179,10 +179,15 @@ def live_risk_limits():
     if all(v == "" for v in raw):
         try:
             with Session() as session:
-                ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
-                caps = risk_caps.from_row(ep) if ep else risk_caps.DEFAULTS
+                ep = session.scalar(
+                    select(RiskCapEpoch)
+                    .where(RiskCapEpoch.environment == "forex_live")
+                    .order_by(RiskCapEpoch.id.desc())
+                    .limit(1)
+                )
+                caps = risk_caps.from_row(ep) if ep else risk_caps.defaults_for("forex_live")
         except Exception:
-            caps = risk_caps.DEFAULTS
+            caps = risk_caps.defaults_for("forex_live")
         return (
             Decimal(str(round(caps.risk_per_trade * 100, 4))),
             Decimal(str(round(caps.risk_total * 100, 4))),

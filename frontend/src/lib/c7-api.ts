@@ -740,9 +740,10 @@ export async function postRuntimeControlAction(
   return res.json();
 }
 
-// --- Paper-futures risk caps (UI1): epochs, edit only while futures_paper is stopped ----------------------
+// --- Per-environment risk caps (UI1 + multi-env): epochs, edit only while target env is stopped --------
 export interface RiskCapEpoch {
   id: number;
+  environment?: import('./risk-caps').RiskCapEnvId;
   created_at: string;
   created_by: string;
   reason: string | null;
@@ -753,6 +754,7 @@ export interface RiskCapEpoch {
 }
 
 export interface RiskCapsState {
+  environment?: import('./risk-caps').RiskCapEnvId;
   defaults: RiskCaps;
   current: RiskCapEpoch;
   history: RiskCapEpoch[];
@@ -783,14 +785,21 @@ async function capsError(res: Response): Promise<Error> {
   return new Error(`HTTP ${res.status}${body?.detail ? `: ${body.detail}` : ''}`);
 }
 
-export async function fetchRiskCaps(): Promise<RiskCapsState> {
-  const res = await fetch('/api/controls/futures_paper/caps', { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+export async function fetchRiskCaps(
+  environment: import('./risk-caps').RiskCapEnvId = 'futures_paper',
+): Promise<RiskCapsState> {
+  const res = await fetch(`/api/controls/${encodeURIComponent(environment)}/caps`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   if (!res.ok) throw await capsError(res);
   return res.json();
 }
 
-export async function postRiskCaps(payload: RiskCapsPayload): Promise<RiskCapsResponse> {
-  const res = await fetch('/api/controls/futures_paper/caps', {
+export async function postRiskCaps(
+  payload: RiskCapsPayload,
+  environment: import('./risk-caps').RiskCapEnvId = 'futures_paper',
+): Promise<RiskCapsResponse> {
+  const res = await fetch(`/api/controls/${encodeURIComponent(environment)}/caps`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

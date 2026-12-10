@@ -155,20 +155,44 @@ def _extract_exness_account_capital(
 
 
 def _runtime_risk_percentages(session):
-    ep = session.scalar(select(RiskCapEpoch).order_by(RiskCapEpoch.id.desc()).limit(1))
-    caps = risk_caps.from_row(ep) if ep else risk_caps.DEFAULTS
-    default_risk_pct = round(caps.risk_per_trade * 100.0, 4)
-    default_cap_pct = round(caps.risk_total * 100.0, 4)
+    def _env_pct(env_name: str):
+        ep = session.scalar(
+            select(RiskCapEpoch)
+            .where(RiskCapEpoch.environment == env_name)
+            .order_by(RiskCapEpoch.id.desc())
+            .limit(1)
+        )
+        caps = risk_caps.from_row(ep) if ep else risk_caps.defaults_for(env_name)
+        return round(caps.risk_per_trade * 100.0, 4), round(caps.risk_total * 100.0, 4)
+
+    paper_risk_pct, paper_cap_pct = _env_pct("futures_paper")
+    demo_risk_pct, demo_cap_pct = _env_pct("forex_demo")
+    fallback_live_risk, fallback_live_cap = _env_pct("forex_live")
     try:
         setup, total, _ = live_risk_limits()
         live_risk_pct, live_cap_pct = float(setup), float(total)
     except ExnessError:
-        live_risk_pct, live_cap_pct = default_risk_pct, default_cap_pct
-    return default_risk_pct, default_cap_pct, live_risk_pct, live_cap_pct
+        live_risk_pct, live_cap_pct = fallback_live_risk, fallback_live_cap
+    return paper_risk_pct, paper_cap_pct, demo_risk_pct, demo_cap_pct, live_risk_pct, live_cap_pct
+
+
+def _unpack_risk_percentages(session):
+    raw = _runtime_risk_percentages(session)
+    if len(raw) == 4:
+        paper_r, paper_c, live_r, live_c = raw
+        return paper_r, paper_c, paper_r, paper_c, live_r, live_c
+    return raw
 
 
 def read_account_capitals(session) -> dict[str, dict]:
-    default_risk_pct, default_cap_pct, live_risk_pct, live_cap_pct = _runtime_risk_percentages(session)
+    (
+        paper_risk_pct,
+        paper_cap_pct,
+        demo_risk_pct,
+        demo_cap_pct,
+        live_risk_pct,
+        live_cap_pct,
+    ) = _unpack_risk_percentages(session)
 
     wallet = session.get(PaperWallet, 1)
     open_rows = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_(None))).all()
@@ -212,7 +236,7 @@ def read_account_capitals(session) -> dict[str, dict]:
         paper_free_margin = max(0.0, paper_equity - paper_used_margin) if paper_equity is not None else None
 
     paper_base = paper_equity if paper_equity is not None else paper_balance
-    paper_risk_amt, paper_cap_amt = _risk_budget_amounts(paper_base, default_risk_pct, default_cap_pct)
+    paper_risk_amt, paper_cap_amt = _risk_budget_amounts(paper_base, paper_risk_pct, paper_cap_pct)
     paper_cap = {
         "environment": "futures_paper",
         "account_id": "1" if wallet is not None else None,
@@ -224,8 +248,8 @@ def read_account_capitals(session) -> dict[str, dict]:
         "used_margin": paper_used_margin,
         "free_margin": paper_free_margin,
         "open_positions": len(open_rows),
-        "risk_per_trade_pct": default_risk_pct,
-        "risk_cap_pct": default_cap_pct,
+        "risk_per_trade_pct": paper_risk_pct,
+        "risk_cap_pct": paper_cap_pct,
         "risk_per_trade_amount": paper_risk_amt,
         "risk_cap_amount": paper_cap_amt,
         "synced_at": (
@@ -257,7 +281,7 @@ def read_account_capitals(session) -> dict[str, dict]:
     return {
         "futures_paper": paper_cap,
         "forex_demo": _extract_exness_account_capital(
-            demo_state, demo_id, default_risk_pct, default_cap_pct, "forex_demo"
+            demo_state, demo_id, demo_risk_pct, demo_cap_pct, "forex_demo"
         ),
         "forex_live": _extract_exness_account_capital(
             live_state, live_id, live_risk_pct, live_cap_pct, "forex_live"
@@ -269,7 +293,7 @@ def collect(environment):
     results = []
     with Session() as session:
         capitals = read_account_capitals(session)
-        default_risk_pct, default_cap_pct, live_risk_pct, live_cap_pct = _runtime_risk_percentages(session)
+        _, _, demo_risk_pct, demo_cap_pct, live_risk_pct, live_cap_pct = _unpack_risk_percentages(session)
         if environment in ("all", "paper"):
             wallet = session.get(PaperWallet, 1)
             rows = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_not(None))).all()
@@ -361,8 +385,8 @@ def collect(environment):
                 cap = _extract_exness_account_capital(
                     state,
                     state.account,
-                    live_risk_pct if mode == "live" else default_risk_pct,
-                    live_cap_pct if mode == "live" else default_cap_pct,
+                    live_risk_pct if mode == "live" else demo_risk_pct,
+                    live_cap_pct if mode == "live" else demo_cap_pct,
                     f"forex_{mode}",
                 )
                 snapshots = session.scalars(select(ExnessDeal.snapshot).where(ExnessDeal.account == state.account)).all()

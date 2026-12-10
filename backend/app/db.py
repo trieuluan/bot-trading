@@ -167,9 +167,10 @@ class RuntimeControlChallenge(Base):
     payload_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)  # set_caps: binds step 2 to step 1
 
 class RiskCapEpoch(Base):
-    """Immutable paper-futures risk cap set (append-only, 0035). Revert = new epoch copying old caps."""
+    """Immutable per-environment risk cap set (append-only, 0035/0038). Revert = new epoch copying old caps."""
     __tablename__ = "risk_cap_epochs"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    environment: Mapped[str] = mapped_column(String(20), nullable=False, default="futures_paper", server_default="futures_paper")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_by: Mapped[str] = mapped_column(String(64), nullable=False)
     reason: Mapped[str | None] = mapped_column(String(200))
