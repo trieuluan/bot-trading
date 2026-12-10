@@ -16,6 +16,7 @@ import {
   OrderQuickSwitcherBar,
   classifyPairOrders,
   formatShortUtcTime,
+  isOrderCurrentlyDisplayed,
   resolveOrderLiveR,
   shortStrategyName,
   type PinnedExternalChip,
@@ -700,36 +701,44 @@ export function ChartWorkspacePage({
     };
   }, [inspectedFocus, pairActiveOrders, pairClosedOrders]);
 
+  const activeTraceHighlight = useMemo(() => {
+    if (inspectedFocus?.traceId) return inspectedFocus.traceId;
+    return activeEvaluation.traces?.[0]?.trace_id ?? activeEvaluation.traces?.[0]?.evaluation_id ?? null;
+  }, [activeEvaluation.traces, inspectedFocus?.traceId]);
+
   const ghostLines = useMemo<GhostOrderLine[]>(() => {
     if (!showGhostLines) return [];
     return pairActiveOrders
       .filter(
         (o) =>
-          o.id !== activeSelectionKey &&
+          !isOrderCurrentlyDisplayed(o, activeSelectionKey, activeTraceHighlight) &&
           typeof o.entry === 'number' &&
           Number.isFinite(o.entry),
       )
       .slice(0, 4)
       .map((o) => {
-        const tag =
+        const shortTag =
           o.environment === 'shadow'
-            ? `#${(o.ticket ?? o.id).slice(0, 4)}`
-            : `${(o.environment ?? '').toUpperCase()} #${o.ticket ?? ''}`;
-        const sideTxt = o.side ? ` ${o.side.toUpperCase()}` : '';
+            ? `Shadow #${(o.ticket ?? o.id).slice(0, 4)}`
+            : `${(o.environment ?? '').toUpperCase()} #${o.ticket ?? ''}`.trim();
+        const timeTxt = formatShortUtcTime(o.opened_at);
+        const rVal = resolveOrderLiveR(o);
+        const rText =
+          rVal.value !== null
+            ? `${rVal.isFloating ? 'Tạm ' : ''}${rVal.value > 0 ? '+' : ''}${rVal.value.toFixed(2)}R`
+            : null;
         return {
           id: o.id,
           price: o.entry as number,
           side: o.side === 'long' || o.side === 'short' ? o.side : null,
-          label: `Ghost ${tag}${sideTxt} ${formatPairPrice(o.entry, pair.decimals)}`,
+          environment: o.environment ?? 'order',
+          label: `${shortTag} · ${timeTxt}${rText ? ` (${rText})` : ''}`,
+          markerLabel: `#${(o.ticket ?? o.id).slice(0, 4)} · ${timeTxt}`,
+          rText,
           openedAt: o.opened_at,
         };
       });
-  }, [activeSelectionKey, pair.decimals, pairActiveOrders, showGhostLines]);
-
-  const activeTraceHighlight = useMemo(() => {
-    if (inspectedFocus?.traceId) return inspectedFocus.traceId;
-    return activeEvaluation.traces?.[0]?.trace_id ?? activeEvaluation.traces?.[0]?.evaluation_id ?? null;
-  }, [activeEvaluation.traces, inspectedFocus?.traceId]);
+  }, [activeSelectionKey, activeTraceHighlight, pairActiveOrders, showGhostLines]);
 
   const activeTick = liveTick && liveTick.symbol === pair.symbol ? liveTick : null;
   const activeOhlc = liveBar ?? (candles.length > 0 ? candles[candles.length - 1] : null);
@@ -1123,6 +1132,10 @@ export function ChartWorkspacePage({
               liveTick={activeTick}
               onLiveBarUpdate={setLiveBar}
               onLoadMore={() => void loadOlderCandles()}
+              onSelectGhostOrder={(orderId) => {
+                const found = pairActiveOrders.find((o) => o.id === orderId);
+                if (found) void inspectOrder(found, true);
+              }}
             />
             <OrderQuickSwitcherBar
               pair={pair}
@@ -1130,6 +1143,7 @@ export function ChartWorkspacePage({
               orders={pairOrders}
               totalPairOrdersCount={pairOrdersTotal}
               activeSelectionKey={activeSelectionKey}
+              activeDisplayedTraceId={activeTraceHighlight}
               pinnedExternalChip={pinnedExternalChip}
               showGhostLines={showGhostLines}
               onToggleGhostLines={setShowGhostLines}

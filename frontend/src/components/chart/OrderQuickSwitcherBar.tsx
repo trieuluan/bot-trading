@@ -27,6 +27,7 @@ interface OrderQuickSwitcherBarProps {
   orders: UnifiedOrderRow[];
   totalPairOrdersCount: number;
   activeSelectionKey: string | null;
+  activeDisplayedTraceId?: string | null;
   pinnedExternalChip: PinnedExternalChip | null;
   showGhostLines: boolean;
   onToggleGhostLines: (next: boolean) => void;
@@ -132,6 +133,24 @@ function toneClasses(
   }
 }
 
+export function isOrderCurrentlyDisplayed(
+  order: UnifiedOrderRow,
+  activeSelectionKey: string | null,
+  activeDisplayedTraceId?: string | null,
+): boolean {
+  if (activeSelectionKey !== null) {
+    return order.id === activeSelectionKey;
+  }
+  if (!activeDisplayedTraceId || !order.trace_id) {
+    return false;
+  }
+  return (
+    order.trace_id === activeDisplayedTraceId ||
+    order.trace_id.startsWith(activeDisplayedTraceId) ||
+    activeDisplayedTraceId.startsWith(order.trace_id)
+  );
+}
+
 export function classifyPairOrders(orders: UnifiedOrderRow[]): {
   activeOrders: UnifiedOrderRow[];
   closedOrders: UnifiedOrderRow[];
@@ -196,6 +215,7 @@ export function OrderQuickSwitcherBar({
   orders,
   totalPairOrdersCount,
   activeSelectionKey,
+  activeDisplayedTraceId = null,
   pinnedExternalChip,
   showGhostLines,
   onToggleGhostLines,
@@ -371,10 +391,12 @@ export function OrderQuickSwitcherBar({
 
   const otherActiveCount = useMemo(() => {
     const others = activeOrders.filter(
-      (o) => o.id !== activeSelectionKey && typeof o.entry === 'number',
+      (o) =>
+        !isOrderCurrentlyDisplayed(o, activeSelectionKey, activeDisplayedTraceId) &&
+        typeof o.entry === 'number',
     );
     return Math.min(4, others.length);
-  }, [activeOrders, activeSelectionKey]);
+  }, [activeDisplayedTraceId, activeOrders, activeSelectionKey]);
 
   const overflowOrders = useMemo(
     () => activeOrders.slice(visibleCount),

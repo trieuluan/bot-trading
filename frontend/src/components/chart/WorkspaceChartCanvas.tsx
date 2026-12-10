@@ -47,6 +47,7 @@ interface WorkspaceChartCanvasProps {
   liveTick?: LiveChartTick | null;
   onLiveBarUpdate?: (bar: LiveFormingCandle) => void;
   onLoadMore?: () => void;
+  onSelectGhostOrder?: (orderId: string) => void;
 }
 
 function computeEma(candles: Candle[], period: number): { time: UTCTimestamp; value: number }[] {
@@ -108,6 +109,7 @@ export function WorkspaceChartCanvas({
   liveTick = null,
   onLiveBarUpdate,
   onLoadMore,
+  onSelectGhostOrder,
 }: WorkspaceChartCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -325,20 +327,44 @@ export function WorkspaceChartCanvas({
     }
     priceLinesRef.current = [];
 
-    // Draw subtle dotted ENTRY lines for other active orders first (max 4, never cluttering the right Y axis)
+    // Draw subtle colored ENTRY lines for other active orders first (max 4).
+    // Lightweight Charts requires axisLabelVisible: true to render the `title` label on the pane.
     const isLightTheme = document.documentElement.getAttribute('data-theme') === 'light';
-    const ghostColor = isLightTheme ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.40)';
     const boundedGhosts = ghostLines.slice(0, 4);
     if (overlays.entryZone && boundedGhosts.length > 0) {
       for (const g of boundedGhosts) {
         if (!Number.isFinite(g.price)) continue;
+        const isShadow = g.environment === 'shadow';
+        const lineColor = isShadow
+          ? isLightTheme
+            ? 'rgba(124, 58, 237, 0.78)'
+            : 'rgba(167, 139, 250, 0.82)'
+          : isLightTheme
+            ? 'rgba(2, 132, 199, 0.82)'
+            : 'rgba(56, 189, 248, 0.85)';
+        const axisBg = isShadow
+          ? isLightTheme
+            ? '#ede9fe'
+            : '#2e1065'
+          : isLightTheme
+            ? '#e0f2fe'
+            : '#0c4a6e';
+        const axisFg = isShadow
+          ? isLightTheme
+            ? '#5b21b6'
+            : '#ddd6fe'
+          : isLightTheme
+            ? '#075985'
+            : '#bae6fd';
         priceLinesRef.current.push(
           candleSeries.createPriceLine({
             price: g.price,
-            color: ghostColor,
+            color: lineColor,
             lineWidth: 1,
-            lineStyle: LineStyle.Dotted,
-            axisLabelVisible: false,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            axisLabelColor: axisBg,
+            axisLabelTextColor: axisFg,
             title: g.label,
           }),
         );
@@ -466,12 +492,19 @@ export function WorkspaceChartCanvas({
       for (const g of boundedGhosts) {
         const gTime = snapToCandleTime(g.openedAt);
         if (!gTime) continue;
+        const isShadow = g.environment === 'shadow';
         nextMarkers.push({
           time: gTime,
           position: g.side === 'long' ? 'belowBar' : 'aboveBar',
-          color: isLightTheme ? '#64748b' : '#94a3b8',
+          color: isShadow
+            ? isLightTheme
+              ? '#7c3aed'
+              : '#a78bfa'
+            : isLightTheme
+              ? '#0284c7'
+              : '#38bdf8',
           shape: 'circle',
-          text: '',
+          text: g.markerLabel,
         });
       }
 
@@ -702,6 +735,47 @@ export function WorkspaceChartCanvas({
         >
           <RefreshCw size={12} className="animate-spin text-[var(--env-demo-fg)]" aria-hidden="true" />
           <span>Đang tải thêm nến cũ…</span>
+        </div>
+      )}
+      {overlays.entryZone && ghostLines.length > 0 && (
+        <div
+          aria-label="Chú giải các vạch mờ lệnh đang chạy khác"
+          className={`absolute left-2.5 z-10 flex max-w-[calc(100%-5.5rem)] flex-wrap items-center gap-1.5 ${
+            loadingMore ? 'top-11' : 'top-2.5'
+          }`}
+        >
+          {ghostLines.slice(0, 4).map((g) => {
+            const isShadow = g.environment === 'shadow';
+            const nearActiveEntry =
+              evaluation.entry !== null &&
+              Math.abs(g.price - evaluation.entry) / Math.max(1e-9, Math.abs(evaluation.entry)) <
+                0.003;
+            return (
+              <button
+                key={`hud-${g.id}`}
+                type="button"
+                onClick={() => onSelectGhostOrder?.(g.id)}
+                title="Bấm để chuyển sang xem chi tiết lệnh này trên Chart và Bot Brain"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border-base bg-surface-1/90 px-2 py-1 font-mono text-[11px] font-medium text-text-primary shadow-md backdrop-blur-xs transition-colors hover:border-border-active hover:bg-surface-2"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`size-2 shrink-0 rounded-full ${
+                    isShadow ? 'bg-[#a78bfa]' : 'bg-[#38bdf8]'
+                  }`}
+                />
+                <span>{g.label}</span>
+                <span className="text-text-muted">
+                  @ {formatPairPrice(g.price, pair.decimals)}
+                </span>
+                {nearActiveEntry && (
+                  <span className="rounded bg-surface-2 px-1 py-0.5 text-[10px] text-text-secondary">
+                    sát Entry
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
       {isScrolledBack && (

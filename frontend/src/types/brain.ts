@@ -200,7 +200,10 @@ export interface GhostOrderLine {
   id: string;
   price: number;
   side: 'long' | 'short' | null;
+  environment: string;
   label: string;
+  markerLabel: string;
+  rText: string | null;
   openedAt: number | null;
 }
 
