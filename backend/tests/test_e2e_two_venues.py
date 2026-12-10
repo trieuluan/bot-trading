@@ -184,13 +184,27 @@ def test_macro_window_is_four_hours_inclusive_of_boundary():
 
 def test_rollover_gate_exness_only_at_21_utc():
     at = int(datetime(2026, 3, 17, 21, 0, tzinfo=timezone.utc).timestamp())
-    for venue, expect in (("exness", ["rollover_window"]), ("mexc", [])):
-        f = brain.compute_brain_features(venue=venue, symbol="EURUSD", as_of=at, timeframe=H4, eval_candles=bars(at))
-        assert f["utc_session"]["value"] == "rollover"
-        assert brain.evaluate_physical_gates(venue=venue, features=f) == expect
-    before = brain.compute_brain_features(venue="exness", symbol="EURUSD", as_of=at - 1, timeframe=H4, eval_candles=bars(at))
-    assert brain.evaluate_physical_gates(venue="exness", features=before) == []
-    # NOTE: H4 closes land on 20:00/00:00 UTC, never 21:00, so this gate cannot fire from an H4 evaluation.
+    for ts in (at, at + 3600):  # 21:00 and 22:00 UTC
+        for venue, expect in (("exness", ["rollover_window"]), ("mexc", [])):
+            f = brain.compute_brain_features(venue=venue, symbol="EURUSD", as_of=ts, timeframe=H4, eval_candles=bars(ts))
+            assert f["utc_session"]["value"] == "rollover"
+            assert brain.evaluate_physical_gates(venue=venue, features=f) == expect
+    for ts in (at - 3600, at - 1):  # 20:00 and 20:59:59 UTC: not rollover
+        before = brain.compute_brain_features(venue="exness", symbol="EURUSD", as_of=ts, timeframe=H4, eval_candles=bars(ts))
+        assert brain.evaluate_physical_gates(venue="exness", features=before) == []
+    d1 = brain.compute_brain_features(venue="exness", symbol="EURUSD", as_of=at + 3 * 3600, timeframe=86400, eval_candles=bars(at))
+    assert brain.evaluate_physical_gates(venue="exness", features=d1) == []  # D1 close 00:00 UTC
+    # NOTE: known limit. H4/D1 closes land on 00/04/08/12/16/20 UTC, never 21-23, so this gate cannot fire from an
+    # H4/D1 evaluation (gate stays observe). 20:00 UTC is the US-afternoon close, not rollover; not widened on purpose.
+
+@pytest.mark.parametrize("venue,mode,symbol", VENUES)
+def test_rollover_gate_does_not_fire_from_h4_runner_close_2000(venue, mode, symbol):
+    """Documents the known limit: runner H4 close 20:00 UTC never gets rollover_window, on either venue."""
+    t = target(venue, QUIET_CLOSE, mode=mode, symbol=symbol, gate_mode="observe")
+    assert w.tick([t], now=QUIET_CLOSE + 10, c6_passed=lambda: True)[0]["status"] == "opened"
+    snap = trace_of(symbol).snapshot
+    assert snap["features"]["utc_session"]["value"] == "ny"
+    assert "rollover_window" not in snap["would_block"]
 
 @pytest.mark.parametrize("venue,mode,symbol", VENUES)
 def test_cost_to_risk_gate_wide_spread(venue, mode, symbol):

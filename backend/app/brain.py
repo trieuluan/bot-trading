@@ -14,7 +14,11 @@ from .strategies._common import atr, bands
 
 
 def utc_session_name(timestamp: int) -> str:
-    """UTC session bucket for physical rollover & liquidity telemetry."""
+    """UTC session bucket for physical rollover & liquidity telemetry.
+
+    "rollover" = 21:00-22:59 UTC only. H4/D1 closes (00/04/08/12/16/20 UTC) never land there, see
+    `evaluate_physical_gates`.
+    """
     hour = datetime.fromtimestamp(timestamp, timezone.utc).hour
     if 21 <= hour < 23:
         return "rollover"
@@ -204,7 +208,15 @@ def compute_brain_features(
 
 
 def evaluate_physical_gates(*, venue: str, features: dict, max_cost_to_risk: float = 0.08) -> list[str]:
-    """Tier-1 zero-parameter physical gates (`would_block` reasons)."""
+    """Tier-1 zero-parameter physical gates (`would_block` reasons).
+
+    Known limit: `rollover_window` (Exness only) fires only when `as_of` is in 21-23 UTC. Runner H4/D1 closes are
+    00/04/08/12/16/20 UTC, so this gate does NOT fire at H4/D1 (gate stays `observe`). It is deliberately not widened to
+    20:00 UTC: that is the US-afternoon close (15:00 EST / 16:00 EDT), not rollover (17:00 New York = 21:00 UTC in
+    summer, 22:00 UTC in winter); flagging it would add noise to every US-session H4 bar, and real spread widening is
+    already caught by `high_cost_to_risk` from the live quote. If rollover is later verified on real Exness Demo data,
+    apply it at M15/H1 fill time (`advance_execution`, staged entry), not at the 20:00 UTC H4 close.
+    """
     reasons: list[str] = []
     macro = (features.get("macro_safe") or {}).get("value")
     if macro == 0:
