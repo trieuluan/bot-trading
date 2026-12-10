@@ -29,6 +29,10 @@ import {
   formatPairPrice,
   mapBrainOverviewResponse,
 } from '../lib/brain-data';
+import {
+  formatFillReasonVi,
+  formatTpSourceVi,
+} from '../lib/brain-explain';
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
 import type {
@@ -430,7 +434,7 @@ export function ChartWorkspacePage({
                   <div className="text-[11px] text-text-muted">Vào lệnh M15/H1</div>
                   <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
                     {activeEvaluation.execution.fill_entry != null
-                      ? `${formatPairPrice(activeEvaluation.execution.fill_entry, pair.decimals)} (${activeEvaluation.execution.fill_reason ?? 'filled'})`
+                      ? `${formatPairPrice(activeEvaluation.execution.fill_entry, pair.decimals)} (${formatFillReasonVi(activeEvaluation.execution.fill_reason)})`
                       : activeEvaluation.execution.position_status === 'staging'
                         ? `Canh nến ${activeEvaluation.execution.bars_waited ?? 0}/${activeEvaluation.execution.max_wait_bars ?? 6}`
                         : formatPairPrice(activeEvaluation.entry, pair.decimals)}
@@ -454,7 +458,7 @@ export function ChartWorkspacePage({
                         ? '1 chân (min lot) · '
                         : ''}
                     {activeEvaluation.target != null
-                      ? `${formatPairPrice(activeEvaluation.target, pair.decimals)} (${activeEvaluation.execution.tp_source ?? '2R'})`
+                      ? `${formatPairPrice(activeEvaluation.target, pair.decimals)} (${formatTpSourceVi(activeEvaluation.execution.tp_source)})`
                       : 'Kênh 10 H4 (null)'}
                   </div>
                 </div>

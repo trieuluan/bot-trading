@@ -178,12 +178,17 @@ def _exness_market_info(session, symbol: str, now: int) -> dict:
     if recent and price and len(recent) >= 2 and recent[-1].close > 0:
         change_24h = (price - recent[-1].close) / recent[-1].close * 100.0
 
-    _ = session.get(ForexInstrumentState, ("exness_forex", symbol))
+    inst = session.get(ForexInstrumentState, ("exness_forex", symbol))
+    default_cs = 100.0 if symbol == "XAUUSD" else 100_000.0
+    inst_snap = inst.snapshot if (inst and isinstance(inst.snapshot, dict)) else {}
+    raw_cs = inst_snap.get("contract_size") or (inst_snap.get("trading_conditions") or {}).get("contract_size")
+    contract_size = float(raw_cs) if isinstance(raw_cs, (int, float)) and raw_cs > 0 else default_cs
     return {
         "price": price,
         "change_24h_pct": change_24h,
         "spread": spread,
         "funding_rate": None,
+        "contract_size": contract_size,
     }
 
 
@@ -306,11 +311,23 @@ def _build_pair_entry(
                 "passed": blk.get("passed"),
                 "observed": str(blk.get("observed", "—")),
                 "expected": str(blk.get("expected", "—")),
+                "observed_raw": blk.get("observed"),
+                "expected_raw": blk.get("expected"),
+                "not_applicable": bool(act_pos is None and blk.get("id") in ("channel_exit", "sma_exit")),
                 "reason": str(blk.get("reason", "—")),
                 "as_of": _iso_utc(blk.get("as_of") or latest.as_of),
             }
             for blk in (snap.get("checklist") or [])
         ]
+        raw_sz = float(act_pos.size) if act_pos is not None else snap.get("size")
+        if isinstance(raw_sz, (int, float)) and not isinstance(raw_sz, bool) and raw_sz > 0:
+            if market == "forex":
+                cs = float(market_info.get("contract_size") or (100.0 if symbol == "XAUUSD" else 100_000.0))
+                display_size = round(float(raw_sz) / cs, 4)
+            else:
+                display_size = round(float(raw_sz), 4)
+        else:
+            display_size = None
         blocked_reason = snap.get("blocked_reason")
         exec_view = _execution_view(act_pos, snap)
         if act_pos is not None and act_pos.status == "staging" and exec_view:
@@ -332,7 +349,7 @@ def _build_pair_entry(
             "entry": entry,
             "stop": stop,
             "target": target,
-            "size": snap.get("size"),
+            "size": display_size,
             "size_unit": unit,
             "checklist": checklist,
             "would_block": would_block,
@@ -374,7 +391,7 @@ def _build_pair_entry(
         "market": market,
         "venue": venue,
         "env": env,
-        **market_info,
+        **{k: v for k, v in market_info.items() if k != "contract_size"},
         "primary_strategy_id": primary,
         "primary_timeframe": prim_eval["timeframe"],
         "eval_state": prim_eval["state"],

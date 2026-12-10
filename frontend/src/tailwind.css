@@ -34,6 +34,14 @@
   --color-bear-bg: var(--bear-bg);
   --color-bear-border: var(--bear-border);
 
+  --color-warn: var(--warn);
+  --color-warn-bg: var(--warn-bg);
+  --color-warn-border: var(--warn-border);
+
+  --color-info: var(--info);
+  --color-info-bg: var(--info-bg);
+  --color-info-border: var(--info-border);
+
   /* Intent lifecycle states */
   --color-tone-waiting: var(--warn);
   --color-tone-waiting-bg: var(--warn-bg);

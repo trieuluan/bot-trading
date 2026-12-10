@@ -104,6 +104,9 @@ export interface ChecklistBlock {
   expected: string;
   reason: string;
   as_of: string;
+  observed_raw?: Record<string, number | string | null> | number | string | null;
+  expected_raw?: number | string | null;
+  not_applicable?: boolean;
 }
 
 export interface EvaluationTraceItem {

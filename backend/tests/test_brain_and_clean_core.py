@@ -234,6 +234,7 @@ def test_brain_and_observed_status_apis():
                 "entry": 2650.0,
                 "SL": 2630.0,
                 "TP": None,
+                "size": 1.0,
                 "checklist": [{"id": "donchian", "passed": True, "observed": "2650", "expected": ">2640", "reason": "matched", "as_of": now}],
             },
             features={"atr_regime": {"value": "expansion", "as_of": now, "source": "exness_h4"}},
@@ -255,6 +256,8 @@ def test_brain_and_observed_status_apis():
     ev = xau["evaluations"]["donchian_ts_momentum"]
     assert ev["state"] == "blocked"
     assert ev["entry"] == 2650.0
+    assert ev["size"] == pytest.approx(0.01)  # 1 unit of XAUUSD / 100 contract_size -> 0.01 lot
+    assert ev["checklist"][0]["observed_raw"] == "2650"
     assert ev["would_block"] == ["macro_window"]
     assert ev["features"]["atr_regime"] == "expansion"
 
