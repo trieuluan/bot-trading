@@ -45,16 +45,18 @@ def upgrade():
             bind.execute(
                 sa.text(
                     "INSERT INTO risk_cap_epochs ("
-                    "created_at, created_by, reason, risk_per_trade, risk_per_pair, risk_total, "
+                    "id, created_at, created_by, reason, risk_per_trade, risk_per_pair, risk_total, "
                     "beta_max, gross_max, daily_loss, daily_loss_mode, above_default, prev_epoch_id, "
                     "spec_hash_at_create, idempotency_key, token_hash, payload_hash"
                     ") VALUES ("
-                    ":created_at, :created_by, :reason, :risk_per_trade, :risk_per_pair, :risk_total, "
+                    ":id, :created_at, :created_by, :reason, :risk_per_trade, :risk_per_pair, :risk_total, "
                     ":beta_max, :gross_max, :daily_loss, :daily_loss_mode, :above_default, :prev_epoch_id, "
                     ":spec_hash_at_create, :idempotency_key, :token_hash, :payload_hash"
                     ")"
                 ),
                 {
+                    # explicit id: 0035 seeded id=1 explicitly, so the PG sequence is still unadvanced
+                    "id": int(latest["id"]) + 1,
                     "created_at": datetime.now(timezone.utc),
                     "created_by": "migration",
                     "reason": "dynamic execution v3 clean epoch",
@@ -73,6 +75,11 @@ def upgrade():
                     "payload_hash": "migration",
                 },
             )
+            if bind.dialect.name == "postgresql":
+                bind.execute(sa.text(
+                    "SELECT setval(pg_get_serial_sequence('risk_cap_epochs','id'), "
+                    "(SELECT MAX(id) FROM risk_cap_epochs))"
+                ))
 
 
 def downgrade():
