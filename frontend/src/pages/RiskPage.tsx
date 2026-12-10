@@ -6,7 +6,6 @@ import {
   OctagonAlert,
   RefreshCw,
   RotateCcw,
-  ShieldAlert,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -15,14 +14,20 @@ import { EnvironmentControlPanel } from '../components/shell/EnvironmentControlP
 import { RiskCapsPanel } from '../components/shell/RiskCapsPanel';
 import {
   fetchDemoHealth,
+  fetchRiskEnvironments,
   fetchRiskStatus,
+  formatAccountMoney,
   getRuntimeControlDisplay,
   type AccountCapitalsMap,
   type DemoHealthResponse,
   type ForexAccountsMap,
+  type RiskEnvironmentTelemetry,
+  type RiskEnvironmentsResponse,
   type RiskStatusResponse,
   type RuntimeControlItem,
+  type RuntimeEnvId,
 } from '../lib/c7-api';
+import { defaultCapsFor, type RiskCapEnvId } from '../lib/risk-caps';
 import { UNIFIED_PAIRS, type EnvFilter } from '../lib/shell-config';
 import type { UnavailableField } from '../types/brain';
 
@@ -174,15 +179,18 @@ export function RiskPage({
   onOpenHaltModal,
 }: RiskPageProps) {
   const [riskStatus, setRiskStatus] = useState<RiskStatusResponse | null>(null);
+  const [riskEnvs, setRiskEnvs] = useState<RiskEnvironmentsResponse | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
+  const [selectedEnv, setSelectedEnv] = useState<RiskCapEnvId>('futures_paper');
   const [loading, setLoading] = useState(true);
   const [apiError, setApiError] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setApiError(null);
-    const [riskRes, demoRes] = await Promise.allSettled([
+    const [riskRes, envRes, demoRes] = await Promise.allSettled([
       fetchRiskStatus(),
+      fetchRiskEnvironments(),
       fetchDemoHealth(),
     ]);
 
@@ -197,6 +205,12 @@ export function RiskPage({
       );
     }
 
+    if (envRes.status === 'fulfilled') {
+      setRiskEnvs(envRes.value);
+    } else {
+      setRiskEnvs(null);
+    }
+
     if (demoRes.status === 'fulfilled') {
       setDemoHealth(demoRes.value);
     } else {
@@ -209,17 +223,6 @@ export function RiskPage({
   useEffect(() => {
     void loadData();
   }, [loadData]);
-
-  const dailyLossVal = asNumeric(riskStatus?.daily_loss);
-  const btcBetaVal = asNumeric(riskStatus?.btc_beta_cluster);
-  const notionalVal = asNumeric(riskStatus?.gross_notional);
-
-  const dailyLossUnavailable =
-    !riskStatus?.daily_loss || riskStatus.daily_loss.status === 'unavailable';
-  const btcBetaUnavailable =
-    !riskStatus?.btc_beta_cluster || riskStatus.btc_beta_cluster.status === 'unavailable';
-  const notionalUnavailable =
-    !riskStatus?.gross_notional || riskStatus.gross_notional.status === 'unavailable';
 
   const stopMgmt = demoHealth?.stop_management_available;
   const stopMgmtTone: 'bull' | 'bear' | 'warn' =
@@ -240,6 +243,69 @@ export function RiskPage({
     intentCancel && intentCancel.status !== 'unavailable' && intentCancel.value !== null
       ? `${String(intentCancel.value)}%`
       : 'unavailable';
+
+  const ENV_LIST: { id: RiskCapEnvId; title: string }[] = [
+    { id: 'futures_paper', title: 'MEXC Futures Paper' },
+    {
+      id: 'forex_demo',
+      title: `Exness Forex Demo${forexAccounts?.forex_demo ? ` (#${forexAccounts.forex_demo})` : ''}`,
+    },
+    {
+      id: 'forex_live',
+      title: `Exness Forex Live${forexAccounts?.forex_live ? ` (#${forexAccounts.forex_live})` : ''}`,
+    },
+  ];
+
+  const buildEnvTelemetry = (envId: RiskCapEnvId): RiskEnvironmentTelemetry => {
+    const live = riskEnvs?.environments?.[envId];
+    if (live) return live;
+    const def = defaultCapsFor(envId);
+    const cap = accountCapitals?.[envId];
+    const eq = cap?.equity ?? cap?.balance ?? null;
+    return {
+      environment: envId,
+      account_id: cap?.account_id ?? null,
+      currency: cap?.currency ?? (envId === 'futures_paper' ? 'USDT' : 'USD'),
+      equity: eq,
+      baseline_equity: cap?.initial_balance ?? eq,
+      baseline_source: 'Đang đồng bộ từ API...',
+      epoch_id: null,
+      caps: {
+        risk_per_trade_pct: Number((def.risk_per_trade * 100).toFixed(2)),
+        risk_per_pair_pct: Number((def.risk_per_pair * 100).toFixed(2)),
+        risk_total_pct: Number((def.risk_total * 100).toFixed(2)),
+        beta_max: def.beta_max,
+        gross_max: def.gross_max,
+        daily_loss_pct: Number((def.daily_loss * 100).toFixed(2)),
+        daily_loss_mode: def.daily_loss_mode,
+      },
+      open_count: cap?.open_positions ?? 0,
+      pending_count: 0,
+      staging_count: 0,
+      risk_used_amount: 0,
+      risk_used_pct: 0,
+      daily_loss_pct: asNumeric(riskStatus?.daily_loss) ?? 0,
+      notional_amount: 0,
+      notional_ratio: 0,
+      pair_breakdown: [],
+      cluster: {
+        kind: envId === 'futures_paper' ? 'btc_beta' : 'currency',
+        beta_long: 0,
+        beta_short: 0,
+        beta_max: def.beta_max,
+        currency_legs: [],
+      },
+      c6: {
+        stop_management_available:
+          envId === 'forex_demo' && typeof stopMgmt?.value === 'boolean' ? stopMgmt.value : null,
+        sl_covered_count: 0,
+        active_count: 0,
+      },
+    };
+  };
+
+  const activeTelemetry = buildEnvTelemetry(selectedEnv);
+  const activeTitle = ENV_LIST.find((item) => item.id === selectedEnv)?.title ?? selectedEnv;
 
   const filteredRows =
     envFilter === 'all' || envFilter === 'shadow'
@@ -343,202 +409,435 @@ export function RiskPage({
         onRefresh={onRefreshControls}
       />
 
-      {/* Paper-futures risk caps by epoch (UI1): locked while futures_paper runs */}
-      <RiskCapsPanel accountCapitals={accountCapitals} />
+      {/* Paper & Forex risk caps by epoch: locked while target env runs */}
+      <RiskCapsPanel
+        accountCapitals={accountCapitals}
+        selectedEnv={selectedEnv}
+        onSelectEnv={setSelectedEnv}
+      />
 
-      {/* Row 1: 3 Portfolio Risk Gate Cards */}
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-        {/* Card 1: Portfolio Risk Budget */}
-        <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Ngân Sách Rủi Ro Danh Mục
-            </h2>
-            <StatusPill tone="bull" label="0.5% / lệnh" />
-          </div>
+      {/* Row 1: 3 Clickable Environment Summary Cards */}
+      <section aria-label="Tổng quan rủi ro 3 môi trường" className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-bold uppercase tracking-wide text-text-muted">
+            Giám Sát Rủi Ro Thực Tế · Bấm chọn môi trường xem chi tiết
+          </h2>
+          <span className="text-xs text-text-muted">
+            Đồng bộ theo từng Epoch &amp; tài khoản riêng biệt
+          </span>
+        </div>
 
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-xs text-text-secondary">
-              Mức dùng rủi ro danh mục (0.5%/lệnh)
-            </span>
-            <span className="font-mono text-base font-bold text-text-primary tabular-nums">
-              {haltedAll ? '0.0% / 4.0% trần' : '4.0% trần'}
-            </span>
-          </div>
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+          {ENV_LIST.map(({ id, title }) => {
+            const t = buildEnvTelemetry(id);
+            const ctrl = controls.find((c) => c.environment === id);
+            const disp = getRuntimeControlDisplay(ctrl, haltedAll, controlsError);
+            const isSelected = selectedEnv === id;
+            const riskRatio =
+              t.caps.risk_total_pct > 0
+                ? Math.min(100, (t.risk_used_pct / t.caps.risk_total_pct) * 100)
+                : 0;
 
-          <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
-            <div className="h-full w-0 rounded-full bg-bull" />
-          </div>
+            const clusterSummary =
+              t.cluster.kind === 'btc_beta'
+                ? `BTC-beta: ${Math.max(t.cluster.beta_long, t.cluster.beta_short)}/${t.cluster.beta_max}`
+                : t.cluster.currency_legs.length > 0
+                  ? `Tiền tệ: ${t.cluster.currency_legs[0].currency} ${t.cluster.currency_legs[0].direction} ${t.cluster.currency_legs[0].count}/${t.cluster.currency_legs[0].cap}`
+                  : `Tiền tệ: 0/${t.cluster.beta_max}`;
 
-          <div className="flex items-center justify-between font-mono text-[11px] text-text-muted">
-            <span>Cấu hình: 0.5%/lệnh</span>
-            <span className="text-bull">Trần danh mục: 4.0%</span>
-          </div>
+            const badgeEnv: 'paper' | 'demo' | 'live' | 'stopped' =
+              disp.isOpen && !haltedAll
+                ? id === 'futures_paper'
+                  ? 'paper'
+                  : id === 'forex_demo'
+                    ? 'demo'
+                    : 'live'
+                : 'stopped';
 
-          <p className="mt-auto text-[11px] leading-relaxed text-text-muted">
-            Tổng rủi ro vị thế mở + lệnh chờ + lệnh mới &le; 4.0% theo account/currency. Lưu ý: 4% là trần ngân sách rủi ro, không bảo đảm mức lỗ tối đa khi thị trường gap.
-          </p>
-        </article>
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSelectedEnv(id)}
+                className={`flex flex-col gap-3 rounded-xl border p-4 text-left transition-all cursor-pointer ${
+                  isSelected
+                    ? 'border-[var(--env-demo-border)] bg-surface-1 ring-2 ring-[var(--env-demo-border)]/40'
+                    : id === 'forex_live'
+                      ? 'border-bear-border bg-surface-1/80 hover:border-border-active'
+                      : 'border-border-base bg-surface-1/80 hover:border-border-active'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-bold text-text-primary truncate">
+                      {title}
+                    </div>
+                    <div className="mt-0.5 font-mono text-xs text-text-muted">
+                      {formatAccountMoney(t.equity, t.currency)} ·{' '}
+                      {t.epoch_id ? `Epoch #${t.epoch_id}` : 'Mặc định'}
+                    </div>
+                  </div>
+                  <EnvironmentBadge env={badgeEnv} label={disp.shortLabel.toUpperCase()} />
+                </div>
 
-        {/* Card 2: Daily Loss UTC */}
-        <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Lỗ Ngày UTC (Realized + Unrealized)
-            </h2>
-            <StatusPill
-              tone={dailyLossUnavailable ? 'warn' : dailyLossVal !== null && dailyLossVal >= 5 ? 'bear' : 'bull'}
-              label={
-                dailyLossUnavailable
-                  ? 'unavailable / 5.0%'
-                  : `${dailyLossVal?.toFixed(2)}% / 5.0%`
-              }
-            />
-          </div>
+                <div className="space-y-1">
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="text-text-secondary">Ngân sách rủi ro mở</span>
+                    <span className="font-mono font-bold text-text-primary tabular-nums">
+                      {t.risk_used_pct.toFixed(2)}% / {t.caps.risk_total_pct.toFixed(1)}% (
+                      {t.open_count + t.pending_count} lệnh)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+                    <div
+                      className={`h-full rounded-full ${haltedAll ? 'bg-[var(--accent-danger)]' : 'bg-bull'}`}
+                      style={{ width: `${riskRatio}%` }}
+                    />
+                  </div>
+                </div>
 
-          <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
-            <div
-              className="h-full rounded-full bg-[var(--warn)]"
-              style={{
-                width: `${dailyLossVal !== null ? Math.min(100, (dailyLossVal / 5) * 100) : 0}%`,
-              }}
-            />
-          </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2 font-mono text-xs text-text-muted">
+                  <span>{clusterSummary}</span>
+                  <span>
+                    Notional: {t.notional_ratio.toFixed(2)}x/{t.caps.gross_max.toFixed(1)}x
+                  </span>
+                  <span
+                    className={`font-semibold ${
+                      isSelected ? 'text-[var(--env-demo-fg)]' : 'text-text-primary'
+                    }`}
+                  >
+                    {isSelected ? 'Đang xem ▼' : 'Xem chi tiết →'}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-text-secondary">Trạng thái từ C3</span>
-            <span className="font-mono text-[11px] font-semibold text-text-primary">
-              {dailyLossUnavailable
-                ? riskStatus?.daily_loss?.reason ?? 'C3 risk engine unavailable'
-                : `${dailyLossVal?.toFixed(2)}% equity`}
-            </span>
-          </div>
+      {/* Row 2: 3 Dynamic C3/C6 Detail Cards for Selected Environment */}
+      <section aria-label="Chi tiết cổng rủi ro môi trường đang chọn" className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-bold uppercase tracking-wide text-text-muted">
+            Chi Tiết Cổng Rủi Ro C3 / C6: {activeTitle}
+          </h2>
+          <span className="text-xs text-text-muted">
+            {activeTelemetry.cluster.kind === 'btc_beta'
+              ? 'Cơ chế cụm BTC-beta · Lọc riêng vị thế MEXC'
+              : 'Cơ chế cụm Tiền tệ (currency_legs) · Lọc riêng tài khoản Exness'}
+          </span>
+        </div>
 
-          <p className="mt-auto text-[11px] leading-relaxed text-text-muted">
-            Chạm trần 5% equity đầu ngày UTC sẽ tự latch HALT (không tự mở lại, cần Rearm thủ công sau đối soát).
-          </p>
-        </article>
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+          {/* Card 1: Dynamic Risk Budget */}
+          {(() => {
+            const t = activeTelemetry;
+            const riskRatio =
+              t.caps.risk_total_pct > 0
+                ? Math.min(100, (t.risk_used_pct / t.caps.risk_total_pct) * 100)
+                : 0;
+            const maxRiskAmount =
+              t.equity !== null ? (t.equity * t.caps.risk_total_pct) / 100 : null;
+            return (
+              <article className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold text-text-primary">
+                    Ngân Sách Rủi Ro Đang Mở
+                  </h3>
+                  <StatusPill
+                    tone="bull"
+                    label={`${t.caps.risk_per_trade_pct.toFixed(2)}% / lệnh`}
+                  />
+                </div>
 
-        {/* Card 3: BTC-beta Cluster & Gross Notional */}
-        <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Cụm BTC-beta &amp; Notional Gộp
-            </h2>
-            <StatusPill
-              tone={btcBetaUnavailable ? 'warn' : 'bull'}
-              label={
-                btcBetaUnavailable ? 'x / 3 vị thế' : `${btcBetaVal ?? 0} / 3 vị thế`
-              }
-            />
-          </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-mono text-base font-bold text-text-primary tabular-nums">
+                    {t.risk_used_pct.toFixed(2)}% / {t.caps.risk_total_pct.toFixed(1)}% trần
+                  </span>
+                  <span className="font-mono text-xs text-text-muted tabular-nums">
+                    {formatAccountMoney(t.risk_used_amount, t.currency)} /{' '}
+                    {formatAccountMoney(maxRiskAmount, t.currency)}
+                  </span>
+                </div>
 
-          <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
-            <div
-              className="h-full rounded-full bg-[var(--env-demo-fg)]"
-              style={{
-                width: `${btcBetaVal !== null ? Math.min(100, (btcBetaVal / 3) * 100) : 0}%`,
-              }}
-            />
-          </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
+                  <div
+                    className={`h-full rounded-full ${haltedAll ? 'bg-[var(--accent-danger)]' : 'bg-bull'}`}
+                    style={{ width: `${riskRatio}%` }}
+                  />
+                </div>
 
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="text-text-secondary">Notional Futures gộp</span>
-            <span className="font-mono font-bold text-text-primary tabular-nums">
-              {notionalUnavailable
-                ? 'unavailable / 2x (hard cap 3x)'
-                : `${notionalVal?.toFixed(2)}x / 2x (hard cap 3x)`}
-            </span>
-          </div>
+                <div className="flex items-center justify-between font-mono text-xs text-text-muted">
+                  <span>Trần mỗi cặp: {t.caps.risk_per_pair_pct.toFixed(1)}%</span>
+                  <span>
+                    {t.open_count} mở · {t.pending_count} chờ · {t.staging_count} staging
+                  </span>
+                </div>
 
-          <p className="mt-auto text-[11px] leading-relaxed text-text-muted">
-            Cụm BTC-beta tính từ returns H4/D1 trailing 90 ngày (correlation &ge; 0.7). Tối đa 1 vị thế/cặp; thiếu dữ liệu fail closed.
-          </p>
-        </article>
-      </div>
+                <div className="mt-auto space-y-1.5">
+                  {t.pair_breakdown.length > 0 ? (
+                    t.pair_breakdown.map((p) => (
+                      <div
+                        key={p.symbol}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1.5 font-mono text-xs"
+                      >
+                        <span className="font-semibold text-text-primary">
+                          {p.symbol} ({p.side})
+                        </span>
+                        <span className="text-text-secondary">
+                          {p.risk_pct.toFixed(2)}% / {t.caps.risk_per_pair_pct.toFixed(1)}% ·{' '}
+                          {p.count} lệnh
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="rounded-md border border-border-subtle bg-surface-2 px-2.5 py-2 text-xs text-text-muted">
+                      Hiện có 0 vị thế mở trong tài khoản này
+                      {t.staging_count > 0 ? ` (${t.staging_count} lệnh đang staging M15/H1)` : ''}.
+                    </div>
+                  )}
+                </div>
+              </article>
+            );
+          })()}
 
-      {/* Row 2: 3 Venue & Demo Health Cards */}
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-        {/* Exness Live Status */}
-        {(() => {
-          const liveControl = controls.find((c) => c.environment === 'forex_live');
-          const liveDisplay = getRuntimeControlDisplay(liveControl, haltedAll, controlsError);
-          return (
-            <article className="flex flex-col gap-2.5 rounded-xl border border-bear-border bg-surface-1 p-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-sm font-bold text-text-primary">
-                  Exness Forex Live{forexAccounts?.forex_live ? ` (#${forexAccounts.forex_live})` : ''}
-                </h2>
-                <EnvironmentBadge
-                  env={liveDisplay.isOpen && !haltedAll ? 'live' : 'stopped'}
-                  label={liveDisplay.label.toUpperCase()}
-                />
-              </div>
-              <p className="text-xs leading-relaxed text-text-muted">
-                {liveDisplay.isOpen
-                  ? haltedAll
-                    ? 'Công tắc Live đang bật nhưng HALT latch đang chặn mở mới; vẫn giữ SL/TP.'
-                    : 'Đang mở quyền vào lệnh tiền thật theo cấu hình rủi ro 0.5%/lệnh. Dùng nút Stop ở panel trên để ngừng mở mới.'
-                  : 'Đang ở chế độ ngừng mở mới, vẫn giữ SL/TP bảo vệ. Có thể Start Live (xác nhận 2 bước + gõ lại tên) ở panel điều khiển phía trên.'}
-              </p>
-              <div className="mt-auto inline-flex w-fit items-center gap-1.5 rounded-md border border-bear-border bg-bear-bg px-2.5 py-1.5 text-[11px] font-semibold text-[var(--bear-text)]">
-                <Lock size={12} aria-hidden="true" />
-                <span>Tài khoản tiền thật · Bảo vệ 2 bước</span>
-              </div>
-            </article>
-          );
-        })()}
+          {/* Card 2: Per-Environment UTC Daily Loss */}
+          {(() => {
+            const t = activeTelemetry;
+            const lossAbs = Math.max(0, t.daily_loss_pct);
+            const lossRatio =
+              t.caps.daily_loss_pct > 0
+                ? Math.min(100, (lossAbs / t.caps.daily_loss_pct) * 100)
+                : 0;
+            const pillLabel =
+              t.daily_loss_pct < 0
+                ? `+${Math.abs(t.daily_loss_pct).toFixed(2)}% / ${t.caps.daily_loss_pct.toFixed(1)}%`
+                : `-${lossAbs.toFixed(2)}% / ${t.caps.daily_loss_pct.toFixed(1)}%`;
+            const pillTone: 'bull' | 'warn' | 'bear' =
+              lossAbs >= t.caps.daily_loss_pct
+                ? 'bear'
+                : lossAbs >= t.caps.daily_loss_pct * 0.7
+                  ? 'warn'
+                  : 'bull';
+            const pnlDiff =
+              t.equity !== null && t.baseline_equity !== null
+                ? t.equity - t.baseline_equity
+                : null;
 
-        {/* Exness Demo Health (C6) */}
-        <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Sức khỏe Exness Demo (#30000149831)
-            </h2>
-            <StatusPill tone={stopMgmtTone} label={stopMgmtLabel} />
-          </div>
+            return (
+              <article className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold text-text-primary">
+                    Lỗ Ngày UTC (Realized + Floating)
+                  </h3>
+                  <StatusPill tone={pillTone} label={pillLabel} />
+                </div>
 
-          <div className="flex items-baseline justify-between gap-2 text-xs">
-            <span className="text-text-secondary">Tỷ lệ hủy intent Demo</span>
-            <span className="font-mono font-bold text-text-primary">
-              {intentCancelText}
-            </span>
-          </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-mono text-base font-bold text-text-primary tabular-nums">
+                    {formatAccountMoney(t.equity, t.currency)}
+                  </span>
+                  <span
+                    className={`font-mono text-xs font-semibold tabular-nums ${
+                      pnlDiff !== null && pnlDiff < 0 ? 'text-[var(--bear-text)]' : 'text-bull'
+                    }`}
+                  >
+                    {pnlDiff !== null
+                      ? `${formatAccountMoney(pnlDiff, t.currency, { signed: true })} so với mốc`
+                      : 'Chờ đồng bộ vốn'}
+                  </span>
+                </div>
 
-          <div className="flex items-baseline justify-between gap-2 text-xs">
-            <span className="text-text-secondary">Snapshot Live cũ đã dừng</span>
-            <span className="font-mono text-text-muted">
-              76.3% (tách riêng)
-            </span>
-          </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
+                  <div
+                    className={`h-full rounded-full ${
+                      lossAbs >= t.caps.daily_loss_pct
+                        ? 'bg-[var(--accent-danger)]'
+                        : 'bg-[var(--warn)]'
+                    }`}
+                    style={{ width: `${lossRatio}%` }}
+                  />
+                </div>
 
-          <p className="mt-auto text-[11px] leading-relaxed text-text-muted">
-            {demoHealth?.entry_authorization_reason ??
-              'Nếu stop_management_available = false hoặc không đặt/sửa được SL, chặn mở mới và không dùng dữ liệu Demo để kết luận.'}
-          </p>
-        </article>
+                <div className="space-y-1.5 rounded-md border border-border-subtle bg-surface-2 p-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-text-secondary">Nguồn mốc ngày:</span>
+                    <span className="font-mono text-right text-text-primary">
+                      {t.baseline_source}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-text-secondary">Chế độ chạm trần:</span>
+                    <span className="font-mono font-semibold text-text-primary">
+                      {t.caps.daily_loss_mode === 'halt'
+                        ? 'Chặn cứng (halt + rearm)'
+                        : 'Quan sát cảnh báo (would_halt)'}
+                    </span>
+                  </div>
+                </div>
 
-        {/* MEXC Futures Paper */}
-        <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              MEXC Futures Paper
-            </h2>
-            {haltedAll ? (
-              <StatusPill tone="bear" label="PAPER · HALTED" />
-            ) : (
-              <EnvironmentBadge env="paper" label="PAPER · BẬT" />
-            )}
-          </div>
-          <p className="text-xs leading-relaxed text-text-muted">
-            Rủi ro 0.5%/lệnh · Sizing tự động từ SL (2 ATR) sau phí/slippage/funding as-of, làm tròn xuống theo step.
-          </p>
-          <div className="mt-auto inline-flex w-fit items-center gap-1.5 rounded-md border border-bull-border bg-bull-bg px-2.5 py-1.5 font-mono text-[11px] font-semibold text-bull">
-            <ShieldAlert size={12} aria-hidden="true" />
-            <span>{haltedAll ? 'Khóa mở mới · Giữ SL/TP' : 'Trần 4.0% · 2x (hard 3x)'}</span>
-          </div>
-        </article>
-      </div>
+                <p className="mt-auto text-xs leading-relaxed text-text-muted">
+                  Đo riêng theo từng ví. Chạm trần {t.caps.daily_loss_pct.toFixed(1)}% ở chế độ{' '}
+                  <code className="font-mono text-text-secondary">halt</code> sẽ tự latch HALT.
+                </p>
+              </article>
+            );
+          })()}
+
+          {/* Card 3: BTC-beta (Futures) OR Currency Legs + Notional + C6 (Forex) */}
+          {(() => {
+            const t = activeTelemetry;
+            if (t.cluster.kind === 'btc_beta') {
+              const betaMaxUsed = Math.max(t.cluster.beta_long, t.cluster.beta_short);
+              const betaRatio =
+                t.cluster.beta_max > 0
+                  ? Math.min(100, (betaMaxUsed / t.cluster.beta_max) * 100)
+                  : 0;
+              return (
+                <article className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-bold text-text-primary">
+                      Cụm BTC-beta &amp; Notional Gộp
+                    </h3>
+                    <StatusPill
+                      tone="bull"
+                      label={`${betaMaxUsed} / ${t.cluster.beta_max} cụm`}
+                    />
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-mono text-base font-bold text-text-primary tabular-nums">
+                      Long {t.cluster.beta_long}/{t.cluster.beta_max} · Short{' '}
+                      {t.cluster.beta_short}/{t.cluster.beta_max}
+                    </span>
+                    <span className="font-mono text-xs text-text-muted tabular-nums">
+                      Notional {t.notional_ratio.toFixed(2)}x / {t.caps.gross_max.toFixed(1)}x
+                    </span>
+                  </div>
+
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
+                    <div
+                      className="h-full rounded-full bg-[var(--env-demo-fg)]"
+                      style={{ width: `${betaRatio}%` }}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1.5">
+                      <div className="text-text-muted">Ngưỡng BTC-beta</div>
+                      <div className="font-mono font-semibold text-text-primary">
+                        corr &ge; 0.7 (90 ngày)
+                      </div>
+                    </div>
+                    <div className="rounded-md border border-border-subtle bg-surface-2 px-2.5 py-1.5">
+                      <div className="text-text-muted">Trần Notional Epoch</div>
+                      <div className="font-mono font-semibold text-text-primary">
+                        {t.caps.gross_max.toFixed(2)}x equity
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="mt-auto text-xs leading-relaxed text-text-muted">
+                    Chỉ tính vị thế thuộc <code className="font-mono">venue=mexc</code>. Tối đa{' '}
+                    {t.cluster.beta_max} vị thế cùng chiều trong cụm tương quan BTC.
+                  </p>
+                </article>
+              );
+            }
+
+            const notionalProgress =
+              t.caps.gross_max > 0
+                ? Math.min(100, (t.notional_ratio / t.caps.gross_max) * 100)
+                : 0;
+            const isLive = selectedEnv === 'forex_live';
+
+            return (
+              <article
+                className={`flex flex-col gap-3 rounded-xl border bg-surface-1 p-4 ${
+                  isLive ? 'border-bear-border' : 'border-border-base'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold text-text-primary">
+                    Tiền Tệ, Notional &amp; Sức Khỏe C6
+                  </h3>
+                  {isLive ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-bear-border bg-bear-bg px-2 py-0.5 font-mono text-xs font-semibold text-[var(--bear-text)]">
+                      <Lock size={11} aria-hidden="true" />
+                      <span>Bảo vệ 2 bước</span>
+                    </span>
+                  ) : (
+                    <StatusPill tone={stopMgmtTone} label={stopMgmtLabel} />
+                  )}
+                </div>
+
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-mono text-base font-bold text-text-primary tabular-nums">
+                    Notional {t.notional_ratio.toFixed(2)}x / {t.caps.gross_max.toFixed(1)}x
+                  </span>
+                  <span className="font-mono text-xs text-text-muted">
+                    Trần {t.cluster.beta_max} cùng chiều / tiền tệ
+                  </span>
+                </div>
+
+                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
+                  <div
+                    className="h-full rounded-full bg-[var(--env-demo-fg)]"
+                    style={{ width: `${notionalProgress}%` }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {t.cluster.currency_legs.length > 0 ? (
+                    t.cluster.currency_legs.map((leg) => (
+                      <span
+                        key={`${leg.currency}-${leg.direction}`}
+                        className="rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--env-demo-fg)]"
+                      >
+                        {leg.currency} {leg.direction}: {leg.count}/{leg.cap}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="rounded border border-border-subtle bg-surface-2 px-2 py-0.5 font-mono text-xs text-text-muted">
+                      Phơi nhiễm USD / EUR / GBP / JPY / XAU: 0/{t.cluster.beta_max}
+                    </span>
+                  )}
+                </div>
+
+                <div className="rounded-md border border-border-subtle bg-surface-2 px-2.5 py-2 space-y-1 text-xs">
+                  {isLive ? (
+                    <div className="flex items-center justify-between gap-2 text-[var(--bear-text)]">
+                      <span className="font-semibold">Tài khoản tiền thật</span>
+                      <span className="font-mono">
+                        SL sàn: {t.c6.sl_covered_count}/{t.c6.active_count}
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-text-secondary">SL gắn trên sàn Exness:</span>
+                        <span className="font-mono font-semibold text-text-primary">
+                          {t.c6.sl_covered_count}/{t.c6.active_count} · Hủy intent: {intentCancelText}
+                        </span>
+                      </div>
+                      <div className="text-text-muted">
+                        Snapshot Live cũ #28000110257 (76.3%) được tách riêng khỏi Demo.
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <p className="mt-auto text-xs leading-relaxed text-text-muted">
+                  {isLive
+                    ? 'Start Live yêu cầu xác nhận 2 bước + gõ lại tên ở panel trên; khi tắt vẫn giữ SL/TP bảo vệ.'
+                    : demoHealth?.entry_authorization_reason ??
+                      'Kiểm tra C6 động do runner thực hiện trước mỗi lệnh Demo.'}
+                </p>
+              </article>
+            );
+          })()}
+        </div>
+      </section>
 
       {/* Row 3: Per-Pair Sizing & Risk Gate Table */}
       <section

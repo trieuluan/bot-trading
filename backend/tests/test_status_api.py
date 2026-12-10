@@ -5,6 +5,8 @@ from backend.app.db import (
     ExnessExecutionState,
     ForexGapAudit,
     MarketCandle,
+    PaperWallet,
+    RunnerPosition,
     Session,
     Workspace,
     WorkspaceCandle,
@@ -73,3 +75,98 @@ def test_demo_snapshot_never_uses_live_or_claims_current_health():
     assert result['stop_management_available']['as_of'] == 20
     assert result['entry_authorized'] is False
     assert result['intent_cancellation_rate']['value'] is None
+
+
+def test_risk_environments_isolates_venues_and_currency_legs(monkeypatch):
+    monkeypatch.setenv('EXNESS_DEMO_ACCOUNT_ID', '30000149831')
+    monkeypatch.setenv('EXNESS_LIVE_ACCOUNT_ID', '28000110257')
+    with Session.begin() as session:
+        wallet = session.get(PaperWallet, 1)
+        if wallet is None:
+            session.add(PaperWallet(id=1, initial_balance=10000.0, balance=10000.0, funding_cursor=0))
+        else:
+            wallet.initial_balance = 10000.0
+            wallet.balance = 10000.0
+        session.add(
+            RunnerPosition(
+                id='pos-mexc-1',
+                venue='mexc',
+                account='mexc_paper',
+                symbol='ETH_USDT',
+                strategy='donchian_ts_momentum',
+                side='short',
+                status='open',
+                size=1.0,
+                entry=2000.0,
+                stop=2100.0,
+                risk=50.0,
+                notional=1000.0,
+                order_id='ord-1',
+            )
+        )
+        session.add(
+            RunnerPosition(
+                id='pos-fx-1',
+                venue='exness',
+                account='30000149831',
+                symbol='EURUSD',
+                strategy='ema_pullback',
+                side='long',
+                status='open',
+                size=0.1,
+                entry=1.1,
+                stop=1.09,
+                risk=50.0,
+                notional=11000.0,
+                stop_on_broker=True,
+                order_id='ord-2',
+            )
+        )
+        session.add(
+            ExnessExecutionState(
+                account='30000149831',
+                enabled=True,
+                started_at=100,
+                snapshot={
+                    'account_mode': 'demo',
+                    'demo_verified': True,
+                    'stop_management_available': True,
+                    'broker': {
+                        'account_state': {
+                            'currency': 'USD',
+                            'balance': 10000.0,
+                            'equity': 10000.0,
+                        },
+                        'positions': [],
+                    },
+                },
+            )
+        )
+
+    res = client().get('/api/risk/environments')
+    assert res.status_code == 200
+    envs = res.json()['environments']
+
+    paper = envs['futures_paper']
+    assert paper['open_count'] == 1
+    assert paper['risk_used_pct'] == 0.5
+    assert paper['notional_ratio'] == 0.1
+    assert paper['caps']['gross_max'] == 2.0
+    assert paper['cluster']['kind'] == 'btc_beta'
+    assert paper['cluster']['beta_short'] == 1
+
+    demo = envs['forex_demo']
+    assert demo['open_count'] == 1
+    assert demo['risk_used_pct'] == 0.5
+    assert demo['notional_ratio'] == 1.1
+    assert demo['caps']['gross_max'] == 6.0
+    assert demo['cluster']['kind'] == 'currency'
+    assert {'currency': 'EUR', 'direction': 'Long', 'count': 1, 'cap': 3} in demo['cluster']['currency_legs']
+    assert {'currency': 'USD', 'direction': 'Short', 'count': 1, 'cap': 3} in demo['cluster']['currency_legs']
+    assert demo['c6']['stop_management_available'] is True
+    assert demo['c6']['sl_covered_count'] == 1
+
+    live = envs['forex_live']
+    assert live['open_count'] == 0
+    assert live['caps']['gross_max'] == 4.0
+    assert live['caps']['daily_loss_mode'] == 'halt'

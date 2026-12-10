@@ -22,6 +22,8 @@ import { RiskCapsModal } from './RiskCapsModal';
 
 interface RiskCapsPanelProps {
   accountCapitals?: AccountCapitalsMap;
+  selectedEnv?: RiskCapEnvId;
+  onSelectEnv?: (env: RiskCapEnvId) => void;
 }
 
 type NumKey = Exclude<keyof CapsForm, 'daily_loss_mode'>;
@@ -81,8 +83,20 @@ const FIELDS: { key: NumKey; suffix: string; step: string }[] = [
   { key: 'daily_loss', suffix: '%', step: '0.5' },
 ];
 
-export function RiskCapsPanel({ accountCapitals }: RiskCapsPanelProps) {
-  const [selectedEnv, setSelectedEnv] = useState<RiskCapEnvId>('futures_paper');
+export function RiskCapsPanel({
+  accountCapitals,
+  selectedEnv: controlledEnv,
+  onSelectEnv,
+}: RiskCapsPanelProps) {
+  const [internalEnv, setInternalEnv] = useState<RiskCapEnvId>('futures_paper');
+  const selectedEnv = controlledEnv ?? internalEnv;
+  const setSelectedEnv = useCallback(
+    (env: RiskCapEnvId) => {
+      if (onSelectEnv) onSelectEnv(env);
+      else setInternalEnv(env);
+    },
+    [onSelectEnv],
+  );
   const [states, setStates] = useState<Partial<Record<RiskCapEnvId, RiskCapsState>>>({});
   const [loadError, setLoadError] = useState('');
   const [forms, setForms] = useState<Partial<Record<RiskCapEnvId, CapsForm>>>({});

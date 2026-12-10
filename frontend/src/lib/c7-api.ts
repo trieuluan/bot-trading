@@ -483,6 +483,78 @@ export async function fetchRiskStatus(): Promise<RiskStatusResponse> {
   return res.json();
 }
 
+export interface RiskEnvPairExposure {
+  symbol: string;
+  side: string;
+  risk_amount: number;
+  risk_pct: number;
+  count: number;
+  stop_on_broker: boolean;
+}
+
+export interface RiskEnvCurrencyLeg {
+  currency: string;
+  direction: 'Long' | 'Short';
+  count: number;
+  cap: number;
+}
+
+export interface RiskEnvironmentTelemetry {
+  environment: RuntimeEnvId;
+  account_id: string | null;
+  currency: string;
+  equity: number | null;
+  baseline_equity: number | null;
+  baseline_source: string;
+  epoch_id: number | null;
+  caps: {
+    risk_per_trade_pct: number;
+    risk_per_pair_pct: number;
+    risk_total_pct: number;
+    beta_max: number;
+    gross_max: number;
+    daily_loss_pct: number;
+    daily_loss_mode: 'would_halt' | 'halt';
+  };
+  open_count: number;
+  pending_count: number;
+  staging_count: number;
+  risk_used_amount: number;
+  risk_used_pct: number;
+  daily_loss_pct: number;
+  notional_amount: number;
+  notional_ratio: number;
+  pair_breakdown: RiskEnvPairExposure[];
+  cluster: {
+    kind: 'btc_beta' | 'currency';
+    beta_long: number;
+    beta_short: number;
+    beta_max: number;
+    currency_legs: RiskEnvCurrencyLeg[];
+  };
+  c6: {
+    stop_management_available: boolean | null;
+    sl_covered_count: number;
+    active_count: number;
+  };
+}
+
+export interface RiskEnvironmentsResponse {
+  as_of: number;
+  halted: boolean;
+  environments: Record<RuntimeEnvId, RiskEnvironmentTelemetry>;
+}
+
+export async function fetchRiskEnvironments(): Promise<RiskEnvironmentsResponse> {
+  const res = await fetch('/api/risk/environments', {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Không tải được telemetry rủi ro từng môi trường (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function fetchDemoHealth(): Promise<DemoHealthResponse> {
   const res = await fetch('/api/system/demo-health', {
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

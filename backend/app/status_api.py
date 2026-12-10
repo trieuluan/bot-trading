@@ -24,8 +24,10 @@ from .db import (
     Workspace,
     WorkspaceCandle,
 )
+from .exness_mode import demo_account_id, live_account_id
 from .paper import portfolio as mexc_portfolio
-from .risk_admission import Exposure, btc_beta
+from .portfolio_analytics import read_account_capitals
+from .risk_admission import Exposure, btc_beta, currency_legs
 
 router = APIRouter(prefix="/api")
 
@@ -48,7 +50,10 @@ def risk_status():
             select(EquitySnapshot).order_by(EquitySnapshot.as_of.desc()).limit(1)
         )
         active = session.scalars(
-            select(RunnerPosition).where(RunnerPosition.status.in_(("pending", "open", "closing")))
+            select(RunnerPosition).where(
+                RunnerPosition.venue == "mexc",
+                RunnerPosition.status.in_(("pending", "open", "closing")),
+            )
         ).all()
         halt = session.get(RiskHaltState, 1)
         ep = session.scalar(
@@ -114,6 +119,237 @@ def risk_status():
             "btc_beta_cluster": cluster_field,
             "gross_notional": gross_field,
             "halt_latch": halt_field,
+        }
+
+
+def _position_matches_env(pos: RunnerPosition, env_id: str, demo_acct: str, live_acct: str) -> bool:
+    if env_id == "futures_paper":
+        return pos.venue == "mexc"
+    if pos.venue != "exness":
+        return False
+    if env_id == "forex_live":
+        return bool(live_acct and pos.account == live_acct)
+    # forex_demo: match configured demo account, or any non-live non-shadow exness account
+    if demo_acct:
+        return pos.account == demo_acct
+    return pos.account != "exness_shadow" and (not live_acct or pos.account != live_acct)
+
+
+@router.get("/risk/environments")
+def risk_environments():
+    now = int(time.time())
+    today = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    demo_acct = demo_account_id()
+    live_acct = live_account_id()
+
+    with Session() as session:
+        capitals = read_account_capitals(session)
+        all_positions = session.scalars(
+            select(RunnerPosition).where(
+                RunnerPosition.status.in_(("staging", "pending", "open", "closing"))
+            )
+        ).all()
+        snap = session.get(EquitySnapshot, today) or session.scalar(
+            select(EquitySnapshot).order_by(EquitySnapshot.as_of.desc()).limit(1)
+        )
+        halt = session.get(RiskHaltState, 1)
+        exness_states = session.scalars(select(ExnessExecutionState)).all()
+        demo_snapshot = next(
+            (
+                s.snapshot
+                for s in exness_states
+                if isinstance(s.snapshot, dict)
+                and s.snapshot.get("account_mode") == "demo"
+                and s.snapshot.get("demo_verified") is True
+            ),
+            None,
+        )
+        demo_stop_mgmt = (
+            demo_snapshot.get("stop_management_available")
+            if isinstance(demo_snapshot, dict)
+            and isinstance(demo_snapshot.get("stop_management_available"), bool)
+            else None
+        )
+
+        result: dict[str, dict] = {}
+        for env_id in risk_caps.CAPS_ENVIRONMENTS:
+            ep = session.scalar(
+                select(RiskCapEpoch)
+                .where(RiskCapEpoch.environment == env_id)
+                .order_by(RiskCapEpoch.id.desc())
+                .limit(1)
+            )
+            caps = risk_caps.from_row(ep) if ep else risk_caps.defaults_for(env_id)
+            cap_info = capitals.get(env_id, {})
+            currency = cap_info.get("currency") or ("USDT" if env_id == "futures_paper" else "USD")
+            equity = cap_info.get("equity")
+            if equity is None:
+                equity = cap_info.get("balance")
+
+            env_rows = [p for p in all_positions if _position_matches_env(p, env_id, demo_acct, live_acct)]
+            active_rows = [p for p in env_rows if p.status in ("pending", "open", "closing")]
+            open_count = sum(1 for p in active_rows if p.status in ("open", "closing"))
+            pending_count = sum(1 for p in active_rows if p.status == "pending")
+            staging_count = sum(1 for p in env_rows if p.status == "staging")
+
+            risk_amount = sum(float(p.risk or 0.0) for p in active_rows)
+            risk_used_pct = (
+                round((risk_amount / float(equity)) * 100.0, 2)
+                if equity is not None and float(equity) > 0
+                else 0.0
+            )
+            notional_amount = sum(float(p.notional or 0.0) for p in active_rows)
+            notional_ratio = (
+                round(notional_amount / float(equity), 2)
+                if equity is not None and float(equity) > 0
+                else 0.0
+            )
+
+            # Group active exposures by symbol
+            pair_map: dict[str, dict] = {}
+            for p in active_rows:
+                entry = pair_map.setdefault(
+                    p.symbol,
+                    {
+                        "symbol": p.symbol,
+                        "sides": set(),
+                        "risk_amount": 0.0,
+                        "count": 0,
+                        "stop_on_broker": True,
+                    },
+                )
+                entry["sides"].add(p.side.upper())
+                entry["risk_amount"] += float(p.risk or 0.0)
+                entry["count"] += 1
+                entry["stop_on_broker"] = entry["stop_on_broker"] and bool(p.stop_on_broker)
+
+            pair_breakdown = [
+                {
+                    "symbol": sym,
+                    "side": "/".join(sorted(info["sides"])),
+                    "risk_amount": round(info["risk_amount"], 2),
+                    "risk_pct": (
+                        round((info["risk_amount"] / float(equity)) * 100.0, 2)
+                        if equity is not None and float(equity) > 0
+                        else 0.0
+                    ),
+                    "count": info["count"],
+                    "stop_on_broker": info["stop_on_broker"],
+                }
+                for sym, info in pair_map.items()
+            ]
+            pair_breakdown.sort(key=lambda item: (-item["risk_pct"], item["symbol"]))
+
+            # Daily loss & baseline per environment
+            if env_id == "futures_paper":
+                if snap is not None and float(snap.equity) > 0:
+                    baseline_eq = float(snap.equity)
+                    baseline_source = f"Snapshot {snap.utc_day} ({snap.source})"
+                elif cap_info.get("initial_balance") is not None:
+                    baseline_eq = float(cap_info["initial_balance"])
+                    baseline_source = "Mốc khởi tạo phiên (chưa có snapshot 00:00 UTC)"
+                else:
+                    baseline_eq = float(equity) if equity is not None else None
+                    baseline_source = "Mốc đầu phiên (Paper)"
+            else:
+                if cap_info.get("initial_balance") is not None and float(cap_info["initial_balance"]) > 0:
+                    baseline_eq = float(cap_info["initial_balance"])
+                    baseline_source = "Số dư đầu phiên Exness"
+                elif cap_info.get("balance") is not None and float(cap_info["balance"]) > 0:
+                    baseline_eq = float(cap_info["balance"])
+                    baseline_source = "Số dư hiện tại Exness"
+                else:
+                    baseline_eq = float(equity) if equity is not None else None
+                    baseline_source = "Mốc đầu phiên"
+
+            if baseline_eq is not None and baseline_eq > 0 and equity is not None:
+                daily_loss_pct = round((baseline_eq - float(equity)) / baseline_eq * 100.0, 2)
+            else:
+                daily_loss_pct = 0.0
+
+            # Cluster breakdown: btc_beta for Futures, currency_legs for Forex
+            if env_id == "futures_paper":
+                beta_long = sum(
+                    1
+                    for p in active_rows
+                    if p.side == "long" and (p.symbol == "BTC_USDT" or btc_beta(p.symbol, {}, now, 14400))
+                )
+                beta_short = sum(
+                    1
+                    for p in active_rows
+                    if p.side == "short" and (p.symbol == "BTC_USDT" or btc_beta(p.symbol, {}, now, 14400))
+                )
+                cluster_data = {
+                    "kind": "btc_beta",
+                    "beta_long": beta_long,
+                    "beta_short": beta_short,
+                    "beta_max": caps.beta_max,
+                    "currency_legs": [],
+                }
+            else:
+                leg_counts: dict[tuple[str, str], int] = {}
+                for p in active_rows:
+                    legs = currency_legs(p.symbol)
+                    if not legs:
+                        continue
+                    pos_sign = 1 if p.side == "long" else -1
+                    for ccy, leg_sign in legs:
+                        dir_label = "Long" if leg_sign * pos_sign > 0 else "Short"
+                        key = (ccy, dir_label)
+                        leg_counts[key] = leg_counts.get(key, 0) + 1
+                currency_leg_list = [
+                    {"currency": ccy, "direction": direction, "count": cnt, "cap": caps.beta_max}
+                    for (ccy, direction), cnt in sorted(
+                        leg_counts.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1])
+                    )
+                ]
+                cluster_data = {
+                    "kind": "currency",
+                    "beta_long": 0,
+                    "beta_short": 0,
+                    "beta_max": caps.beta_max,
+                    "currency_legs": currency_leg_list,
+                }
+
+            sl_covered = sum(1 for p in active_rows if p.stop_on_broker)
+            result[env_id] = {
+                "environment": env_id,
+                "account_id": cap_info.get("account_id") or (demo_acct if env_id == "forex_demo" else live_acct if env_id == "forex_live" else "1"),
+                "currency": currency,
+                "equity": float(equity) if equity is not None else None,
+                "baseline_equity": baseline_eq,
+                "baseline_source": baseline_source,
+                "epoch_id": ep.id if ep else None,
+                "caps": {
+                    "risk_per_trade_pct": round(caps.risk_per_trade * 100.0, 2),
+                    "risk_per_pair_pct": round(caps.risk_per_pair * 100.0, 2),
+                    "risk_total_pct": round(caps.risk_total * 100.0, 2),
+                    "beta_max": caps.beta_max,
+                    "gross_max": round(caps.gross_max, 2),
+                    "daily_loss_pct": round(caps.daily_loss * 100.0, 2),
+                    "daily_loss_mode": caps.daily_loss_mode,
+                },
+                "open_count": open_count,
+                "pending_count": pending_count,
+                "staging_count": staging_count,
+                "risk_used_amount": round(risk_amount, 2),
+                "risk_used_pct": risk_used_pct,
+                "daily_loss_pct": daily_loss_pct,
+                "notional_amount": round(notional_amount, 2),
+                "notional_ratio": notional_ratio,
+                "pair_breakdown": pair_breakdown,
+                "cluster": cluster_data,
+                "c6": {
+                    "stop_management_available": demo_stop_mgmt if env_id == "forex_demo" else None,
+                    "sl_covered_count": sl_covered,
+                    "active_count": len(active_rows),
+                },
+            }
+
+        return {
+            "as_of": now,
+            "halted": bool(halt.halted) if halt else False,
+            "environments": result,
         }
 
 
