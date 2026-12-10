@@ -99,7 +99,11 @@ function AccountEnvBadge({
 function accountDisplayTitle(acc: PortfolioAccountSummary): string {
   const id = acc.account_id ?? acc.account;
   if (acc.environment === 'paper') return 'MEXC Futures Paper';
-  if (acc.environment === 'demo') return `Exness Demo #${id}`;
+  if (acc.environment === 'demo') {
+    return acc.is_active_account === false
+      ? `Exness Demo #${id} (Lịch sử cũ)`
+      : `Exness Demo #${id}`;
+  }
   if (acc.environment === 'live') return `Exness Live #${id}`;
   return acc.account;
 }

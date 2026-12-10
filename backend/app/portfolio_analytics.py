@@ -347,12 +347,17 @@ def collect(environment):
                     }
                 )
         if environment in ("all", "demo", "live"):
-            states = session.scalars(select(ExnessExecutionState)).all()
+            active_ids = {acc for acc in (demo_account_id(), live_account_id()) if acc}
+            states = sorted(
+                session.scalars(select(ExnessExecutionState)).all(),
+                key=lambda s: (s.account not in active_ids if active_ids else False, s.account),
+            )
             for state in states:
                 meta = state.snapshot or {}
                 mode = _exness_state_mode(meta)
                 if not mode or environment not in ("all", mode):
                     continue
+                is_active = (state.account in active_ids) if active_ids else True
                 cap = _extract_exness_account_capital(
                     state,
                     state.account,
@@ -406,6 +411,7 @@ def collect(environment):
                             "environment": mode,
                             "account": state.account[-4:],
                             "account_id": state.account,
+                            "is_active_account": is_active,
                             "currency": currency,
                             "cost_basis": "broker_deals_net_profit_commission_swap"
                             if mode == "demo"

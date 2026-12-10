@@ -198,6 +198,7 @@ export interface PortfolioAccountSummary {
   environment: EnvMode | 'live';
   account: string;
   account_id?: string | null;
+  is_active_account?: boolean;
   currency: string | null;
   cost_basis?: string;
   balance: number | null;

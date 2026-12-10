@@ -88,6 +88,26 @@ def test_real_paper_demo_live_capitals_segregated(monkeypatch):
         )
         session.add(
             ExnessExecutionState(
+                account="31000117657",
+                enabled=False,
+                started_at=1,
+                snapshot={
+                    "demo_cutover_flat_at": 1700000000,
+                    "broker": {
+                        "positions": [],
+                        "orders": [],
+                        "account_state": {
+                            "currency": "USD",
+                            "balance": "10043.71",
+                            "equity": "10043.71",
+                            "used_margin": "0",
+                        },
+                    },
+                },
+            )
+        )
+        session.add(
+            ExnessExecutionState(
                 account="30000149831",
                 enabled=True,
                 started_at=1,
@@ -131,7 +151,12 @@ def test_real_paper_demo_live_capitals_segregated(monkeypatch):
         )
 
     overview = client.get("/api/portfolio/overview").json()["accounts"]
-    by_env = {row["environment"]: row for row in overview}
+    demo_rows = [row for row in overview if row["environment"] == "demo"]
+    assert demo_rows[0]["account_id"] == "30000149831"
+    assert demo_rows[0]["is_active_account"] is True
+    assert demo_rows[1]["account_id"] == "31000117657"
+    assert demo_rows[1]["is_active_account"] is False
+    by_env = {row["environment"]: row for row in reversed(overview)}
 
     assert by_env["paper"]["currency"] == "USDT"
     assert by_env["paper"]["balance"] == 5550.08

@@ -204,7 +204,14 @@ export function ChartWorkspacePage({
       setCandles(candleRes.candles);
       setIsStale(candleRes.isStale);
       if (portfolioRes && portfolioRes.accounts.length > 0) {
-        setFetchedAccount(portfolioRes.accounts[0]);
+        const expectedId = accountCapitals?.[walletEnvKey]?.account_id;
+        const picked =
+          (expectedId
+            ? portfolioRes.accounts.find((a) => a.account_id === expectedId)
+            : undefined) ??
+          portfolioRes.accounts.find((a) => a.is_active_account !== false) ??
+          portfolioRes.accounts[0];
+        setFetchedAccount(picked);
       } else {
         setFetchedAccount(null);
       }
@@ -224,7 +231,7 @@ export function ChartWorkspacePage({
         setLoading(false);
       }
     }
-  }, [pair, portfolioQueryEnv, timeframe]);
+  }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
 
   const loadOlderCandles = useCallback(async () => {
     const cursor = nextBeforeRef.current;
@@ -304,9 +311,9 @@ export function ChartWorkspacePage({
   const activeBalance = matchedFetchedAccount?.balance ?? shellCap?.balance ?? null;
   const activeAccountId = matchedFetchedAccount?.account_id ?? shellCap?.account_id ?? null;
   const activeRiskPct =
-    overview.orderRiskPct > 0
-      ? overview.orderRiskPct
-      : (matchedFetchedAccount?.risk_per_trade_pct ?? shellCap?.risk_per_trade_pct ?? 0.5);
+    matchedFetchedAccount?.risk_per_trade_pct ??
+    shellCap?.risk_per_trade_pct ??
+    (overview.orderRiskPct > 0 ? overview.orderRiskPct : 0.5);
   const activeRiskBudget =
     typeof activeEquity === 'number' && Number.isFinite(activeEquity) && activeEquity > 0
       ? (activeEquity * activeRiskPct) / 100
