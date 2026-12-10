@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 
 # Isolated database: never touches user's development data.
 _test_dir = tempfile.TemporaryDirectory()
@@ -59,6 +60,19 @@ def database(monkeypatch):
     )
 
     command.upgrade(Config("alembic.ini"), "head")
+    # Epochs are append-only (0035 triggers block UPDATE/DELETE). Drop triggers, delete test-made rows
+    # (keep migration seeds `migration-*`), restore the exact trigger SQL, all in one transaction.
+    from backend.app.db import engine
+    with engine.begin() as c:
+        triggers = c.execute(text(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+            "AND tbl_name IN ('risk_cap_epochs', 'risk_cap_epoch_runtime')")).all()
+        for name, _ in triggers:
+            c.execute(text(f'DROP TRIGGER "{name}"'))
+        c.execute(text("DELETE FROM risk_cap_epoch_runtime"))
+        c.execute(text("DELETE FROM risk_cap_epochs WHERE idempotency_key NOT LIKE 'migration-%'"))
+        for _, sql in triggers:
+            c.execute(text(sql))
     with Session.begin() as session:
         for model in (
             EvaluationTrace,

@@ -338,8 +338,8 @@ def test_lowered_cap_blocks_new_entry_only_exposure_stays():
     t, close = tgt()
     seed(close)
     with db.Session() as s:
-        latest = s.execute(text("SELECT max(id) FROM risk_cap_epochs")).scalar()
-    big = risk_caps.RiskCaps(risk_per_trade=0.005, risk_per_pair=0.02, risk_total=0.04)
+        latest = s.execute(text("SELECT max(id) FROM risk_cap_epochs WHERE environment = 'futures_paper'")).scalar()
+    big =risk_caps.RiskCaps(risk_per_trade=0.005, risk_per_pair=0.02, risk_total=0.04)
     assert _with_ready(lambda: _epoch_call(latest, big, close, broker=t.broker))["status"] == "opened"
     # one position risks 0.003; total cap 0.0045 < two positions: next entry blocked, old one stays open
     tiny = risk_caps.RiskCaps(risk_per_trade=4e-7, risk_per_pair=4.5e-7, risk_total=4.5e-7, beta_max=3)  # 0.004/0.0045 on 10k
