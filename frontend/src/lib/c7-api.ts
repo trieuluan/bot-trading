@@ -128,6 +128,179 @@ export async function fetchServerTimeOffset(): Promise<{
   }
 }
 
+export interface LiveFormingCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface LiveChartTick {
+  symbol: string;
+  status: 'connecting' | 'live' | 'waiting' | 'stale' | 'disconnected';
+  price: number | null;
+  bid: number | null;
+  ask: number | null;
+  spread: number | null;
+  fundingRate: number | null;
+  time: number | null;
+  formingCandles: Partial<Record<ChartTimeframe, LiveFormingCandle>>;
+}
+
+function asFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function asFormingBar(raw: unknown): LiveFormingCandle | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const time = asFiniteNumber(r.time);
+  const open = asFiniteNumber(r.open);
+  const high = asFiniteNumber(r.high);
+  const low = asFiniteNumber(r.low);
+  const close = asFiniteNumber(r.close);
+  if (time === null || open === null || high === null || low === null || close === null) {
+    return undefined;
+  }
+  return { time, open, high, low, close };
+}
+
+function normalizeLiveStatus(raw: unknown): LiveChartTick['status'] {
+  if (raw === 'live' || raw === 'waiting' || raw === 'stale' || raw === 'disconnected') {
+    return raw;
+  }
+  return 'waiting';
+}
+
+/**
+ * Subscribe to the backend live SSE quote stream (WebSocket-backed for MEXC Futures and Exness Forex/Gold).
+ */
+export function subscribeLiveChartStream(
+  pair: UnifiedPair,
+  timeframe: ChartTimeframe,
+  onTick: (tick: LiveChartTick) => void,
+): () => void {
+  if (typeof EventSource === 'undefined') {
+    return () => {};
+  }
+
+  const url =
+    pair.market === 'futures'
+      ? `/api/workspaces/mexc_futures/quotes/stream?symbol=${encodeURIComponent(pair.symbol)}`
+      : `/api/workspaces/exness_forex/quotes/stream?symbol=${encodeURIComponent(pair.symbol)}&purpose=chart&frame=${
+          timeframe === 'M15' ? '15m' : timeframe === 'H1' ? '1h' : '4h'
+        }`;
+
+  const es = new EventSource(url);
+  let closed = false;
+
+  onTick({
+    symbol: pair.symbol,
+    status: 'connecting',
+    price: null,
+    bid: null,
+    ask: null,
+    spread: null,
+    fundingRate: null,
+    time: null,
+    formingCandles: {},
+  });
+
+  es.onmessage = (event) => {
+    if (closed) return;
+    try {
+      const payload = JSON.parse(event.data) as Record<string, unknown>;
+      const status = normalizeLiveStatus(payload.status);
+      const q =
+        payload.quote && typeof payload.quote === 'object'
+          ? (payload.quote as Record<string, unknown>)
+          : null;
+      const bid = asFiniteNumber(q?.bid);
+      const ask = asFiniteNumber(q?.ask);
+      const price =
+        pair.market === 'futures'
+          ? asFiniteNumber(q?.price) ?? bid
+          : bid ?? asFiniteNumber(q?.ask);
+      const spread =
+        bid !== null && ask !== null && ask >= bid ? ask - bid : null;
+      const fundingRate = asFiniteNumber(q?.funding_rate);
+      const tickTime = asFiniteNumber(q?.time);
+
+      const formingCandles: Partial<Record<ChartTimeframe, LiveFormingCandle>> = {};
+      const candlesObj =
+        payload.candles && typeof payload.candles === 'object'
+          ? (payload.candles as Record<string, unknown>)
+          : null;
+
+      if (pair.market === 'futures' && candlesObj) {
+        const m15 = asFormingBar(candlesObj['15m']);
+        const h1 = asFormingBar(candlesObj['1h']);
+        const h4 = asFormingBar(candlesObj['4h']);
+        const d1 = asFormingBar(candlesObj['1d']);
+        if (m15) formingCandles.M15 = m15;
+        if (h1) formingCandles.H1 = h1;
+        if (h4) formingCandles.H4 = h4;
+        if (d1) formingCandles.D1 = d1;
+      } else if (pair.market === 'forex' && candlesObj) {
+        const pickExnessLast = (key: string): LiveFormingCandle | undefined => {
+          const arr = candlesObj[key];
+          if (!Array.isArray(arr) || arr.length === 0) return undefined;
+          const last = arr[arr.length - 1] as Record<string, unknown> | undefined;
+          if (!last || typeof last !== 'object') return undefined;
+          const t = asFiniteNumber(last.time);
+          const sideObj =
+            last.bid && typeof last.bid === 'object'
+              ? (last.bid as Record<string, unknown>)
+              : undefined;
+          if (t === null || !sideObj) return undefined;
+          return asFormingBar({ time: t, ...sideObj });
+        };
+        const m15 = pickExnessLast('15m');
+        const h1 = pickExnessLast('1h');
+        const h4 = pickExnessLast('4h');
+        if (m15) formingCandles.M15 = m15;
+        if (h1) formingCandles.H1 = h1;
+        if (h4) formingCandles.H4 = h4;
+      }
+
+      onTick({
+        symbol: pair.symbol,
+        status,
+        price,
+        bid,
+        ask,
+        spread,
+        fundingRate,
+        time: tickTime,
+        formingCandles,
+      });
+    } catch {
+      // Ignore malformed SSE payload chunks
+    }
+  };
+
+  es.onerror = () => {
+    if (closed) return;
+    onTick({
+      symbol: pair.symbol,
+      status: 'disconnected',
+      price: null,
+      bid: null,
+      ask: null,
+      spread: null,
+      fundingRate: null,
+      time: null,
+      formingCandles: {},
+    });
+  };
+
+  return () => {
+    closed = true;
+    es.close();
+  };
+}
+
 export async function fetchWorkspaceCandles(
   pair: UnifiedPair,
   timeframe: ChartTimeframe,

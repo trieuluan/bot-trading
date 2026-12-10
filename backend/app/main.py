@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
+import math
 import os
 import threading
 import time
@@ -10,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 
@@ -23,6 +25,7 @@ from .db import (
     ExnessExecutionState,
     MarketCandle,
     MarketState,
+    PaperWallet,
     RunnerPosition,
     Session,
     Workspace,
@@ -520,6 +523,154 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
         "execution_enabled": demo_execution_enabled(),
         "frames": frames,
     }
+
+
+def _mexc_day_m15_bars(symbol: str, day_start: int) -> list[tuple[int, float, float, float, float]]:
+    variants = tuple({symbol, symbol.replace("_", "/") + ":USDT"})
+    with Session() as session:
+        rows = session.scalars(
+            select(MarketCandle)
+            .where(
+                MarketCandle.source == SOURCE,
+                MarketCandle.symbol.in_(variants),
+                MarketCandle.timeframe == TIMEFRAME,
+                MarketCandle.time >= day_start,
+            )
+            .order_by(MarketCandle.time.asc())
+        ).all()
+    by_time: dict[int, tuple[int, float, float, float, float]] = {}
+    for r in rows:
+        by_time[int(r.time)] = (int(r.time), float(r.open), float(r.high), float(r.low), float(r.close))
+    return [by_time[t] for t in sorted(by_time)]
+
+
+def _finite_float(val) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def mexc_quote_snapshot(
+    symbol: str,
+    *,
+    cached_day: tuple[int, int, list] | None = None,
+    now: float | None = None,
+) -> tuple[dict, tuple[int, int, list]]:
+    if symbol not in SYMBOLS:
+        raise HTTPException(422, "Unsupported futures symbol")
+    now_ts = time.time() if now is None else float(now)
+    with Session() as session:
+        wallet = session.get(PaperWallet, SYMBOLS.index(symbol) + 1)
+        raw_quote = (wallet.quote if wallet and isinstance(wallet.quote, dict) else None) or {}
+        q = dict(raw_quote)
+
+    last = _finite_float(q.get("lastPrice"))
+    bid = _finite_float(q.get("bid1"))
+    ask = _finite_float(q.get("ask1"))
+    fair = _finite_float(q.get("fairPrice"))
+    funding_rate = _finite_float(q.get("fundingRate"))
+    q_time = _finite_float(q.get("time"))
+    bar_15m = q.get("bar") if isinstance(q.get("bar"), dict) else None
+
+    ref_ts = int(q_time) if q_time is not None else int(now_ts)
+    day_start = (ref_ts // 86400) * 86400
+    bucket_15m = (ref_ts // 900) * 900
+
+    if cached_day is not None and cached_day[0] == day_start and cached_day[1] == bucket_15m:
+        m15_rows = cached_day[2]
+    else:
+        m15_rows = _mexc_day_m15_bars(symbol, day_start)
+    next_cache = (day_start, bucket_15m, m15_rows)
+
+    live_bar_tuple: tuple[int, float, float, float, float] | None = None
+    if bar_15m is not None:
+        bt = _finite_float(bar_15m.get("time"))
+        bo = _finite_float(bar_15m.get("open"))
+        bh = _finite_float(bar_15m.get("high"))
+        bl = _finite_float(bar_15m.get("low"))
+        bc = _finite_float(bar_15m.get("close"))
+        if bt is not None and bo is not None and bh is not None and bl is not None and bc is not None:
+            live_bar_tuple = (int(bt), bo, bh, bl, bc)
+    elif last is not None and q_time is not None:
+        live_bar_tuple = (bucket_15m, last, last, last, last)
+
+    forming_candles: dict[str, dict] = {}
+    for frame_name, step_sec in (("15m", 900), ("1h", 3600), ("4h", 14400), ("1d", 86400)):
+        b_start = (ref_ts // step_sec) * step_sec
+        b_end = b_start + step_sec
+        bars = [row for row in m15_rows if b_start <= row[0] < b_end]
+        if live_bar_tuple is not None and b_start <= live_bar_tuple[0] < b_end:
+            bars = [row for row in bars if row[0] != live_bar_tuple[0]]
+            bars.append(live_bar_tuple)
+            bars.sort(key=lambda r: r[0])
+        if bars:
+            forming_candles[frame_name] = {
+                "time": b_start,
+                "open": bars[0][1],
+                "high": max(r[2] for r in bars),
+                "low": min(r[3] for r in bars),
+                "close": bars[-1][4],
+            }
+
+    age = max(0.0, now_ts - q_time) if q_time is not None else None
+    status = "waiting" if (last is None or age is None) else ("live" if age <= 20 else "stale")
+    payload = {
+        "status": status,
+        "symbol": symbol,
+        "source": q.get("source") or "mexc_paper",
+        "age_seconds": round(age, 2) if age is not None else None,
+        "quote": (
+            {
+                "price": last,
+                "bid": bid if bid is not None else last,
+                "ask": ask if ask is not None else last,
+                "fair": fair,
+                "funding_rate": funding_rate,
+                "time": q_time,
+            }
+            if last is not None and q_time is not None
+            else None
+        ),
+        "candles": forming_candles,
+    }
+    return payload, next_cache
+
+
+@app.get("/api/workspaces/mexc_futures/quotes/stream")
+async def mexc_quote_events(symbol: str = "BTC_USDT", once: bool = False):
+    if symbol not in SYMBOLS:
+        raise HTTPException(422, "Unsupported futures symbol")
+
+    async def events():
+        cache = None
+        last_key = None
+        idle_ticks = 0
+        while True:
+            snap, cache = await asyncio.to_thread(mexc_quote_snapshot, symbol, cached_day=cache)
+            q = snap.get("quote") or {}
+            emit_key = (snap["status"], q.get("time"), q.get("price"))
+            if emit_key != last_key:
+                last_key = emit_key
+                idle_ticks = 0
+                yield "data: " + json.dumps(snap) + "\n\n"
+                if once:
+                    return
+            else:
+                idle_ticks += 1
+                if idle_ticks >= 10:
+                    idle_ticks = 0
+                    yield ": heartbeat\n\n"
+            await asyncio.sleep(1.0)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/workspaces/exness_forex/markets")

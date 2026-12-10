@@ -20,6 +20,7 @@ import {
 import type { Candle } from '../../types/trading';
 import type { UnifiedPair } from '../../lib/shell-config';
 import type { ChartTimeframe, StrategyEvaluation } from '../../types/brain';
+import type { LiveChartTick, LiveFormingCandle } from '../../lib/c7-api';
 import { formatPairPrice } from '../../lib/brain-data';
 
 export interface ChartOverlayToggles {
@@ -40,6 +41,8 @@ interface WorkspaceChartCanvasProps {
   expanded?: boolean;
   hasMore?: boolean;
   loadingMore?: boolean;
+  liveTick?: LiveChartTick | null;
+  onLiveBarUpdate?: (bar: LiveFormingCandle) => void;
   onLoadMore?: () => void;
 }
 
@@ -96,6 +99,8 @@ export function WorkspaceChartCanvas({
   expanded = false,
   hasMore = false,
   loadingMore = false,
+  liveTick = null,
+  onLiveBarUpdate,
   onLoadMore,
 }: WorkspaceChartCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -106,9 +111,19 @@ export function WorkspaceChartCanvas({
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const onLoadMoreRef = useRef(onLoadMore);
+  const onLiveBarUpdateRef = useRef(onLiveBarUpdate);
   const hasMoreRef = useRef(hasMore);
   const loadingMoreRef = useRef(loadingMore);
   const scrolledBackRef = useRef(false);
+  const formingBarRef = useRef<{ key: string; bar: LiveFormingCandle } | null>(null);
+  const emaPrefixRef = useRef<{
+    key: string;
+    lastClosedTime: number;
+    prevEma50: number | null;
+    prevEma200: number | null;
+    lastEma50: number | null;
+    lastEma200: number | null;
+  } | null>(null);
   const datasetMetaRef = useRef<{ key: string; firstTime: number | null; count: number }>({
     key: '',
     firstTime: null,
@@ -118,6 +133,7 @@ export function WorkspaceChartCanvas({
   const [isScrolledBack, setIsScrolledBack] = useState(false);
 
   onLoadMoreRef.current = onLoadMore;
+  onLiveBarUpdateRef.current = onLiveBarUpdate;
   hasMoreRef.current = hasMore;
   loadingMoreRef.current = loadingMore;
 
@@ -233,6 +249,8 @@ export function WorkspaceChartCanvas({
       ema200SeriesRef.current = null;
       markersRef.current = null;
       priceLinesRef.current = [];
+      formingBarRef.current = null;
+      emaPrefixRef.current = null;
       datasetMetaRef.current = { key: '', firstTime: null, count: 0 };
       scrolledBackRef.current = false;
       setIsScrolledBack(false);
@@ -417,6 +435,39 @@ export function WorkspaceChartCanvas({
     }
 
     if (formattedCandles.length > 0) {
+      const lastClosed = formattedCandles[formattedCandles.length - 1];
+      const lastClosedTime = lastClosed.time as number;
+      emaPrefixRef.current = {
+        key: datasetKey,
+        lastClosedTime,
+        prevEma50: ema50Data.length >= 2 ? ema50Data[ema50Data.length - 2].value : null,
+        prevEma200: ema200Data.length >= 2 ? ema200Data[ema200Data.length - 2].value : null,
+        lastEma50: ema50Data.length >= 1 ? ema50Data[ema50Data.length - 1].value : null,
+        lastEma200: ema200Data.length >= 1 ? ema200Data[ema200Data.length - 1].value : null,
+      };
+      const existingLive = formingBarRef.current;
+      if (existingLive && existingLive.key === datasetKey && existingLive.bar.time >= lastClosedTime) {
+        const b = existingLive.bar;
+        candleSeries.update({
+          time: b.time as UTCTimestamp,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+        });
+      } else {
+        formingBarRef.current = {
+          key: datasetKey,
+          bar: {
+            time: lastClosedTime,
+            open: lastClosed.open,
+            high: lastClosed.high,
+            low: lastClosed.low,
+            close: lastClosed.close,
+          },
+        };
+      }
+
       const nextFirstTime = formattedCandles[0].time as number;
       if (prevMeta.key !== datasetKey || prevMeta.count === 0) {
         const visible = Math.min(140, Math.max(40, formattedCandles.length));
@@ -439,15 +490,114 @@ export function WorkspaceChartCanvas({
           }
         }
       }
+      const activeLive = formingBarRef.current;
       datasetMetaRef.current = {
         key: datasetKey,
         firstTime: nextFirstTime,
-        count: formattedCandles.length,
+        count: formattedCandles.length + (activeLive && activeLive.bar.time > lastClosedTime ? 1 : 0),
       };
     } else {
+      formingBarRef.current = null;
+      emaPrefixRef.current = null;
       datasetMetaRef.current = { key: datasetKey, firstTime: null, count: 0 };
     }
   }, [candles, ema50Data, ema200Data, evaluation, overlays, pair.decimals, pair.symbol, timeframe]);
+
+  // Incrementally update live forming candlestick without re-setting full series
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    const ema50Series = ema50SeriesRef.current;
+    const ema200Series = ema200SeriesRef.current;
+    if (!candleSeries || candles.length === 0 || !liveTick || liveTick.symbol !== pair.symbol) {
+      return;
+    }
+
+    const upstreamBar = liveTick.formingCandles[timeframe];
+    const hasQuote = typeof liveTick.price === 'number' && typeof liveTick.time === 'number';
+    if (!upstreamBar && !hasQuote) return;
+
+    const stepSec =
+      timeframe === 'D1' ? 86400 : timeframe === 'H4' ? 14400 : timeframe === 'H1' ? 3600 : 900;
+    const bucketTime =
+      upstreamBar?.time ?? Math.floor((liveTick.time as number) / stepSec) * stepSec;
+    const datasetKey = `${pair.symbol}:${timeframe}`;
+    const lastDbTime = candles[candles.length - 1].time;
+    const currentForming =
+      formingBarRef.current && formingBarRef.current.key === datasetKey
+        ? formingBarRef.current.bar
+        : null;
+    const lastSeriesTime = Math.max(lastDbTime, currentForming ? currentForming.time : 0);
+
+    // Lightweight Charts throws if update() receives an older timestamp than the latest bar
+    if (bucketTime < lastSeriesTime) return;
+
+    const tickPx = typeof liveTick.price === 'number' ? liveTick.price : upstreamBar!.close;
+    const existingSameBucket =
+      currentForming && currentForming.time === bucketTime
+        ? currentForming
+        : lastDbTime === bucketTime
+          ? candles[candles.length - 1]
+          : null;
+
+    let nextBar: LiveFormingCandle;
+    if (existingSameBucket) {
+      const hasDbSameBucket = lastDbTime === bucketTime;
+      nextBar = {
+        time: bucketTime,
+        open: !hasDbSameBucket && upstreamBar ? upstreamBar.open : existingSameBucket.open,
+        high: Math.max(existingSameBucket.high, tickPx, upstreamBar ? upstreamBar.high : -Infinity),
+        low: Math.min(existingSameBucket.low, tickPx, upstreamBar ? upstreamBar.low : Infinity),
+        close: tickPx,
+      };
+    } else {
+      const openPx = upstreamBar
+        ? upstreamBar.open
+        : (currentForming?.close ?? candles[candles.length - 1].close);
+      nextBar = {
+        time: bucketTime,
+        open: openPx,
+        high: Math.max(openPx, tickPx, upstreamBar ? upstreamBar.high : -Infinity),
+        low: Math.min(openPx, tickPx, upstreamBar ? upstreamBar.low : Infinity),
+        close: tickPx,
+      };
+      if (datasetMetaRef.current.key === datasetKey) {
+        datasetMetaRef.current.count += 1;
+      }
+    }
+
+    formingBarRef.current = { key: datasetKey, bar: nextBar };
+    candleSeries.update({
+      time: nextBar.time as UTCTimestamp,
+      open: nextBar.open,
+      high: nextBar.high,
+      low: nextBar.low,
+      close: nextBar.close,
+    });
+
+    const emaMeta = emaPrefixRef.current;
+    if (overlays.ema50200 && emaMeta && emaMeta.key === datasetKey) {
+      const base50 =
+        nextBar.time === emaMeta.lastClosedTime ? emaMeta.prevEma50 : emaMeta.lastEma50;
+      const base200 =
+        nextBar.time === emaMeta.lastClosedTime ? emaMeta.prevEma200 : emaMeta.lastEma200;
+      if (ema50Series && base50 !== null) {
+        const k50 = 2 / 51;
+        ema50Series.update({
+          time: nextBar.time as UTCTimestamp,
+          value: nextBar.close * k50 + base50 * (1 - k50),
+        });
+      }
+      if (ema200Series && base200 !== null) {
+        const k200 = 2 / 201;
+        ema200Series.update({
+          time: nextBar.time as UTCTimestamp,
+          value: nextBar.close * k200 + base200 * (1 - k200),
+        });
+      }
+    }
+
+    onLiveBarUpdateRef.current?.(nextBar);
+  }, [candles, liveTick, overlays.ema50200, pair.symbol, timeframe]);
 
   return (
     <div className="relative w-full">

@@ -30,7 +30,10 @@ import {
   fetchWorkspaceCandles,
   formatAccountMoney,
   mergeSortedCandles,
+  subscribeLiveChartStream,
   type AccountCapitalsMap,
+  type LiveChartTick,
+  type LiveFormingCandle,
   type RuntimeEnvId,
 } from '../lib/c7-api';
 import {
@@ -141,6 +144,9 @@ export function ChartWorkspacePage({
     computeNextCandleClose(timeframe, 0),
   );
   const [livePairs, setLivePairs] = useState<PairBrainOverview[] | null>(null);
+  const [liveTick, setLiveTick] = useState<LiveChartTick | null>(null);
+  const [liveBar, setLiveBar] = useState<LiveFormingCandle | null>(null);
+  const lastBucketRef = useRef<number | null>(null);
 
   const overview: PairBrainOverview = useMemo(() => {
     const found = livePairs?.find((item) => item.pair.symbol === pair.symbol);
@@ -292,6 +298,66 @@ export function ChartWorkspacePage({
     loadData();
   }, [loadData]);
 
+  // Silent background refresh when crossing closed-candle boundaries (updates closed bar + Bot Brain trace)
+  const refreshClosedState = useCallback(async () => {
+    const seq = requestSeqRef.current;
+    try {
+      const [candleRes, portfolioRes, brainRes] = await Promise.all([
+        fetchWorkspaceCandles(pair, timeframe, 360),
+        fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
+        fetchBrainOverview().catch(() => null),
+      ]);
+      if (seq !== requestSeqRef.current) return;
+      if (brainRes && Array.isArray(brainRes.pairs)) {
+        setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
+      }
+      const mergedRaw = mergeSortedCandles(rawCandlesRef.current, candleRes.rawCandles);
+      rawCandlesRef.current = mergedRaw;
+      setCandles(timeframe === 'D1' ? aggregateH4ToD1(mergedRaw) : mergedRaw);
+      setIsStale(candleRes.isStale);
+      if (portfolioRes && portfolioRes.accounts.length > 0) {
+        const expectedId = accountCapitals?.[walletEnvKey]?.account_id;
+        const picked =
+          (expectedId
+            ? portfolioRes.accounts.find((a) => a.account_id === expectedId)
+            : undefined) ??
+          portfolioRes.accounts.find((a) => a.is_active_account !== false) ??
+          portfolioRes.accounts[0];
+        setFetchedAccount(picked);
+      }
+    } catch {
+      // keep active live chart intact if silent refresh fails transiently
+    }
+  }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
+
+  // Subscribe to real-time quote / forming-candle SSE stream
+  useEffect(() => {
+    setLiveTick(null);
+    setLiveBar(null);
+    if (forcedState !== 'normal' || apiError) return;
+    return subscribeLiveChartStream(pair, timeframe, setLiveTick);
+  }, [pair, timeframe, forcedState, apiError]);
+
+  // Trigger silent candle & evaluation refresh shortly after a new closed bar lands
+  useEffect(() => {
+    const stepSec =
+      timeframe === 'D1' ? 86400 : timeframe === 'H4' ? 14400 : timeframe === 'H1' ? 3600 : 900;
+    const currentBucket = Math.floor((Date.now() + serverOffsetMs) / 1000 / stepSec);
+    if (lastBucketRef.current === null) {
+      lastBucketRef.current = currentBucket;
+      return;
+    }
+    if (currentBucket !== lastBucketRef.current) {
+      lastBucketRef.current = currentBucket;
+      const t1 = window.setTimeout(() => void refreshClosedState(), 4000);
+      const t2 = window.setTimeout(() => void refreshClosedState(), 20000);
+      return () => {
+        window.clearTimeout(t1);
+        window.clearTimeout(t2);
+      };
+    }
+  }, [countdown.remainingSeconds, serverOffsetMs, timeframe, refreshClosedState]);
+
   const allSwitcherPairs = useMemo(() => {
     return livePairs ?? UNIFIED_PAIRS.map((p) => buildUnavailablePairOverview(p));
   }, [livePairs]);
@@ -312,11 +378,16 @@ export function ChartWorkspacePage({
       target: pinnedOrder.target ?? activeEvaluation.target,
     };
   }, [activeEvaluation, pinnedOrder]);
-  const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
-  const prevCandle = candles.length > 1 ? candles[candles.length - 2] : null;
+
+  const activeTick = liveTick && liveTick.symbol === pair.symbol ? liveTick : null;
+  const activeOhlc = liveBar ?? (candles.length > 0 ? candles[candles.length - 1] : null);
+  const prevOhlc = candles.length > 1 ? candles[candles.length - 2] : null;
+  const displayPrice = activeTick?.price ?? activeOhlc?.close ?? overview.price;
+  const liveSpread = activeTick?.spread ?? overview.spread;
+  const liveFunding = activeTick?.fundingRate ?? overview.fundingRate;
   const changePct =
-    latestCandle && prevCandle && prevCandle.close > 0
-      ? ((latestCandle.close - prevCandle.close) / prevCandle.close) * 100
+    activeOhlc && prevOhlc && prevOhlc.close > 0
+      ? ((activeOhlc.close - prevOhlc.close) / prevOhlc.close) * 100
       : overview.change24hPct;
 
   const effectiveUiState: DiagnosticUiState = useMemo(() => {
@@ -327,8 +398,6 @@ export function ChartWorkspacePage({
     if (isStale) return 'stale';
     return 'normal';
   }, [forcedState, loading, apiError, candles.length, isStale]);
-
-  const displayPrice = latestCandle?.close ?? overview.price;
   const pinnedLiveR = useMemo(() => {
     if (!pinnedOrder) return null;
     if (typeof pinnedOrder.r_multiple === 'number') return pinnedOrder.r_multiple;
@@ -496,16 +565,36 @@ export function ChartWorkspacePage({
             <span className="font-semibold text-text-primary">
               {pair.display} · {timeframe} UTC
             </span>
-            {latestCandle ? (
+            {activeTick?.status === 'live' ? (
+              <span
+                title="Đang nhận giá tick realtime qua WebSocket/SSE (Bot Brain vẫn chỉ vào lệnh theo nến đóng)"
+                className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-1.5 py-0.5 font-mono text-[10px] font-bold text-bull"
+              >
+                <span className="size-1.5 rounded-full bg-bull animate-pulse" aria-hidden="true" />
+                LIVE
+              </span>
+            ) : activeTick?.status === 'stale' || activeTick?.status === 'disconnected' ? (
+              <span
+                title="Kết nối stream giá đang nghỉ phiên hoặc tạm ngắt — tự nối lại"
+                className="inline-flex items-center gap-1 rounded border border-warn-border bg-warn-bg px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--warn-text)]"
+              >
+                Tạm ngắt
+              </span>
+            ) : activeTick ? (
+              <span className="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-text-muted">
+                Chờ tick
+              </span>
+            ) : null}
+            {activeOhlc ? (
               <>
                 <span className="text-text-muted">
-                  O <strong className="text-text-primary">{formatPairPrice(latestCandle.open, pair.decimals)}</strong>
+                  O <strong className="text-text-primary">{formatPairPrice(activeOhlc.open, pair.decimals)}</strong>
                 </span>
                 <span className="text-text-muted">
-                  H <strong className="text-text-primary">{formatPairPrice(latestCandle.high, pair.decimals)}</strong>
+                  H <strong className="text-text-primary">{formatPairPrice(activeOhlc.high, pair.decimals)}</strong>
                 </span>
                 <span className="text-text-muted">
-                  L <strong className="text-text-primary">{formatPairPrice(latestCandle.low, pair.decimals)}</strong>
+                  L <strong className="text-text-primary">{formatPairPrice(activeOhlc.low, pair.decimals)}</strong>
                 </span>
                 <span className="text-text-muted">
                   C{' '}
@@ -514,7 +603,7 @@ export function ChartWorkspacePage({
                       (changePct ?? 0) >= 0 ? 'text-bull' : 'text-[var(--bear-text)]'
                     }
                   >
-                    {formatPairPrice(latestCandle.close, pair.decimals)}
+                    {formatPairPrice(displayPrice ?? activeOhlc.close, pair.decimals)}
                     {changePct !== null &&
                       ` (${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%)`}
                   </strong>
@@ -525,11 +614,11 @@ export function ChartWorkspacePage({
             )}
             <span className="text-text-muted">
               Spread{' '}
-              {overview.spread !== null
-                ? overview.spread.toFixed(pair.decimals)
+              {liveSpread !== null
+                ? liveSpread.toFixed(pair.decimals)
                 : '—'}
-              {pair.market === 'futures' && overview.fundingRate !== null
-                ? ` · +${(overview.fundingRate * 100).toFixed(4)}%`
+              {pair.market === 'futures' && liveFunding !== null
+                ? ` · +${(liveFunding * 100).toFixed(4)}%`
                 : ''}
             </span>
             {candles.length > 0 && (
@@ -721,6 +810,8 @@ export function ChartWorkspacePage({
               expanded={chartExpanded}
               hasMore={hasMoreCandles}
               loadingMore={loadingMoreCandles}
+              liveTick={activeTick}
+              onLiveBarUpdate={setLiveBar}
               onLoadMore={() => void loadOlderCandles()}
             />
             {activeEvaluation.execution && (

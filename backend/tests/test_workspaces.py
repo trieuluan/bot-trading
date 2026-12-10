@@ -229,3 +229,66 @@ def test_exness_candles_backfill_older_page_on_scroll_when_data_enabled(monkeypa
         ).json()
         assert len(calls) == 1
         assert len(older_page["candles"]) == 2
+
+
+def test_mexc_quotes_stream_emits_live_quote_and_forming_candles():
+    import json as py_json
+    import time
+
+    from backend.app.db import PaperWallet
+
+    now = time.time()
+    bucket_15m = int(now) // 900 * 900
+    day_start = int(now) // 86400 * 86400
+    prev_bar_time = day_start if day_start < bucket_15m else bucket_15m - 900
+    with Session.begin() as session:
+        session.add(
+            MarketCandle(
+                source="mexc_futures",
+                symbol="BTC_USDT",
+                timeframe="15m",
+                time=prev_bar_time,
+                open=35000.0,
+                high=35200.0,
+                low=34900.0,
+                close=35100.0,
+                volume=10.0,
+            )
+        )
+        wallet = session.get(PaperWallet, 1)
+        wallet.quote = {
+            "lastPrice": 35300.0,
+            "bid1": 35299.0,
+            "ask1": 35301.0,
+            "fairPrice": 35300.0,
+            "fundingRate": 0.0001,
+            "time": now,
+            "received_at": now,
+            "source": "websocket",
+            "bar": {
+                "time": bucket_15m,
+                "open": 35100.0,
+                "high": 35350.0,
+                "low": 35080.0,
+                "close": 35300.0,
+                "volume": 0,
+            },
+        }
+
+    with TestClient(app) as client:
+        assert client.get("/api/workspaces/mexc_futures/quotes/stream?symbol=INVALID").status_code == 422
+        res = client.get("/api/workspaces/mexc_futures/quotes/stream?symbol=BTC_USDT&once=true")
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("text/event-stream")
+        data_line = next(line for line in res.text.splitlines() if line.startswith("data: "))
+        payload = py_json.loads(data_line[6:])
+        assert payload["status"] == "live"
+        assert payload["symbol"] == "BTC_USDT"
+        assert payload["quote"]["price"] == 35300.0
+        assert payload["quote"]["bid"] == 35299.0
+        assert payload["quote"]["ask"] == 35301.0
+        assert payload["quote"]["funding_rate"] == 0.0001
+        assert payload["candles"]["15m"]["time"] == bucket_15m
+        assert payload["candles"]["15m"]["high"] == 35350.0
+        assert payload["candles"]["1d"]["time"] == day_start
+        assert payload["candles"]["1d"]["close"] == 35300.0
