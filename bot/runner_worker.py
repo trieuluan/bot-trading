@@ -83,14 +83,28 @@ def aggregate(candles, step, frame):
     return out
 
 
-def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
-    """Clean & re-time closed Exness H4/D1 candles across scheduled weekend/daily closures.
+def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol, verified_gaps=None):
+    """Clean & re-time closed Exness H4/D1 candles across scheduled weekend/daily & broker-verified closures.
 
     Returns None when the market is closed for that bucket so the worker skips evaluation without
     recording false missing_candle errors; returns a list ending at `candle_close - timeframe` when active,
     or fails closed with incomplete/gapped data if an unscheduled data hole is present.
     """
-    from backend.app.exness_sessions import _closed_bucket, holiday_gap, regular_session_gap
+    from backend.app.exness_gaps import is_verified_h4_gap, verified_closed_intervals
+    from backend.app.exness_sessions import _closed_bucket, regular_session_gap
+
+    loaded_intervals = verified_gaps
+
+    def _intervals():
+        nonlocal loaded_intervals
+        if loaded_intervals is None:
+            loaded_intervals = verified_closed_intervals(symbol)
+        return loaded_intervals
+
+    def _can_bridge_h4(after, before):
+        if regular_session_gap(after, before, step=14400, symbol=symbol):
+            return True
+        return is_verified_h4_gap(after, before, symbol=symbol, verified_intervals=_intervals())
 
     if timeframe == 14400:
         if _closed_bucket(candle_close - 14400, 14400, symbol=symbol):
@@ -98,7 +112,7 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
         closed = [c for c in sorted(h4_rows, key=lambda x: x.time) if c.time + 14400 <= candle_close]
         if not closed:
             return []
-        if closed[-1].time + 14400 < candle_close and regular_session_gap(closed[-1].time, candle_close, step=14400, symbol=symbol):
+        if closed[-1].time + 14400 < candle_close and _can_bridge_h4(closed[-1].time, candle_close):
             return None
         seq = [closed[0]]
         for cur in closed[1:]:
@@ -106,8 +120,7 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
             diff = cur.time - prev.time
             if diff == 14400:
                 seq.append(cur)
-            elif diff > 14400 and (regular_session_gap(prev.time, cur.time, step=14400, symbol=symbol)
-                                   or holiday_gap(prev.time, cur.time, step=14400, symbol=symbol)):
+            elif diff > 14400 and _can_bridge_h4(prev.time, cur.time):
                 seq.append(cur)
             elif diff > 14400:
                 seq = [cur]
@@ -120,6 +133,7 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
 
     if timeframe == 86400:
         closed_h4 = [c for c in sorted(h4_rows, key=lambda x: x.time) if c.time + 14400 <= candle_close]
+        have_h4 = {c.time for c in closed_h4}
         day_buckets: dict[int, list[Candle]] = {}
         for c in closed_h4:
             day_open = c.time // 86400 * 86400
@@ -137,9 +151,22 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
             for day_open, rows in sorted(day_buckets.items())
             if len(rows) >= 3
         ]
+
+        def _closed_or_verified_day(day_open: int) -> bool:
+            if datetime.fromtimestamp(day_open, timezone.utc).weekday() in (5, 6):
+                return True
+            ivs = _intervals()
+            if not ivs:
+                return False
+            return all(
+                _closed_bucket(t, 14400, symbol) or any(lo <= t and t + 14400 <= hi for lo, hi in ivs)
+                for t in range(day_open, day_open + 86400, 14400)
+                if t not in have_h4
+            )
+
         target_day = candle_close - 86400
-        # Weekend/non-trading UTC day (fewer than 3 H4 bars): skip cleanly when market is closed
-        if target_day not in {d.time for d in d_bars} and datetime.fromtimestamp(target_day, timezone.utc).weekday() in (5, 6):
+        # Weekend or broker-verified holiday UTC day (fewer than 3 H4 bars): skip cleanly when market is closed
+        if target_day not in {d.time for d in d_bars} and _closed_or_verified_day(target_day):
             return None
         if not d_bars:
             return []
@@ -149,9 +176,8 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol):
             diff = cur.time - prev.time
             if diff == 86400:
                 seq.append(cur)
-            elif diff <= 3 * 86400 and all(
-                datetime.fromtimestamp(t, timezone.utc).weekday() in (5, 6)
-                for t in range(prev.time + 86400, cur.time, 86400)
+            elif diff > 86400 and all(
+                _closed_or_verified_day(t) for t in range(prev.time + 86400, cur.time, 86400)
             ):
                 seq.append(cur)
             else:

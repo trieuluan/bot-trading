@@ -33,15 +33,6 @@ def regular_session_gap(after, before, step=900, symbol="XAUUSD"):
             and all(_closed_bucket(stamp, step, symbol) for stamp in range(after + step, before, step)))
 
 
-def holiday_gap(after, before, step=14400, symbol="XAUUSD"):
-    """Exceptional multi-session closure (exchange holiday/early close; 36h-80h covers Thanksgiving 52h, Christmas/New Year 76h) for H4 XAUUSD only.
-
-    ponytail: size-bounded heuristic, not a calendar; a genuine 1-3 day data hole looks the same.
-    Upgrade to a dated calendar if that ever matters. Shorter gaps stay fail-closed.
-    """
-    return (symbol == "XAUUSD" and step == 14400 and not after % step and not before % step
-            and 36 * 3600 <= before - after <= 80 * 3600)
-
 def gap_details(after, before, step=900, symbol="XAUUSD"):
     return {
         "after": after, "before": before,

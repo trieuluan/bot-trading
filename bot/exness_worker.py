@@ -16,6 +16,7 @@ from backend.app.exness_feed import (
     sync_page,
     worker_heartbeat,
 )
+from backend.app.exness_gaps import recheck_h4_gaps
 from backend.app.forex_costs import sync_specs
 from backend.app.forex_symbols import configured_symbols
 from backend.app.settings import validate_mode
@@ -76,6 +77,8 @@ def main():
                                 if stop.is_set():
                                     break
                                 sync_page(api, frame, symbol=symbol, live_first=True)
+                            if not stop.is_set():
+                                recheck_h4_gaps(api, symbol=symbol)
                         except ExnessError as exc:
                             logging.warning("Exness sync paused for %s: %s", symbol, exc)
                             if exc.rate_limited or exc.account_blocked:

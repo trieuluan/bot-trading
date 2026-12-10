@@ -276,26 +276,41 @@ def _h4_run(start, hours, skip=lambda t: False):
     return [Candle(t, 1.0, 1.0, 1.0, 1.0, 1.0) for t in range(start, start + hours * 3600, H4) if not skip(t)]
 
 
-def test_prepare_forex_candles_holiday_gap_xauusd_only():
-    from backend.app.exness_sessions import holiday_gap
+def test_prepare_forex_candles_requires_broker_verification_for_holiday_gaps():
+    from backend.app.db import ForexGapAudit
+
     base = int(datetime(2026, 11, 23, 0, 0, tzinfo=timezone.utc).timestamp())  # Monday
     end = base + 5 * 86400
     start = base + 4 * 3600
 
-    def run(symbol, hole_h):
-        raw = _h4_run(base, 120, lambda t: start < t < start + hole_h * 3600)
-        return len(raw), len(w.prepare_forex_candles(raw, H4, end, symbol))
+    for symbol in ("XAUUSD", "EURUSD"):
+        for hole_h in (28, 52, 76):
+            raw = _h4_run(base, 120, lambda t, s=start, h=hole_h: s < t < s + h * 3600)
+            # Without a broker-verified no_bars_returned audit, every non-regular hole stays fail-closed.
+            assert len(w.prepare_forex_candles(raw, H4, end, symbol)) < len(raw)
 
-    for hole in (52, 76):  # Thanksgiving, Christmas/New Year
-        n, kept = run("XAUUSD", hole)
-        assert kept == n
-        assert run("EURUSD", hole)[1] < n  # other symbols unchanged
-    for hole in (8, 20, 24, 32, 84, 92):  # below 36h or above 80h: still reset
-        n, kept = run("XAUUSD", hole)
-        assert kept < n
-    # exact bounds, incl. 80h+1s and non-H4 step / other symbol
-    a = base
-    assert holiday_gap(a, a + 36 * 3600) and holiday_gap(a, a + 80 * 3600)
-    assert not holiday_gap(a, a + 32 * 3600) and not holiday_gap(a, a + 80 * 3600 + 1)
-    assert not holiday_gap(a, a + 52 * 3600, symbol="EURUSD")
-    assert not holiday_gap(a, a + 52 * 3600, step=3600)
+            gap_end = start + hole_h * 3600
+            with Session.begin() as s:
+                s.merge(
+                    ForexGapAudit(
+                        workspace_id="exness_forex",
+                        symbol=symbol,
+                        after=start,
+                        before=gap_end,
+                        checked_at=end,
+                        retry_at=end + 86400,
+                        snapshot={
+                            "frame": "4h",
+                            "status": "no_bars_returned",
+                            "after": start,
+                            "before": gap_end,
+                            "queried_from": start + H4,
+                            "queried_to": gap_end,
+                        },
+                    )
+                )
+            assert len(w.prepare_forex_candles(raw, H4, end, symbol)) == len(raw)
+
+    # An unverified 8h hole outside the audited window remains fail-closed.
+    short = _h4_run(base, 120, lambda t: base + 4 * 86400 < t <= base + 4 * 86400 + 8 * 3600)
+    assert len(w.prepare_forex_candles(short, H4, end, "XAUUSD")) < len(short)
