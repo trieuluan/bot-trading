@@ -205,3 +205,31 @@ def test_dynamic_gaps_fail_closed_on_suspicious_or_unverified_states(case):
 
     prepped = w.prepare_forex_candles(raw, H4, end, "XAUUSD")
     assert len(prepped) < len(raw)
+
+
+def test_fwd_exness_targets_d1_reads_over_200_daily_bars_for_rsi2():
+    from backend.app import strategies
+
+    end_d1 = int(datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+    start = end_d1 - 330 * D1
+    times = [t for t in range(start, end_d1, H4) if not _closed_bucket(t, H4, "EURGBP")]
+    _seed_h4("EURGBP", times, checked_until=end_d1)
+
+    targets = w.fwd_exness_targets(None, ["EURGBP"], mode="shadow")
+    rsi_target = next(t for t in targets if t.strategy == "rsi2_mean_reversion")
+    d1_rows = rsi_target.candles(D1, end_d1)
+    assert d1_rows is not None
+    assert len(d1_rows) >= 210
+
+    ev = strategies.evaluate(
+        d1_rows,
+        {
+            "as_of": end_d1,
+            "interval": D1,
+            "position": "flat",
+            "size": 1000.0,
+            "bars_held": 0,
+            "config": w.FWD1_CONFIGS["rsi2_mean_reversion"],
+        },
+    )
+    assert ev["state"] in ("no_signal", "ready")

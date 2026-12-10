@@ -910,17 +910,17 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
             return None
 
         def candles_for(tf, close, read=read, sym=sym):
-            return prepare_forex_candles(read(14400, close), tf, close, sym)
+            return prepare_forex_candles(read(tf, close), tf, close, sym)
 
         def sub_for(entry_tf, as_of, sym=sym):
             tf_name = "1h" if entry_tf == 3600 else "15m"
             return _stored("exness_forex", sym, tf_name, "bid")(entry_tf, as_of, bars=16)
 
         def d1_for(as_of, read=read, sym=sym):
-            return prepare_forex_candles(read(14400, as_of, bars=240), 86400, as_of, sym)
+            return prepare_forex_candles(read(14400, as_of, bars=720), 86400, as_of, sym)
 
         def raw_for(tf, close, read=read):
-            rows = read(14400, close)
+            rows = read(tf, close)
             return rows if tf == 14400 else aggregate(rows, 14400, tf)
 
         for name, cfg in FWD1_CONFIGS.items():
@@ -976,7 +976,7 @@ def exness_targets(api, symbols, size, strategy="donchian_ts_momentum"):
         q2a_fn = _exness_q2a_factory(symbol)
 
         def candles(tf, close, read=read, symbol=symbol):
-            return prepare_forex_candles(read(14400, close), tf, close, symbol)
+            return prepare_forex_candles(read(tf, close), tf, close, symbol)
 
         out.append(
             Target(

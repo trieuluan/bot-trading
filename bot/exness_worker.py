@@ -109,7 +109,7 @@ def main():
                         history_index += 1
                         try:
                             if symbol in api.available_instruments and not feed_retry_delay(symbol):
-                                sync_page(api, frame, symbol=symbol, older=True)
+                                sync_page(api, frame, days=365 if frame == "4h" else 90, symbol=symbol, older=True)
                         except ExnessError as exc:
                             logging.warning("Exness history paused for %s: %s", symbol, exc)
                             if exc.rate_limited or exc.account_blocked:
