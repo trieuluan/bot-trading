@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
@@ -49,7 +50,15 @@ import type {
   PairBrainOverview,
   PortfolioAccountSummary,
   StrategyId,
+  UnifiedOrderRow,
 } from '../types/brain';
+
+const STRATEGY_ID_SET = new Set<string>([
+  'donchian_ts_momentum',
+  'ema_pullback',
+  'bb_squeeze_breakout',
+  'rsi2_mean_reversion',
+]);
 
 interface ChartWorkspacePageProps {
   symbol: string;
@@ -57,6 +66,8 @@ interface ChartWorkspacePageProps {
   apiConnected: boolean;
   activeForexEnv?: 'forex_demo' | 'forex_live';
   accountCapitals?: AccountCapitalsMap;
+  focusedOrder?: UnifiedOrderRow | null;
+  onClearFocusedOrder?: () => void;
   onSelectPair: (pair: UnifiedPair) => void;
   onNavigateBrainOverview: () => void;
 }
@@ -67,6 +78,8 @@ export function ChartWorkspacePage({
   apiConnected,
   activeForexEnv = 'forex_demo',
   accountCapitals,
+  focusedOrder = null,
+  onClearFocusedOrder,
   onSelectPair,
   onNavigateBrainOverview,
 }: ChartWorkspacePageProps) {
@@ -142,10 +155,19 @@ export function ChartWorkspacePage({
     overview.primaryStrategyId,
   );
 
-  // Sync primary strategy when switching pair
+  // Sync primary strategy when switching pair or jumping from a focused order
   useEffect(() => {
+    if (
+      focusedOrder &&
+      focusedOrder.symbol === pair.symbol &&
+      focusedOrder.strategy &&
+      STRATEGY_ID_SET.has(focusedOrder.strategy)
+    ) {
+      setSelectedStrategyId(focusedOrder.strategy as StrategyId);
+      return;
+    }
     setSelectedStrategyId(overview.primaryStrategyId);
-  }, [pair.symbol, overview.primaryStrategyId]);
+  }, [pair.symbol, overview.primaryStrategyId, focusedOrder]);
 
   // Anchor countdown to server UTC time
   useEffect(() => {
@@ -275,6 +297,21 @@ export function ChartWorkspacePage({
   }, [livePairs]);
 
   const activeEvaluation = overview.evaluations[selectedStrategyId];
+  const pinnedOrder =
+    focusedOrder && focusedOrder.symbol === pair.symbol ? focusedOrder : null;
+  const chartEvaluation = useMemo(() => {
+    if (!pinnedOrder) return activeEvaluation;
+    return {
+      ...activeEvaluation,
+      side:
+        pinnedOrder.side === 'long' || pinnedOrder.side === 'short'
+          ? pinnedOrder.side
+          : activeEvaluation.side,
+      entry: pinnedOrder.entry ?? activeEvaluation.entry,
+      stop: pinnedOrder.stop ?? activeEvaluation.stop,
+      target: pinnedOrder.target ?? activeEvaluation.target,
+    };
+  }, [activeEvaluation, pinnedOrder]);
   const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
   const prevCandle = candles.length > 1 ? candles[candles.length - 2] : null;
   const changePct =
@@ -292,6 +329,23 @@ export function ChartWorkspacePage({
   }, [forcedState, loading, apiError, candles.length, isStale]);
 
   const displayPrice = latestCandle?.close ?? overview.price;
+  const pinnedLiveR = useMemo(() => {
+    if (!pinnedOrder) return null;
+    if (typeof pinnedOrder.r_multiple === 'number') return pinnedOrder.r_multiple;
+    if (
+      typeof displayPrice !== 'number' ||
+      typeof pinnedOrder.entry !== 'number' ||
+      typeof pinnedOrder.stop !== 'number' ||
+      !pinnedOrder.side
+    ) {
+      return pinnedOrder.floating_r ?? null;
+    }
+    const dist = Math.abs(pinnedOrder.entry - pinnedOrder.stop);
+    if (dist <= 0) return pinnedOrder.floating_r ?? null;
+    const sign = pinnedOrder.side === 'long' ? 1 : -1;
+    const costR = typeof pinnedOrder.cost_to_risk_r === 'number' ? pinnedOrder.cost_to_risk_r : 0;
+    return Number(((sign * (displayPrice - pinnedOrder.entry)) / dist - costR).toFixed(2));
+  }, [displayPrice, pinnedOrder]);
   const shellCap = accountCapitals?.[walletEnvKey];
   const expectedApiEnv = isFutures
     ? 'paper'
@@ -533,6 +587,42 @@ export function ChartWorkspacePage({
           </div>
         </div>
 
+        {pinnedOrder && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-3 py-2 text-xs text-[var(--env-shadow-fg)]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <strong>
+                Đang ghim lệnh {(pinnedOrder.environment ?? '').toUpperCase()} #{pinnedOrder.ticket ?? pinnedOrder.id}
+              </strong>
+              <span className="font-mono">
+                {pinnedOrder.strategy ?? '—'} · {(pinnedOrder.side ?? '—').toUpperCase()}
+              </span>
+              <span className="font-mono tabular-nums">
+                Entry {formatPairPrice(pinnedOrder.entry, pair.decimals)} · SL{' '}
+                {formatPairPrice(pinnedOrder.stop, pair.decimals)} · TP{' '}
+                {formatPairPrice(pinnedOrder.target, pair.decimals)}
+              </span>
+              {pinnedLiveR !== null && (
+                <span className="font-mono font-semibold tabular-nums">
+                  · Hiện tại:{' '}
+                  {pinnedOrder.r_multiple !== null ? '' : 'Tạm '}
+                  {pinnedLiveR > 0 ? '+' : ''}
+                  {pinnedLiveR.toFixed(2)}R
+                </span>
+              )}
+            </div>
+            {onClearFocusedOrder && (
+              <button
+                type="button"
+                onClick={onClearFocusedOrder}
+                className="inline-flex items-center gap-1 rounded border border-border-base bg-surface-1 px-2 py-0.5 text-[11px] font-semibold text-text-primary hover:bg-surface-2"
+              >
+                <X size={12} aria-hidden="true" />
+                <span>Bỏ ghim</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Diagnostic / API States */}
         {effectiveUiState === 'stale' && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-border bg-warn-bg px-3 py-2 text-xs text-[var(--warn-text)]">
@@ -626,7 +716,7 @@ export function ChartWorkspacePage({
               pair={pair}
               timeframe={timeframe}
               candles={candles}
-              evaluation={activeEvaluation}
+              evaluation={chartEvaluation}
               overlays={overlays}
               expanded={chartExpanded}
               hasMore={hasMoreCandles}

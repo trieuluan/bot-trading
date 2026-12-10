@@ -6,7 +6,7 @@ import time
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from .db import (
     EvaluationTrace,
@@ -14,12 +14,14 @@ from .db import (
     ExnessExecutionState,
     MarketCandle,
     PaperTrade,
+    PaperWallet,
     RunnerPosition,
     Session,
     WorkspaceCandle,
 )
 from .exness_execution import execution_account_rows
 from .exness_mode import live_mode
+from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
 
 router = APIRouter(prefix="/api/orders/unified", tags=["orders"])
 FIELDS = (
@@ -46,13 +48,101 @@ FIELDS = (
 )
 
 
-def normalized(source, identity, values):
+def _num(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        res = float(value)
+        return res if math.isfinite(res) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _latest_shadow_marks(session, shadow_traces):
+    """Fetch latest bid/fair/close mark per symbol for unresolved shadow traces without N+1 queries."""
+    futures_syms = set()
+    forex_syms = set()
+    for trace in shadow_traces:
+        if (trace.label or {}).get("closed_at") is not None:
+            continue
+        if trace.market == "mexc" or trace.market == "futures":
+            futures_syms.add(trace.symbol)
+        elif trace.market == "exness" or trace.market == "forex":
+            forex_syms.add(trace.symbol)
+
+    marks: dict[tuple[str, str], tuple[float, int | None]] = {}
+    if futures_syms:
+        for wallet in session.scalars(select(PaperWallet)).all():
+            if not (1 <= wallet.id <= len(FUTURES_SYMBOLS)):
+                continue
+            sym = FUTURES_SYMBOLS[wallet.id - 1]
+            if sym not in futures_syms or not isinstance(wallet.quote, dict):
+                continue
+            price = _num(wallet.quote.get("fairPrice"))
+            ts = wallet.quote.get("time")
+            mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+            if price is not None:
+                marks[("futures", sym)] = (price, mark_time)
+        missing_fut = futures_syms - {sym for market, sym in marks if market == "futures"}
+        for sym in missing_fut:
+            variants = tuple({sym, sym.replace("_", "/") + ":USDT"})
+            candle = session.scalar(
+                select(MarketCandle)
+                .where(
+                    MarketCandle.source == "mexc_futures",
+                    MarketCandle.symbol.in_(variants),
+                    MarketCandle.timeframe == "15m",
+                )
+                .order_by(MarketCandle.time.desc())
+                .limit(1)
+            )
+            if candle is not None:
+                close_px = _num(candle.close)
+                if close_px is not None:
+                    marks[("futures", sym)] = (close_px, int(candle.time))
+
+    if forex_syms:
+        latest_times = (
+            select(
+                WorkspaceCandle.symbol.label("sym"),
+                func.max(WorkspaceCandle.time).label("max_t"),
+            )
+            .where(
+                WorkspaceCandle.workspace_id == "exness_forex",
+                WorkspaceCandle.symbol.in_(tuple(forex_syms)),
+                WorkspaceCandle.timeframe == "15m",
+                WorkspaceCandle.price_type == "bid",
+            )
+            .group_by(WorkspaceCandle.symbol)
+            .subquery()
+        )
+        fx_rows = session.scalars(
+            select(WorkspaceCandle).join(
+                latest_times,
+                (WorkspaceCandle.symbol == latest_times.c.sym)
+                & (WorkspaceCandle.time == latest_times.c.max_t),
+            ).where(
+                WorkspaceCandle.workspace_id == "exness_forex",
+                WorkspaceCandle.timeframe == "15m",
+                WorkspaceCandle.price_type == "bid",
+            )
+        ).all()
+        for candle in fx_rows:
+            close_px = _num(candle.close)
+            if close_px is not None:
+                marks[("forex", candle.symbol)] = (close_px, int(candle.time))
+    return marks
+
+
+def normalized(source, identity, values, *, extra=None):
     result = {field: values.get(field) for field in FIELDS}
     result.update(
         id=source + ":" + ":".join(quote(str(part), safe="") for part in identity),
         source=source,
         provenance={field: source if result[field] is not None else "unavailable" for field in FIELDS},
     )
+    if extra:
+        result.update(extra)
     return result
 
 
@@ -104,13 +194,51 @@ def orders():
             if rp and rp.order_id:
                 order_key_by_row_id[rp.order_id] = row["id"]
 
+        shadow_marks = _latest_shadow_marks(session, shadow_traces)
         for trace in shadow_traces:
             snap = trace.snapshot or {}
             planned = snap.get("planned") or {}
             if trace.mode != "shadow" and not planned:
                 continue
             label = trace.label or {}
-            market_name = "forex" if trace.market == "exness" else trace.market
+            market_name = (
+                "forex"
+                if trace.market == "exness"
+                else "futures"
+                if trace.market == "mexc"
+                else trace.market
+            )
+            side_val = snap.get("side") or planned.get("side")
+            entry_val = _num(snap.get("entry") if snap.get("entry") is not None else planned.get("entry"))
+            stop_val = _num(snap.get("stop") if snap.get("stop") is not None else planned.get("stop"))
+            target_val = _num(snap.get("target") if snap.get("target") is not None else planned.get("target"))
+
+            raw_c2r = _num(((snap.get("features") or {}).get("cost_to_risk") or {}).get("value"))
+            if raw_c2r is None and market_name == "futures" and entry_val and stop_val and abs(entry_val - stop_val) > 0:
+                cost_to_risk_r = round((2.0 * entry_val * 0.0012) / abs(entry_val - stop_val), 4)
+            else:
+                cost_to_risk_r = round(raw_c2r, 4) if raw_c2r is not None else None
+
+            is_open_shadow = label.get("closed_at") is None
+            mark_price = None
+            floating_r = None
+            if is_open_shadow:
+                mark_pair = shadow_marks.get((market_name, trace.symbol))
+                if mark_pair is not None:
+                    cand_px, cand_ts = mark_pair
+                    if cand_ts is None or cand_ts >= (trace.as_of or 0):
+                        mark_price = cand_px
+                if (
+                    mark_price is not None
+                    and entry_val is not None
+                    and stop_val is not None
+                    and side_val in ("long", "short")
+                    and abs(entry_val - stop_val) > 0
+                ):
+                    sign = 1.0 if side_val == "long" else -1.0
+                    gross_r = sign * (mark_price - entry_val) / abs(entry_val - stop_val)
+                    floating_r = round(gross_r - (cost_to_risk_r or 0.0), 3)
+
             rows.append(
                 normalized(
                     "brain_shadow",
@@ -120,19 +248,27 @@ def orders():
                         "symbol": trace.symbol,
                         "market": market_name,
                         "environment": "shadow",
-                        "side": snap.get("side") or planned.get("side"),
-                        "status": "resolved" if label.get("closed_at") else snap.get("state"),
+                        "side": side_val,
+                        "status": "resolved" if not is_open_shadow else snap.get("state"),
                         "strategy": trace.strategy,
-                        "entry": snap.get("entry") if snap.get("entry") is not None else planned.get("entry"),
+                        "entry": entry_val,
                         "exit": label.get("exit_price"),
-                        "stop": snap.get("stop") if snap.get("stop") is not None else planned.get("stop"),
-                        "target": snap.get("target") if snap.get("target") is not None else planned.get("target"),
+                        "stop": stop_val,
+                        "target": target_val,
                         "size": snap.get("size"),
                         "net_pnl": None,
                         "r_multiple": label.get("r_multiple"),
                         "opened_at": trace.as_of,
                         "closed_at": label.get("closed_at"),
-                        "reason": label.get("reason") or snap.get("blocked_reason") or (", ".join(snap.get("would_block") or []) or None),
+                        "reason": label.get("reason")
+                        or snap.get("blocked_reason")
+                        or (", ".join(snap.get("would_block") or []) or None),
+                    },
+                    extra={
+                        "current_price": mark_price,
+                        "floating_r": floating_r,
+                        "cost_to_risk_r": cost_to_risk_r,
+                        "is_shadow_tracking": is_open_shadow,
                     },
                 )
             )
@@ -258,6 +394,24 @@ def orders():
     return rows
 
 
+def _matches_status(row: dict, status: str | None) -> bool:
+    if status is None:
+        return True
+    row_status = (row.get("status") or "").lower()
+    want = status.lower()
+    if row_status == want:
+        return True
+    if want == "closed":
+        return row_status in ("closed", "resolved", "cancelled", "canceled")
+    if want == "pending":
+        return row_status in ("pending", "staging", "waiting", "queued")
+    if want == "open":
+        return row_status in ("open", "active") or (
+            row.get("environment") == "shadow" and row.get("closed_at") is None
+        )
+    return False
+
+
 @router.get("")
 def list_orders(
     symbol: str | None = None,
@@ -274,10 +428,14 @@ def list_orders(
         "market": market,
         "environment": environment,
         "side": side,
-        "status": status,
         "strategy": strategy,
     }
-    rows = [row for row in orders() if all(value is None or row[key] == value for key, value in filters.items())]
+    rows = [
+        row
+        for row in orders()
+        if _matches_status(row, status)
+        and all(value is None or row[key] == value for key, value in filters.items())
+    ]
     rows.sort(key=lambda row: (row["opened_at"] or 0, row["id"]), reverse=True)
     return {"items": rows[offset : offset + limit], "total": len(rows), "offset": offset, "limit": limit}
 
@@ -313,8 +471,13 @@ def order_candles(order_id: str):
         candles = session.scalars(
             select(model).where(*conditions, model.time >= anchor - 24 * 900, model.time <= end).order_by(model.time)
         ).all()
+        candle_list = [
+            {key: getattr(candle, key) for key in ("time", "open", "high", "low", "close")}
+            for candle in candles
+        ]
         return {
-            "candles": [{key: getattr(candle, key) for key in ("time", "open", "high", "low", "close")} for candle in candles],
+            "candles": candle_list,
+            "current_price": candle_list[-1]["close"] if candle_list else None,
             "source": source,
             "timeframe": "15m",
         }

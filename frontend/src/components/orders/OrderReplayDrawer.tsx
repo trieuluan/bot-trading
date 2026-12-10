@@ -2,15 +2,17 @@ import { useEffect, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
+  CandlestickChart,
   CheckCircle2,
   Clock,
+  Eye,
   Lock,
   X,
   XCircle,
 } from 'lucide-react';
 import { Drawer } from '../Drawer';
 import { EnvironmentBadge } from '../shell/EnvironmentBadge';
-import { fetchUnifiedOrderCandles } from '../../lib/c7-api';
+import { fetchUnifiedOrderCandles, formatAccountMoney } from '../../lib/c7-api';
 import {
   formatOrderTimestamp,
   formatPriceValue,
@@ -25,15 +27,18 @@ import type { Candle } from '../../types/trading';
 interface OrderReplayDrawerProps {
   order: UnifiedOrderRow;
   demoMode: boolean;
+  onOpenOnChart?: (order: UnifiedOrderRow) => void;
   onClose: () => void;
 }
 
 function ReplayCandlestickSvg({
   candles,
   order,
+  currentPrice,
 }: {
   candles: Candle[];
   order: UnifiedOrderRow;
+  currentPrice: number | null;
 }) {
   if (candles.length === 0) {
     return (
@@ -61,6 +66,7 @@ function ReplayCandlestickSvg({
   if (typeof order.stop === 'number') prices.push(order.stop);
   if (typeof order.target === 'number') prices.push(order.target);
   if (typeof order.exit === 'number') prices.push(order.exit);
+  if (order.closed_at === null && typeof currentPrice === 'number') prices.push(currentPrice);
 
   const rawMin = Math.min(...prices);
   const rawMax = Math.max(...prices);
@@ -123,6 +129,15 @@ function ReplayCandlestickSvg({
       price: order.exit,
       label: `EXIT ${formatPriceValue(order.exit)}`,
       color: (order.net_pnl ?? 0) >= 0 ? 'var(--bull)' : 'var(--bear)',
+      align: 'right',
+    });
+  }
+  if (order.closed_at === null && typeof currentPrice === 'number') {
+    levelLines.push({
+      key: 'now',
+      price: currentPrice,
+      label: `NOW ${formatPriceValue(currentPrice)}`,
+      color: 'var(--warn)',
       align: 'right',
     });
   }
@@ -256,16 +271,20 @@ function ReplayCandlestickSvg({
 export function OrderReplayDrawer({
   order,
   demoMode,
+  onOpenOnChart,
   onClose,
 }: OrderReplayDrawerProps) {
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [apiCurrentPrice, setApiCurrentPrice] = useState<number | null>(null);
   const [sourceLabel, setSourceLabel] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(!demoMode);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (demoMode) {
-      setCandles(getDemoReplayCandles(order));
+      const demoBars = getDemoReplayCandles(order);
+      setCandles(demoBars);
+      setApiCurrentPrice(demoBars.length > 0 ? demoBars[demoBars.length - 1].close : null);
       setSourceLabel(
         order.market === 'futures' ? 'Dữ liệu minh họa · 15m' : 'Dữ liệu minh họa · bid 15m',
       );
@@ -280,7 +299,15 @@ export function OrderReplayDrawer({
     fetchUnifiedOrderCandles(order.id)
       .then((res) => {
         if (!cancelled) {
-          setCandles(Array.isArray(res.candles) ? res.candles : []);
+          const bars = Array.isArray(res.candles) ? res.candles : [];
+          setCandles(bars);
+          setApiCurrentPrice(
+            typeof res.current_price === 'number'
+              ? res.current_price
+              : bars.length > 0
+                ? bars[bars.length - 1].close
+                : null,
+          );
           setSourceLabel(`${res.source} · ${res.timeframe}`);
           setLoading(false);
         }
@@ -289,6 +316,7 @@ export function OrderReplayDrawer({
         if (!cancelled) {
           setError(err instanceof Error ? err.message : 'Không tải được nến replay');
           setCandles([]);
+          setApiCurrentPrice(null);
           setLoading(false);
         }
       });
@@ -298,8 +326,32 @@ export function OrderReplayDrawer({
     };
   }, [order, demoMode]);
 
+  const isShadow = order.environment === 'shadow';
+  const rowCurrency = order.market === 'futures' ? 'USDT' : 'USD';
+  const liveMark =
+    typeof order.current_price === 'number'
+      ? order.current_price
+      : apiCurrentPrice;
+  const computedLiveFloatingR = (() => {
+    if (!isShadow || order.closed_at !== null) return null;
+    if (typeof order.floating_r === 'number') return order.floating_r;
+    if (
+      typeof liveMark !== 'number' ||
+      typeof order.entry !== 'number' ||
+      typeof order.stop !== 'number' ||
+      !order.side
+    ) {
+      return null;
+    }
+    const riskDist = Math.abs(order.entry - order.stop);
+    if (riskDist <= 0) return null;
+    const sign = order.side === 'long' ? 1 : -1;
+    const costR = typeof order.cost_to_risk_r === 'number' ? order.cost_to_risk_r : 0;
+    return Number(((sign * (liveMark - order.entry)) / riskDist - costR).toFixed(2));
+  })();
+
   const readOnlyLive = isReadOnlyLiveOrder(order);
-  const statusGroup = normalizeOrderStatusGroup(order.status);
+  const statusGroup = normalizeOrderStatusGroup(order.status, order);
   const envBadgeType =
     order.environment === 'paper' ||
     order.environment === 'demo' ||
@@ -369,6 +421,24 @@ export function OrderReplayDrawer({
           </div>
         )}
 
+        {isShadow && (
+          <div className="flex items-start gap-2 rounded-lg border border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-3 py-2 text-xs text-[var(--env-shadow-fg)]">
+            <Eye size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>
+              {order.closed_at ? (
+                <>
+                  <strong>Lệnh Shadow đã chốt đối chứng:</strong> Không đặt vốn thật; kết quả{' '}
+                  <strong>R</strong> đã trừ chi phí mô phỏng.
+                </>
+              ) : (
+                <>
+                  <strong>Lệnh Shadow đang chạy ngầm:</strong> Tín hiệu thật từng bị chặn ({order.reason ?? 'cổng bảo vệ'}), bot vẫn theo dõi nến đóng cho tới khi chạm SL, TP hoặc đủ 30 nến.
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
         {/* 3 KPI Strip */}
         <div className="grid grid-cols-3 gap-2.5">
           <div className="rounded-lg border border-border-base bg-surface-2 p-3">
@@ -382,34 +452,62 @@ export function OrderReplayDrawer({
                     : 'text-text-primary'
               }`}
             >
-              {formatUsdSigned(order.net_pnl, true)}
+              {isShadow ? (
+                <span className="font-sans text-xs font-medium text-text-muted">
+                  Không đặt vốn
+                </span>
+              ) : (
+                formatAccountMoney(order.net_pnl, rowCurrency, { signed: true })
+              )}
             </div>
           </div>
 
           <div className="rounded-lg border border-border-base bg-surface-2 p-3">
-            <div className="text-[11px] text-text-muted">R-Multiple</div>
+            <div className="text-[11px] text-text-muted">
+              {isShadow && order.closed_at === null ? 'Tạm tính R (Live)' : 'R-Multiple'}
+            </div>
             <div className="mt-1 font-mono text-base font-bold text-text-primary tabular-nums">
               {typeof order.r_multiple === 'number'
                 ? `${order.r_multiple > 0 ? '+' : ''}${order.r_multiple.toFixed(2)}R`
-                : statusGroup === 'pending'
-                  ? 'Chờ khớp'
-                  : 'unavailable'}
+                : computedLiveFloatingR !== null
+                  ? `${computedLiveFloatingR > 0 ? '+' : ''}${computedLiveFloatingR.toFixed(2)}R`
+                  : isShadow && order.closed_at === null
+                    ? 'Đang theo dõi'
+                    : statusGroup === 'pending'
+                      ? 'Chờ khớp'
+                      : '—'}
             </div>
           </div>
 
           <div className="rounded-lg border border-border-base bg-surface-2 p-3">
             <div className="text-[11px] text-text-muted">Trạng thái</div>
             <div className="mt-1.5 inline-flex items-center gap-1 rounded border border-border-base bg-surface-1 px-2 py-0.5 text-[11px] font-semibold text-text-primary">
-              {statusGroup === 'closed' ? (
-                <CheckCircle2 size={12} className="text-bull" aria-hidden="true" />
+              {isShadow && order.closed_at === null ? (
+                <>
+                  <Eye size={12} className="text-[var(--env-shadow-fg)]" aria-hidden="true" />
+                  <span>Đang chạy ngầm</span>
+                </>
+              ) : statusGroup === 'closed' ? (
+                <>
+                  <CheckCircle2 size={12} className="text-bull" aria-hidden="true" />
+                  <span>{isShadow ? 'Đã chốt Shadow' : (order.status ?? 'closed')}</span>
+                </>
               ) : statusGroup === 'pending' ? (
-                <Clock size={12} className="text-[var(--warn-text)]" aria-hidden="true" />
+                <>
+                  <Clock size={12} className="text-[var(--warn-text)]" aria-hidden="true" />
+                  <span>{order.status ?? 'pending'}</span>
+                </>
               ) : statusGroup === 'open' ? (
-                <ArrowUpRight size={12} className="text-[var(--info-text)]" aria-hidden="true" />
+                <>
+                  <ArrowUpRight size={12} className="text-[var(--info-text)]" aria-hidden="true" />
+                  <span>{order.status ?? 'open'}</span>
+                </>
               ) : (
-                <XCircle size={12} className="text-text-muted" aria-hidden="true" />
+                <>
+                  <XCircle size={12} className="text-text-muted" aria-hidden="true" />
+                  <span>{order.status ?? 'unknown'}</span>
+                </>
               )}
-              <span>{order.status ?? 'unknown'}</span>
             </div>
           </div>
         </div>
@@ -420,11 +518,23 @@ export function OrderReplayDrawer({
             <h3 className="text-xs font-semibold text-text-primary">
               Replay Điểm Vào / SL / TP / Thoát trên Chart
             </h3>
-            {sourceLabel && (
-              <span className="rounded border border-border-subtle bg-surface-1 px-2 py-0.5 font-mono text-[10px] text-text-muted">
-                {sourceLabel}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sourceLabel && (
+                <span className="rounded border border-border-subtle bg-surface-1 px-2 py-0.5 font-mono text-[10px] text-text-muted">
+                  {sourceLabel}
+                </span>
+              )}
+              {onOpenOnChart && (
+                <button
+                  type="button"
+                  onClick={() => onOpenOnChart(order)}
+                  className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-bull hover:opacity-90"
+                >
+                  <CandlestickChart size={11} aria-hidden="true" />
+                  <span>Mở trên Chart lớn →</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {loading ? (
@@ -439,7 +549,7 @@ export function OrderReplayDrawer({
             </div>
           ) : (
             <div className="overflow-hidden rounded-lg border border-border-subtle bg-surface-1 p-2">
-              <ReplayCandlestickSvg candles={candles} order={order} />
+              <ReplayCandlestickSvg candles={candles} order={order} currentPrice={liveMark} />
             </div>
           )}
         </section>
@@ -454,7 +564,11 @@ export function OrderReplayDrawer({
               <dt className="text-text-muted">Giá Entry / Exit</dt>
               <dd className="font-mono text-text-primary tabular-nums">
                 {formatPriceValue(order.entry)} →{' '}
-                {order.exit !== null ? formatPriceValue(order.exit) : 'Đang chờ / Mở'}
+                {order.exit !== null
+                  ? formatPriceValue(order.exit)
+                  : typeof liveMark === 'number'
+                    ? `Now ${formatPriceValue(liveMark)}`
+                    : 'Đang theo dõi'}
               </dd>
             </div>
             <div className="flex items-center justify-between py-1.5">
@@ -466,19 +580,33 @@ export function OrderReplayDrawer({
             <div className="flex items-center justify-between py-1.5">
               <dt className="text-text-muted">Khối lượng</dt>
               <dd className="font-mono text-text-primary tabular-nums">
-                {order.size !== null ? order.size : 'unavailable'}
+                {order.size !== null
+                  ? order.size
+                  : isShadow
+                    ? 'Không đặt vốn (chấm 1R)'
+                    : 'unavailable'}
               </dd>
             </div>
             <div className="flex items-center justify-between py-1.5">
               <dt className="text-text-muted">Phí giao dịch</dt>
               <dd className="font-mono text-text-primary tabular-nums">
-                {order.fee !== null ? formatUsdSigned(order.fee) : 'unavailable'}
+                {order.fee !== null
+                  ? formatAccountMoney(order.fee, rowCurrency)
+                  : isShadow
+                    ? typeof order.cost_to_risk_r === 'number'
+                      ? `~${order.cost_to_risk_r.toFixed(2)}R (trừ thẳng vào R)`
+                      : 'Trừ trực tiếp vào R'
+                    : 'unavailable'}
               </dd>
             </div>
             <div className="flex items-center justify-between py-1.5">
               <dt className="text-text-muted">Funding / Swap</dt>
               <dd className="font-mono text-text-primary tabular-nums">
-                {order.funding !== null ? formatUsdSigned(order.funding, true) : 'unavailable'}
+                {order.funding !== null
+                  ? formatAccountMoney(order.funding, rowCurrency, { signed: true })
+                  : isShadow
+                    ? 'Không phát sinh (ảo)'
+                    : 'unavailable'}
               </dd>
             </div>
             <div className="flex items-center justify-between py-1.5">

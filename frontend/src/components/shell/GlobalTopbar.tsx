@@ -5,9 +5,10 @@ import {
   type RuntimeDisplayState,
   type RuntimeEnvId,
 } from '../../lib/c7-api';
-import { findPair, type EnvFilter } from '../../lib/shell-config';
+import { findPair, type EnvFilter, type ShellPageId } from '../../lib/shell-config';
 
 interface GlobalTopbarProps {
+  page: ShellPageId;
   symbol: string;
   envFilter: EnvFilter;
   theme: 'dark' | 'light';
@@ -27,14 +28,23 @@ interface GlobalTopbarProps {
   onOpenControlModal?: (env: RuntimeEnvId, action: 'start' | 'stop') => void;
 }
 
-const ENV_FILTER_OPTIONS: { id: EnvFilter; label: string }[] = [
-  { id: 'all', label: 'Tất cả' },
-  { id: 'paper', label: 'PAPER' },
-  { id: 'demo', label: 'DEMO' },
-  { id: 'shadow', label: 'SHADOW' },
+const MARKET_SCOPE_OPTIONS: { id: EnvFilter; label: string; title: string }[] = [
+  { id: 'all', label: 'Tất cả', title: 'Xem cả 21 cặp Crypto Futures và Forex & Vàng' },
+  { id: 'paper', label: 'Crypto Futures', title: 'Chỉ lọc 10 cặp MEXC Futures (Paper USDT)' },
+  { id: 'demo', label: 'Forex & Vàng', title: 'Chỉ lọc 11 cặp Exness Forex & Vàng (Demo / Live USD)' },
 ];
 
+const PAGES_WITH_MARKET_SCOPE = new Set<ShellPageId>([
+  'overview',
+  'brain',
+  'orders',
+  'analytics',
+  'risk',
+  'data',
+]);
+
 export function GlobalTopbar({
+  page,
   symbol,
   envFilter,
   theme,
@@ -91,30 +101,33 @@ export function GlobalTopbar({
           </kbd>
         </button>
 
-        <div
-          className="hidden items-center gap-0.5 rounded-md border border-border-base bg-surface-2 p-0.5 lg:inline-flex"
-          role="group"
-          aria-label="Lọc môi trường toàn cục"
-        >
-          {ENV_FILTER_OPTIONS.map((opt) => {
-            const active = envFilter === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => onChangeEnvFilter(opt.id)}
-                className={`h-7 rounded px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors ${
-                  active
-                    ? 'border border-border-active bg-surface-3 text-text-primary'
-                    : 'border border-transparent text-text-muted hover:text-text-primary'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
+        {PAGES_WITH_MARKET_SCOPE.has(page) && (
+          <div
+            className="hidden items-center gap-0.5 rounded-md border border-border-base bg-surface-2 p-0.5 lg:inline-flex"
+            role="group"
+            aria-label="Lọc phạm vi thị trường"
+          >
+            {MARKET_SCOPE_OPTIONS.map((opt) => {
+              const active = envFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={opt.title}
+                  onClick={() => onChangeEnvFilter(opt.id)}
+                  className={`h-7 rounded px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                    active
+                      ? 'border border-border-active bg-surface-3 text-text-primary'
+                      : 'border border-transparent text-text-muted hover:text-text-primary'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div className="flex shrink-0 items-center gap-2">

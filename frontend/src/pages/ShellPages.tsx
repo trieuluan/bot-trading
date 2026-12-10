@@ -26,6 +26,7 @@ import {
   type ShellPageId,
   type UnifiedPair,
 } from '../lib/shell-config';
+import type { UnifiedOrderRow } from '../types/brain';
 import { ChartWorkspacePage } from './ChartWorkspacePage';
 import { BotBrainPage } from './BotBrainPage';
 import { DataCoveragePage } from './DataCoveragePage';
@@ -49,6 +50,7 @@ interface ShellPageProps {
   controlsError: string | null;
   onRefreshControls: () => Promise<void> | void;
   onNavigate: (page: ShellPageId) => void;
+  onNavigateOrdersEnv?: (env: EnvFilter) => void;
   onSelectPair: (pair: UnifiedPair) => void;
   onOpenHaltModal: () => void;
 }
@@ -114,14 +116,24 @@ export function ShellPageContent({
   controlsError,
   onRefreshControls,
   onNavigate,
+  onNavigateOrdersEnv,
   onSelectPair,
   onOpenHaltModal,
 }: ShellPageProps) {
   const pair = findPair(symbol);
   const meta = PAGE_TITLES[page];
+  const [focusedOrder, setFocusedOrder] = useState<UnifiedOrderRow | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
   const [demoLoading, setDemoLoading] = useState(false);
   const [demoError, setDemoError] = useState<string | null>(null);
+
+  const handleOpenOrderOnChart = (order: UnifiedOrderRow) => {
+    const targetSymbol = order.symbol && UNIFIED_PAIRS.some((p) => p.symbol === order.symbol)
+      ? order.symbol
+      : symbol;
+    setFocusedOrder(order);
+    onSelectPair(findPair(targetSymbol));
+  };
 
   useEffect(() => {
     if (page !== 'overview') return;
@@ -147,6 +159,8 @@ export function ShellPageContent({
   }, [page]);
 
   if (page === 'chart') {
+    const matchingFocused =
+      focusedOrder && focusedOrder.symbol === pair.symbol ? focusedOrder : null;
     return (
       <ChartWorkspacePage
         symbol={symbol}
@@ -154,7 +168,12 @@ export function ShellPageContent({
         apiConnected={apiConnected}
         activeForexEnv={activeForexEnv}
         accountCapitals={accountCapitals}
-        onSelectPair={onSelectPair}
+        focusedOrder={matchingFocused}
+        onClearFocusedOrder={() => setFocusedOrder(null)}
+        onSelectPair={(nextPair) => {
+          setFocusedOrder(null);
+          onSelectPair(nextPair);
+        }}
         onNavigateBrainOverview={() => onNavigate('brain')}
       />
     );
@@ -171,7 +190,12 @@ export function ShellPageContent({
   }
 
   if (page === 'orders') {
-    return <OrdersPage envFilter={envFilter} />;
+    return (
+      <OrdersPage
+        envFilter={envFilter}
+        onOpenOrderOnChart={handleOpenOrderOnChart}
+      />
+    );
   }
 
   if (page === 'analytics') {
@@ -322,7 +346,7 @@ export function ShellPageContent({
 
   if (page === 'overview') {
     const filteredPairs =
-      envFilter === 'all'
+      envFilter === 'all' || envFilter === 'shadow'
         ? UNIFIED_PAIRS
         : UNIFIED_PAIRS.filter((p) => p.env === envFilter);
 
@@ -476,8 +500,18 @@ export function ShellPageContent({
               </div>
             </div>
             <div className="mt-auto flex items-center justify-between text-xs text-text-muted">
-              <span>Trạng thái</span>
-              <span className="text-[var(--env-shadow-fg)]">Chỉ ghi Trace · Tách ví</span>
+              <span>Chỉ ghi Trace · Tách ví</span>
+              <button
+                type="button"
+                onClick={() =>
+                  onNavigateOrdersEnv
+                    ? onNavigateOrdersEnv('shadow')
+                    : onNavigate('orders')
+                }
+                className="font-semibold text-text-primary underline-offset-2 hover:underline"
+              >
+                Xem sổ lệnh Shadow →
+              </button>
             </div>
           </article>
 

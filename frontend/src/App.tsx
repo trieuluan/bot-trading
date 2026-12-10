@@ -128,6 +128,7 @@ export default function App() {
         controlsError={controlsError}
         onRefreshControls={loadControls}
         onNavigate={(page) => setShellRoute({ page })}
+        onNavigateOrdersEnv={(env) => setShellRoute({ page: 'orders', env })}
         onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
         onOpenHaltModal={() => setHaltModalOpen(true)}
       />

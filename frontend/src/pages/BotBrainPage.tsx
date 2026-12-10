@@ -105,7 +105,7 @@ export function BotBrainPage({
   }, [livePairs, brainError]);
 
   const envScoped = useMemo(() => {
-    if (envFilter === 'all') return allPairs;
+    if (envFilter === 'all' || envFilter === 'shadow') return allPairs;
     return allPairs.filter((item) => item.pair.env === envFilter);
   }, [allPairs, envFilter]);
 

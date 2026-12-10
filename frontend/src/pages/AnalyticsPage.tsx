@@ -419,6 +419,24 @@ function ValidationEquityDrawdownSvg({ points }: { points: ValidationEquityPoint
   );
 }
 
+function matchesAnalyticsScope(
+  acc: PortfolioAccountSummary,
+  envFilter: EnvFilter,
+): boolean {
+  if (envFilter === 'all') return true;
+  if (envFilter === 'paper') {
+    return acc.environment === 'paper' || (acc.environment === 'shadow' && acc.currency === 'USDT');
+  }
+  if (envFilter === 'demo') {
+    return (
+      acc.environment === 'demo' ||
+      acc.environment === 'live' ||
+      (acc.environment === 'shadow' && acc.currency === 'USD')
+    );
+  }
+  return acc.environment === envFilter;
+}
+
 export function AnalyticsPage({
   envFilter,
   controls = [],
@@ -443,10 +461,9 @@ export function AnalyticsPage({
 
   const loadAnalytics = useCallback(async () => {
     if (demoMode) {
-      const accounts =
-        envFilter === 'all'
-          ? DEMO_ANALYTICS_SUMMARY.accounts
-          : DEMO_ANALYTICS_SUMMARY.accounts.filter((a) => a.environment === envFilter);
+      const accounts = DEMO_ANALYTICS_SUMMARY.accounts.filter((a) =>
+        matchesAnalyticsScope(a, envFilter),
+      );
       setData({ ...DEMO_ANALYTICS_SUMMARY, environment: envFilter, accounts });
       setLoading(false);
       setError(null);
@@ -456,8 +473,12 @@ export function AnalyticsPage({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchAnalyticsSummary(envFilter);
-      setData(res);
+      const res = await fetchAnalyticsSummary('all');
+      setData({
+        ...res,
+        environment: envFilter,
+        accounts: res.accounts.filter((a) => matchesAnalyticsScope(a, envFilter)),
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không tải được dữ liệu hiệu suất');
       setData(null);

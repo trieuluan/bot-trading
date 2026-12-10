@@ -229,6 +229,7 @@ export function AppShell({
 
       <div className="flex min-w-0 flex-1 flex-col pb-[calc(var(--mobile-nav-h)+12px)] md:pb-0">
         <GlobalTopbar
+          page={page}
           symbol={symbol}
           envFilter={envFilter}
           theme={theme}

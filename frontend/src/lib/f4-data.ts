@@ -20,12 +20,16 @@ export function isReadOnlyLiveOrder(order: Pick<UnifiedOrderRow, 'environment'>)
 
 export function normalizeOrderStatusGroup(
   status: string | null | undefined,
+  order?: Pick<UnifiedOrderRow, 'environment' | 'closed_at'>,
 ): 'open' | 'pending' | 'closed' | 'other' {
   const s = (status ?? '').toLowerCase();
+  if (order?.environment === 'shadow') {
+    return order.closed_at ? 'closed' : 'open';
+  }
   if (s === 'closed' || s === 'resolved' || s === 'cancelled' || s === 'canceled') {
     return 'closed';
   }
-  if (s === 'pending' || s === 'waiting' || s === 'queued') {
+  if (s === 'pending' || s === 'staging' || s === 'waiting' || s === 'queued') {
     return 'pending';
   }
   if (s === 'open' || s === 'active') {
@@ -43,7 +47,7 @@ export function filterUnifiedOrders(
     if (filter.market !== 'all' && o.market !== filter.market) return false;
     if (filter.environment !== 'all' && o.environment !== filter.environment) return false;
     if (filter.status !== 'all') {
-      const group = normalizeOrderStatusGroup(o.status);
+      const group = normalizeOrderStatusGroup(o.status, o);
       if (filter.status === 'closed' && group !== 'closed') return false;
       if (filter.status === 'pending' && group !== 'pending') return false;
       if (filter.status === 'open' && group !== 'open') return false;

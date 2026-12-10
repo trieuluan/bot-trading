@@ -199,3 +199,53 @@ def test_live_history_is_read_only(monkeypatch):
     assert rows[0]["provenance"]["net_pnl"] == "unavailable"
     with Session() as session:
         assert len(session.query(ExnessDeal).all()) == 2
+
+
+def test_mexc_shadow_candles_floating_r_and_status_groups():
+    seed()
+    with Session.begin() as session:
+        session.add(
+            EvaluationTrace(
+                id="shadow-btc-1",
+                as_of=90000,
+                market="mexc",
+                mode="shadow",
+                symbol="BTC_USDT",
+                strategy="ema_pullback",
+                snapshot={
+                    "state": "blocked",
+                    "blocked_reason": "room_to_run:0.80R<1.20R",
+                    "features": {"cost_to_risk": {"value": 0.12}},
+                    "planned": {"side": "short", "entry": 105.0, "stop": 115.0, "target": 85.0},
+                },
+            )
+        )
+        btc = session.get(MarketCandle, None) if False else None  # noqa: F841
+        latest = session.query(MarketCandle).filter_by(symbol="BTC_USDT", time=90000 + 12 * 900).one()
+        latest.close = 100.0
+
+    futures_shadows = client.get(
+        "/api/orders/unified",
+        params={"market": "futures", "environment": "shadow"},
+    ).json()["items"]
+    assert len(futures_shadows) == 1
+    btc_shadow = futures_shadows[0]
+    assert btc_shadow["symbol"] == "BTC_USDT"
+    assert btc_shadow["market"] == "futures"
+    assert btc_shadow["r_multiple"] is None
+    assert btc_shadow["cost_to_risk_r"] == 0.12
+    assert btc_shadow["current_price"] == 100.0
+    # (105 - 100) / 10 - 0.12 = +0.38R
+    assert btc_shadow["floating_r"] == 0.38
+    assert btc_shadow["is_shadow_tracking"] is True
+
+    open_shadows = client.get(
+        "/api/orders/unified",
+        params={"environment": "shadow", "status": "open"},
+    ).json()["items"]
+    assert {row["symbol"] for row in open_shadows} == {"XAUUSD", "BTC_USDT"}
+
+    candles_res = client.get(f"/api/orders/unified/{btc_shadow['id']}/candles").json()
+    assert candles_res["source"] == "mexc_futures"
+    assert len(candles_res["candles"]) == 37
+    assert candles_res["current_price"] == 100.0

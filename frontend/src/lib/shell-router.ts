@@ -39,8 +39,14 @@ export function parseShellRoute(search = window.location.search): ShellRouteStat
       ? rawSymbol
       : 'NEAR_USDT';
 
-  const rawEnv = params.get('env') as EnvFilter | null;
-  const env: EnvFilter = rawEnv && VALID_ENVS.has(rawEnv) ? rawEnv : 'all';
+  const rawEnvParam = params.get('env');
+  const mappedEnv =
+    rawEnvParam === 'futures'
+      ? 'paper'
+      : rawEnvParam === 'forex'
+        ? 'demo'
+        : (rawEnvParam as EnvFilter | null);
+  const env: EnvFilter = mappedEnv && VALID_ENVS.has(mappedEnv) ? mappedEnv : 'all';
 
   const legacyWorkspace = params.get('workspace') ?? undefined;
 

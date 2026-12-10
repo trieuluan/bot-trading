@@ -187,6 +187,10 @@ export interface UnifiedOrderRow {
   opened_at: number | null;
   closed_at: number | null;
   reason: string | null;
+  current_price?: number | null;
+  floating_r?: number | null;
+  cost_to_risk_r?: number | null;
+  is_shadow_tracking?: boolean;
 }
 
 export interface PortfolioEquityPoint {

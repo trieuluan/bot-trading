@@ -227,6 +227,7 @@ export async function fetchUnifiedOrders(params: {
 
 export interface OrderReplayCandlesResponse {
   candles: Candle[];
+  current_price?: number | null;
   source: string;
   timeframe: string;
 }

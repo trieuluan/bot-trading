@@ -242,7 +242,7 @@ export function RiskPage({
       : 'unavailable';
 
   const filteredRows =
-    envFilter === 'all'
+    envFilter === 'all' || envFilter === 'shadow'
       ? PAIR_RISK_ROWS
       : PAIR_RISK_ROWS.filter((r) => r.env === envFilter);
 
