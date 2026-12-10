@@ -80,8 +80,8 @@ class RunnerPosition(Base):
     "per_plugin": several plugins may each hold their own position on a pair."""
     __tablename__ = "runner_positions"
     __table_args__ = (Index("uq_runner_active_plugin_pair", "account", "symbol", "strategy", unique=True,
-                            postgresql_where=text("status IN ('pending','open','closing')"),
-                            sqlite_where=text("status IN ('pending','open','closing')")),)
+                            postgresql_where=text("status IN ('staging','pending','open','closing')"),
+                            sqlite_where=text("status IN ('staging','pending','open','closing')")),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     venue: Mapped[str] = mapped_column(String(30))
     account: Mapped[str] = mapped_column(String(64), index=True)
@@ -103,6 +103,7 @@ class RunnerPosition(Base):
     closed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
     epoch_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # risk cap epoch at open (0035)
+    execution_plan: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # staged M15/H1 & dynamic SL/TP (0037)
 
 class EquitySnapshot(Base):
     """UTC-midnight equity with provenance; the daily-loss baseline source."""

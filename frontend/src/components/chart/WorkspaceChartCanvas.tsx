@@ -22,6 +22,7 @@ import { formatPairPrice } from '../../lib/brain-data';
 export interface ChartOverlayToggles {
   entryZone: boolean;
   slTp: boolean;
+  structureLevel: boolean;
   ema50200: boolean;
   botSignals: boolean;
 }
@@ -260,19 +261,53 @@ export function WorkspaceChartCanvas({
     }
 
     if (overlays.slTp && evaluation.stop !== null) {
+      const exec = evaluation.execution;
+      if (exec?.trail_activated && exec.initial_stop != null && Math.abs(exec.initial_stop - evaluation.stop) > 1e-9) {
+        priceLinesRef.current.push(
+          candleSeries.createPriceLine({
+            price: exec.initial_stop,
+            color: palette.border,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `SL GỐC ${formatPairPrice(exec.initial_stop, pair.decimals)}`,
+          }),
+        );
+      }
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
           price: evaluation.stop,
           color: palette.sl,
           lineWidth: 2,
-          lineStyle: LineStyle.Dashed,
+          lineStyle: exec?.trail_activated ? LineStyle.Solid : LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `SL ${formatPairPrice(evaluation.stop, pair.decimals)} (2 ATR)`,
+          title: exec?.trail_activated
+            ? `SL SWING H4 ${formatPairPrice(evaluation.stop, pair.decimals)}`
+            : `SL ${formatPairPrice(evaluation.stop, pair.decimals)} (2 ATR)`,
+        }),
+      );
+    }
+
+    if (overlays.slTp && evaluation.execution?.tp1 != null) {
+      priceLinesRef.current.push(
+        candleSeries.createPriceLine({
+          price: evaluation.execution.tp1,
+          color: palette.tp,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: `TP1 50% ${formatPairPrice(evaluation.execution.tp1, pair.decimals)} (+1.5R)`,
         }),
       );
     }
 
     if (overlays.slTp && evaluation.target !== null) {
+      const tpTag =
+        evaluation.execution?.tp_source === 'structure'
+          ? 'TP CẢN'
+          : evaluation.execution?.tp_source === 'fallback_2r'
+            ? 'TP FALLBACK 2R'
+            : 'TP';
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
           price: evaluation.target,
@@ -280,7 +315,7 @@ export function WorkspaceChartCanvas({
           lineWidth: 2,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `TP ${formatPairPrice(evaluation.target, pair.decimals)} (2R)`,
+          title: `${tpTag} ${formatPairPrice(evaluation.target, pair.decimals)}`,
         }),
       );
     } else if (overlays.slTp && evaluation.exitChannelLevel !== null) {
@@ -292,6 +327,23 @@ export function WorkspaceChartCanvas({
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
           title: evaluation.exitChannelLabel ?? 'THOÁT THEO KÊNH 10 NẾN (TP: null)',
+        }),
+      );
+    }
+
+    if (overlays.structureLevel && evaluation.execution?.nearest_obstacle != null) {
+      priceLinesRef.current.push(
+        candleSeries.createPriceLine({
+          price: evaluation.execution.nearest_obstacle,
+          color: palette.entry,
+          lineWidth: 1,
+          lineStyle: LineStyle.LargeDashed,
+          axisLabelVisible: true,
+          title: `CẢN H4/D1 ${formatPairPrice(evaluation.execution.nearest_obstacle, pair.decimals)}${
+            evaluation.execution.room_to_run_r != null
+              ? ` (${evaluation.execution.room_to_run_r.toFixed(2)}R)`
+              : ''
+          }`,
         }),
       );
     }

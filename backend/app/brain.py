@@ -218,6 +218,41 @@ def evaluate_physical_gates(*, venue: str, features: dict, max_cost_to_risk: flo
     return reasons
 
 
+def _simulate_planned_r(
+    planned: dict,
+    future_bars: list,
+    timeframe: int,
+    max_hold_bars: int,
+    cost_r: float,
+    *,
+    sl_reason: str = "shadow_sl",
+    tp_reason: str = "shadow_tp",
+) -> tuple[int, float, float, str] | None:
+    """Simulate a single entry/stop/target setup conservatively on closed bars (SL checked before TP)."""
+    side = planned.get("side")
+    entry = planned.get("entry")
+    stop = planned.get("stop")
+    target = planned.get("target")
+    if side not in ("long", "short") or entry is None or stop is None:
+        return None
+    risk_dist = abs(float(entry) - float(stop))
+    if risk_dist <= 0 or not math.isfinite(risk_dist):
+        return None
+    for idx, bar in enumerate(future_bars, start=1):
+        hit_sl = bar.low <= stop if side == "long" else bar.high >= stop
+        hit_tp = target is not None and (bar.high >= target if side == "long" else bar.low <= target)
+        if hit_sl:
+            return (bar.time + timeframe, -1.0 - cost_r, float(stop), sl_reason)
+        if hit_tp:
+            gross_r = abs(float(target) - float(entry)) / risk_dist
+            return (bar.time + timeframe, gross_r - cost_r, float(target), tp_reason)
+        if idx >= max_hold_bars:
+            sign = 1.0 if side == "long" else -1.0
+            gross_r = sign * (float(bar.close) - float(entry)) / risk_dist
+            return (bar.time + timeframe, gross_r - cost_r, float(bar.close), "horizon_close")
+    return None
+
+
 def advance_shadow_traces(
     session,
     *,
@@ -253,36 +288,11 @@ def advance_shadow_traces(
         planned = snap.get("planned")
         if not isinstance(planned, dict):
             continue
-        side = planned.get("side")
-        entry = planned.get("entry")
-        stop = planned.get("stop")
-        target = planned.get("target")
-        if side not in ("long", "short") or entry is None or stop is None:
-            continue
-        risk_dist = abs(float(entry) - float(stop))
-        if risk_dist <= 0 or not math.isfinite(risk_dist):
-            continue
         future_bars = [c for c in ordered if c.time >= trace.as_of]
         if not future_bars:
             continue
         cost_r = float(((snap.get("features") or {}).get("cost_to_risk") or {}).get("value") or 0.0)
-        resolved = None
-        for idx, bar in enumerate(future_bars, start=1):
-            hit_sl = bar.low <= stop if side == "long" else bar.high >= stop
-            hit_tp = target is not None and (bar.high >= target if side == "long" else bar.low <= target)
-            if hit_sl:
-                gross_r = -1.0
-                resolved = (bar.time + timeframe, gross_r - cost_r, stop, "shadow_sl")
-                break
-            if hit_tp:
-                gross_r = abs(float(target) - float(entry)) / risk_dist
-                resolved = (bar.time + timeframe, gross_r - cost_r, target, "shadow_tp")
-                break
-            if idx >= max_hold_bars:
-                sign = 1.0 if side == "long" else -1.0
-                gross_r = sign * (float(bar.close) - float(entry)) / risk_dist
-                resolved = (bar.time + timeframe, gross_r - cost_r, bar.close, "horizon_close")
-                break
+        resolved = _simulate_planned_r(planned, future_bars, timeframe, max_hold_bars, cost_r)
         if resolved is not None:
             closed_at, r_mult, exit_px, reason = resolved
             label_shadow_trace(
@@ -295,3 +305,64 @@ def advance_shadow_traces(
             )
             labeled += 1
     return labeled
+
+
+def advance_baseline_2r_shadows(
+    session,
+    *,
+    market: str,
+    symbol: str,
+    candles: list,
+    timeframe: int,
+    max_hold_bars: int = 30,
+    strategies_filter: tuple[str, ...] | None = None,
+) -> int:
+    """Resolve fixed Baseline-2R shadow references inside `trace.snapshot` without mutating `trace.label`."""
+    if not candles:
+        return 0
+    query = select(EvaluationTrace).where(
+        EvaluationTrace.market == market,
+        EvaluationTrace.symbol == symbol,
+    )
+    if strategies_filter is not None:
+        query = query.where(EvaluationTrace.strategy.in_(strategies_filter))
+    traces = session.scalars(query.order_by(EvaluationTrace.as_of.asc())).all()
+    if not traces:
+        return 0
+
+    ordered = sorted(candles, key=lambda c: c.time)
+    updated = 0
+    for trace in traces:
+        snap = trace.snapshot if isinstance(trace.snapshot, dict) else {}
+        if snap.get("baseline_2r_outcome") is not None:
+            continue
+        planned = snap.get("planned")
+        baseline = planned.get("baseline_2r") if isinstance(planned, dict) else None
+        if not isinstance(baseline, dict):
+            continue
+        future_bars = [c for c in ordered if c.time >= trace.as_of]
+        if not future_bars:
+            continue
+        cost_r = float(((snap.get("features") or {}).get("cost_to_risk") or {}).get("value") or 0.0)
+        resolved = _simulate_planned_r(
+            baseline,
+            future_bars,
+            timeframe,
+            max_hold_bars,
+            cost_r,
+            sl_reason="baseline_sl",
+            tp_reason="baseline_tp",
+        )
+        if resolved is not None:
+            closed_at, r_mult, exit_px, reason = resolved
+            trace.snapshot = {
+                **snap,
+                "baseline_2r_outcome": {
+                    "r_multiple": round(float(r_mult), 4),
+                    "exit_price": float(exit_px),
+                    "reason": reason,
+                    "resolved_at": int(closed_at),
+                },
+            }
+            updated += 1
+    return updated

@@ -29,6 +29,7 @@ from .db import (
     RunnerPosition,
 )
 from .evaluation_trace import label_closed_order, persist_evaluation
+from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry
 from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit
 from .risk_halt import require_entries_allowed
 
@@ -36,7 +37,7 @@ TIMEFRAMES = (14400, 86400)
 MODES = ("shadow", "paper", "demo")
 POS = RunnerPosition.__table__
 EV = RunnerEvaluation.__table__
-ACTIVE = ("pending", "open", "closing")
+ACTIVE = ("staging", "pending", "open", "closing")
 
 def entry_environment(venue):
     """Runtime switch governing a runner venue (mexc = futures paper, anything else = Exness demo/live)."""
@@ -195,7 +196,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
                   equity, equity_at, health_issues=(), c6_passed=False, quote_to_account=1.0, beta_candles=None,
                   config=None, features=None, now=None, lease=60, label=None, daily_loss="halt",
                   pair_policy="one", caps=None, epoch_id=None, entry_from=0, cluster="btc_beta",
-                  would_block=None, gate_mode="observe"):
+                  would_block=None, gate_mode="observe", execution_policy=None, d1_candles=None):
     """Evaluate one closed candle at most once. Returns {"status": ...}.
 
     caps (risk_caps.RiskCaps) + epoch_id: UI1 epoch caps, None = admission defaults. entry_from: entries on closes
@@ -211,6 +212,12 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         return _submit(ev, broker, now)
     with _locked(account) as conn:
         held = _active(conn, account, symbol, strategy if pair_policy == "per_plugin" else None) if mode != "shadow" else None
+    if held and held["status"] == "staging":
+        exp = int((held.get("execution_plan") or {}).get("expires_at") or candle_close)
+        if now >= exp:
+            _cancel_staging(account, held["id"], now, "staging_window_elapsed")
+            with _locked(account) as conn:
+                held = _active(conn, account, symbol, strategy if pair_policy == "per_plugin" else None) if mode != "shadow" else None
     # pair_policy "one": one position per pair; only the owning plugin sees/exits it, others are blocked "pair occupied".
     # pair_policy "per_plugin" (FWD1): each plugin holds its own position on a pair; `held` is already that plugin's row.
     own = bool(held and held["strategy"] == strategy)
@@ -248,10 +255,39 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         _done(ev["id"], "exit_signal")
         close_position(held["id"], "channel_exit", broker, now)
         return {"status": "exit"}
+    if own and held["status"] == "open" and execution_policy is not None and not gaps and candles:
+        new_stop = compute_trailing_stop(
+            held.get("execution_plan") or {}, held["side"], held["entry"], held["stop"], candles, execution_policy
+        )
+        if new_stop is not None:
+            _apply_trailing_stop(held, new_stop, broker)
+    plan = None
+    if evaluation.get("state") == "ready" and execution_policy is not None and getattr(execution_policy, "enabled", False):
+        plan = build_execution_plan(
+            strategy=strategy,
+            side=evaluation["side"],
+            entry=evaluation["entry"],
+            stop=evaluation["SL"],
+            target=evaluation.get("TP"),
+            as_of=candle_close,
+            candles_htf=candles,
+            candles_d1=d1_candles,
+            policy=execution_policy,
+        )
+        planned = {
+            **(planned or {}),
+            "tp1": plan.get("tp1"),
+            "tp2": plan.get("tp2"),
+            "baseline_2r": plan.get("baseline_2r"),
+            "execution_plan": plan,
+        }
+        evaluation = {**evaluation, "TP": plan.get("tp2")}
+        if plan.get("blocked_reason"):
+            blocked = plan["blocked_reason"]
     entry = evaluation.get("state") == "ready" and mode != "shadow"
     if entry and held:
-        blocked = "pair occupied"
-    elif entry:
+        blocked = blocked or "pair occupied"
+    elif entry and not blocked:
         blocked = (("C6 not passed" if mode == "demo" and not c6_passed else None)
                    or ("health: " + ",".join(health_issues) if health_issues else None)
                    or (_epoch_blocker(epoch_id, candle_close, entry_from) if epoch_id is not None else None)
@@ -261,7 +297,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     if entry and not blocked:
         try:
             return _reserve(ev, evaluation, mode, features, equity, quote_to_account, beta_candles, broker, now,
-                            pair_policy, caps, cluster, would_block, planned)
+                            pair_policy, caps, cluster, would_block, planned, execution_plan=plan)
         except (AdmissionRejected, RuntimeError) as exc:
             blocked = str(exc)
     if blocked and evaluation.get("state") == "ready":
@@ -283,12 +319,15 @@ def _epoch_blocker(epoch_id, candle_close, entry_from):
     return None if latest == epoch_id else "epoch_mismatch: restart the runner to load the current caps"
 
 def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now,
-             pair_policy="one", caps=None, cluster="btc_beta", would_block=None, planned=None):
+             pair_policy="one", caps=None, cluster="btc_beta", would_block=None, planned=None,
+             execution_plan=None):
     side = evaluation["side"]
     risk = abs(evaluation["entry"] - evaluation["SL"]) * evaluation["size"] * q
     notional = evaluation["entry"] * evaluation["size"] * q
     key, pid = ev["idempotency_key"], str(uuid.uuid4())
     candidate = Exposure(ev["symbol"], side, risk, notional)
+    staged = bool(execution_plan and execution_plan.get("stage") == "staging")
+    initial_status = "staging" if staged else "pending"
 
     def read(conn):
         rows = conn.execute(select(POS.c.symbol, POS.c.side, POS.c.risk, POS.c.notional)
@@ -303,9 +342,10 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
         try:
             conn.execute(insert(POS).values(
                 id=pid, venue=ev["venue"], account=ev["account"], symbol=ev["symbol"], strategy=ev["strategy"],
-                side=side, status="pending", size=evaluation["size"], entry=evaluation["entry"],
+                side=side, status=initial_status, size=evaluation["size"], entry=evaluation["entry"],
                 stop=evaluation["SL"], target=evaluation["TP"], risk=risk, notional=notional,
-                stop_on_broker=False, order_id=key, trace_id=ev["id"], epoch_id=ev.get("epoch_id")))
+                stop_on_broker=False, order_id=key, trace_id=ev["id"], epoch_id=ev.get("epoch_id"),
+                execution_plan=execution_plan))
         except IntegrityError:
             raise AdmissionRejected("plugin already holds this pair")
         conn.execute(update(EV).where(EV.c.id == ev["id"]).values(position_id=pid))
@@ -317,7 +357,11 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
         notional_limit=caps.gross_max, pair_limit=caps.risk_per_pair)
     admit(db.engine, ev["account"], candidate, read, write, allow_same_pair=pair_policy == "per_plugin",
           cluster=cluster, **limits)
+    if staged:
+        _done(ev["id"], "staging")
+        return {"status": "staging", "position_id": pid}
     return _submit({**ev, "position_id": pid}, broker, now)
+
 
 def _submit(ev, broker, now):
     """Reconcile by idempotency key BEFORE submitting; unknown broker state keeps the reservation."""
@@ -326,22 +370,51 @@ def _submit(ev, broker, now):
     if pos["status"] != "pending":
         _done(ev["id"], pos["status"])
         return {"status": pos["status"]}
+    plan = dict(pos["execution_plan"]) if isinstance(pos.get("execution_plan"), dict) else None
     try:
         found = broker.find_order(pos["order_id"])
         if found is None:
-            if now >= ev["candle_close"] + ev["timeframe"]:  # signal window over: do not enter late
+            max_close = ev["candle_close"] + ev["timeframe"]
+            if plan and plan.get("expires_at"):
+                max_close = max(max_close, int(plan["expires_at"]) + 3600)
+            if now >= max_close:  # signal window over: do not enter late
                 return _cancel(ev, pos, "signal window expired")
             with db.Session.begin() as s:
                 s.execute(update(EV).where(EV.c.id == ev["id"]).values(phase="submitting"))
-            found = broker.submit(pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"], pos["target"])
+            if plan and plan.get("partial_enabled") and hasattr(broker, "submit_dynamic"):
+                found = broker.submit_dynamic(
+                    pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"],
+                    plan.get("tp1"), plan.get("tp2"), split=True,
+                )
+            else:
+                found = broker.submit(pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"], pos["target"])
     except Exception as exc:  # unknown outcome: keep reservation, retry after lease expiry
         return {"status": "retry", "reason": type(exc).__name__}
     if found.get("status") == "rejected":
         return _cancel(ev, pos, "broker rejected")
+    values = dict(
+        status="open",
+        broker_order_id=found.get("broker_order_id"),
+        stop_on_broker=bool(found.get("stop_attached")),
+        opened_at=now,
+    )
+    if plan is not None:
+        plan["stage"] = "open"
+        if found.get("fill_price") is not None:
+            fill_px = float(found["fill_price"])
+            plan["fill_entry"] = fill_px
+            old_dist = abs(float(pos["entry"]) - float(pos["stop"]))
+            new_dist = abs(fill_px - float(pos["stop"]))
+            if old_dist > 0 and new_dist > 0:
+                values["risk"] = float(pos["risk"]) * (new_dist / old_dist)
+            values["entry"] = fill_px
+        if "split_legs" in found:
+            plan["split_legs"] = bool(found["split_legs"])
+        if "single_leg_fallback" in found:
+            plan["single_leg_fallback"] = bool(found["single_leg_fallback"])
+        values["execution_plan"] = plan
     with _locked(pos["account"]) as conn:
-        conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending")
-                     .values(status="open", broker_order_id=found.get("broker_order_id"),
-                             stop_on_broker=bool(found.get("stop_attached")), opened_at=now))
+        conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(**values))
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
 
@@ -399,12 +472,161 @@ def on_quote(*, account, symbol, bid, ask, quote_at, broker, now=None, max_age=3
             out.append(close_position(p["id"], hit, broker, now))
     return out
 
+def _cancel_staging(account, position_id, now, reason):
+    with _locked(account) as conn:
+        pos = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().first()
+        if not pos or pos["status"] != "staging":
+            return False
+        plan = dict(pos.get("execution_plan") or {})
+        plan["stage"] = "cancelled"
+        plan["cancel_reason"] = reason
+        conn.execute(
+            update(POS)
+            .where(POS.c.id == position_id, POS.c.status == "staging")
+            .values(status="cancelled", closed_at=now, execution_plan=plan)
+        )
+    return True
+
+
+def _apply_trailing_stop(pos, new_stop, broker):
+    next_stop = float(new_stop)
+    if (pos["side"] == "long" and next_stop <= float(pos["stop"]) + 1e-9) or (
+        pos["side"] == "short" and next_stop >= float(pos["stop"]) - 1e-9
+    ):
+        return False
+    if hasattr(broker, "update_stop"):
+        try:
+            res = broker.update_stop(pos["order_id"], pos["symbol"], pos["side"], next_stop)
+            if isinstance(res, dict) and res.get("updated") is False and res.get("reason") == "crosses_market":
+                return False
+        except Exception:
+            return False
+    with _locked(pos["account"]) as conn:
+        cur = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().first()
+        if not cur or cur["status"] != "open":
+            return False
+        if (cur["side"] == "long" and next_stop <= float(cur["stop"]) + 1e-9) or (
+            cur["side"] == "short" and next_stop >= float(cur["stop"]) - 1e-9
+        ):
+            return False
+        plan = dict(cur.get("execution_plan") or {})
+        plan["current_stop"] = next_stop
+        plan["trail_activated"] = True
+        conn.execute(
+            update(POS)
+            .where(POS.c.id == pos["id"], POS.c.status == "open")
+            .values(stop=next_stop, execution_plan=plan)
+        )
+    return True
+
+
+def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, now=None, cost_to_risk=None):
+    """Advance M15/H1 staged entries and quote-driven TP1 partial exits with immediate stop ratcheting."""
+    now = _now(now)
+    with db.Session() as s:
+        rows = s.execute(
+            select(POS).where(
+                POS.c.account == account,
+                POS.c.symbol == symbol,
+                POS.c.status.in_(("staging", "open")),
+                POS.c.execution_plan.is_not(None),
+            )
+        ).mappings().all()
+    out = []
+    for pos in rows:
+        plan = dict(pos.get("execution_plan") or {})
+        if not plan:
+            continue
+        if pos["status"] == "staging":
+            dec = evaluate_staged_entry(plan, pos["side"], sub_candles, now, cost_to_risk=cost_to_risk)
+            if dec["action"] == "wait":
+                if dec["bars_waited"] != plan.get("bars_waited"):
+                    plan["bars_waited"] = dec["bars_waited"]
+                    with _locked(account) as conn:
+                        conn.execute(
+                            update(POS)
+                            .where(POS.c.id == pos["id"], POS.c.status == "staging")
+                            .values(execution_plan=plan)
+                        )
+                out.append({"status": "staging", "reason": dec["reason"], "bars_waited": dec["bars_waited"]})
+            elif dec["action"] == "cancel":
+                _cancel_staging(account, pos["id"], now, dec["reason"])
+                out.append({"status": "cancelled", "reason": dec["reason"]})
+            elif dec["action"] == "enter":
+                try:
+                    with _locked(account) as conn:
+                        with OrmSession(bind=conn) as s:
+                            require_entries_allowed(s, entry_environment(pos["venue"]))
+                        plan["stage"] = "pending"
+                        plan["fill_reason"] = dec["reason"]
+                        plan["fill_entry"] = dec["ref_price"]
+                        plan["bars_waited"] = dec["bars_waited"]
+                        conn.execute(
+                            update(POS)
+                            .where(POS.c.id == pos["id"], POS.c.status == "staging")
+                            .values(status="pending", entry=dec["ref_price"], execution_plan=plan)
+                        )
+                except Exception as exc:
+                    _cancel_staging(account, pos["id"], now, f"blocked_during_staging:{exc}")
+                    out.append({"status": "cancelled", "reason": str(exc)})
+                    continue
+                ev_stub = {
+                    "id": pos["trace_id"] or pos["id"],
+                    "position_id": pos["id"],
+                    "candle_close": int(plan.get("signal_close") or now),
+                    "timeframe": int(plan.get("entry_timeframe") or 14400) * max(1, int(plan.get("max_wait_bars") or 6)),
+                }
+                out.append(_submit(ev_stub, broker, now))
+        elif pos["status"] == "open":
+            if (
+                plan.get("partial_enabled")
+                and not plan.get("tp1_done")
+                and not plan.get("split_legs")
+                and not plan.get("single_leg_fallback")
+                and plan.get("tp1") is not None
+                and quote is not None
+                and quote_at is not None
+                and now - quote_at <= 30
+            ):
+                px = float(quote["bid"]) if pos["side"] == "long" else float(quote["ask"])
+                hit = px >= float(plan["tp1"]) if pos["side"] == "long" else px <= float(plan["tp1"])
+                if hit and hasattr(broker, "partial_close"):
+                    p_res = broker.partial_close(pos["order_id"], symbol, pos["side"], plan.get("partial_fraction", 0.5))
+                    if p_res.get("status") == "single_leg_fallback":
+                        plan["single_leg_fallback"] = True
+                        with _locked(account) as conn:
+                            conn.execute(
+                                update(POS).where(POS.c.id == pos["id"], POS.c.status == "open").values(execution_plan=plan)
+                            )
+                    elif p_res.get("status") == "partial_closed":
+                        direction = 1 if pos["side"] == "long" else -1
+                        risk_dist = float(plan.get("risk_dist") or abs(float(pos["entry"]) - float(pos["stop"])))
+                        be_stop = float(pos["entry"]) + direction * 0.10 * risk_dist
+                        plan["tp1_done"] = True
+                        plan["partial_realized_net"] = p_res.get("realized_net")
+                        with _locked(account) as conn:
+                            conn.execute(
+                                update(POS)
+                                .where(POS.c.id == pos["id"], POS.c.status == "open")
+                                .values(size=float(p_res["remaining_size"]), execution_plan=plan)
+                            )
+                        pos_copy = {**pos, "execution_plan": plan}
+                        _apply_trailing_stop(pos_copy, be_stop, broker)
+                        out.append({"status": "partial_closed", "position_id": pos["id"], "realized_net": p_res.get("realized_net")})
+    return out
+
+
 def recover(account, broker, now=None):
-    """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings."""
+    """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings/stagings."""
     now = _now(now)
     with db.Session() as s:
         rows = s.execute(select(POS).where(POS.c.account == account, POS.c.status.in_(ACTIVE))).mappings().all()
     for p in rows:
+        if p["status"] == "staging":
+            exp = int((p.get("execution_plan") or {}).get("expires_at") or now)
+            if now >= exp + 3600:
+                _cancel_staging(account, p["id"], now, "staging expired on recover")
+            continue
         if p["status"] == "closing":
             close_position(p["id"], "retry", broker, now)
             continue

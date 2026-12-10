@@ -104,8 +104,8 @@ export function EmbeddedBotBrain({
 
       {expanded && (
         <div className="mt-3.5 flex flex-col gap-3.5">
-          {/* 5-step pipeline */}
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5">
+          {/* 6-step dynamic execution pipeline */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
             <div
               className={`rounded-lg border p-2.5 ${
                 isStep1Ok
@@ -124,37 +124,69 @@ export function EmbeddedBotBrain({
 
             <div
               className={`rounded-lg border p-2.5 ${
-                isStep2Ok
+                isStep2Ok && !(evaluation.wouldBlock && evaluation.wouldBlock.length > 0)
                   ? 'border-bull-border bg-bull-bg/45'
-                  : 'border-bear-border bg-bear-bg/45'
+                  : evaluation.wouldBlock && evaluation.wouldBlock.length > 0
+                    ? 'border-warn-border bg-warn-bg/45'
+                    : 'border-bear-border bg-bear-bg/45'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                <span>2. evaluate()</span>
-                <span className="font-mono text-[11px]">Pure fn</span>
+                <span>2. Cảm biến &amp; Vật lý</span>
+                <span className="font-mono text-[11px]">
+                  {evaluation.wouldBlock?.length ? `${evaluation.wouldBlock.length} cảnh báo` : 'OK'}
+                </span>
               </div>
               <div className="mt-1 text-[11px] text-text-muted">
-                4 chiến thuật độc lập
+                {evaluation.wouldBlock?.length ? evaluation.wouldBlock.join(', ') : `${evaluation.checklist.length} check`}
               </div>
             </div>
 
             <div
               className={`rounded-lg border p-2.5 ${
-                isStep3Ready
-                  ? 'border-bull-border bg-bull-bg/45'
-                  : evaluation.state === 'no_signal'
-                    ? 'border-border-base bg-surface-2'
-                    : 'border-bear-border bg-bear-bg/45'
+                String(evaluation.blockedReason ?? '').startsWith('room_to_run:')
+                  ? 'border-bear-border bg-bear-bg/45'
+                  : isStep3Ready || evaluation.execution
+                    ? 'border-bull-border bg-bull-bg/45'
+                    : 'border-border-base bg-surface-2'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                <span>3. Checklist</span>
-                <span className="font-mono text-[11px]">
-                  {evaluation.checklist.length} khối
+                <span>3. Cản H4/D1</span>
+                <span className="font-mono text-[11px] tabular-nums">
+                  {evaluation.execution?.room_to_run_r != null
+                    ? `${evaluation.execution.room_to_run_r.toFixed(2)}R`
+                    : 'Trống'}
                 </span>
               </div>
               <div className="mt-1 font-mono text-[11px] text-text-muted">
-                {evaluation.state}
+                {String(evaluation.blockedReason ?? '').startsWith('room_to_run:')
+                  ? 'CHẶN (< 1.2R)'
+                  : evaluation.execution?.tp_source === 'structure'
+                    ? 'TP trước cản'
+                    : evaluation.execution?.tp_source ?? evaluation.state}
+              </div>
+            </div>
+
+            <div
+              className={`rounded-lg border p-2.5 ${
+                evaluation.execution?.position_status === 'staging'
+                  ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)]'
+                  : evaluation.execution?.fill_entry != null
+                    ? 'border-bull-border bg-bull-bg/45'
+                    : 'border-border-base bg-surface-2'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
+                <span>4. Staging M15/H1</span>
+                <span className="font-mono text-[11px] tabular-nums">
+                  {evaluation.execution
+                    ? `${evaluation.execution.bars_waited ?? 0}/${evaluation.execution.max_wait_bars ?? 6}`
+                    : '—'}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-text-muted">
+                {evaluation.execution?.fill_reason ?? (evaluation.execution?.position_status === 'staging' ? 'Đang canh giá hồi' : 'Chờ READY')}
               </div>
             </div>
 
@@ -166,27 +198,31 @@ export function EmbeddedBotBrain({
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                <span>4. Risk Gate</span>
+                <span>5. SL/TP Động</span>
                 <span className="font-mono text-[11px] tabular-nums">
-                  {overview.riskUsedPct !== null
-                    ? `${overview.riskUsedPct.toFixed(1)}% / ${overview.riskCapPct.toFixed(1)}%`
-                    : `— / ${overview.riskCapPct.toFixed(1)}%`}
+                  {evaluation.execution?.trail_activated
+                    ? 'Trail H4'
+                    : evaluation.execution?.tp1_done
+                      ? 'Đã chốt 50%'
+                      : evaluation.execution?.single_leg_fallback
+                        ? '1 chân'
+                        : 'Cơ bản'}
                 </span>
               </div>
               <div className="mt-1 text-[11px] text-text-muted">
-                {overview.orderRiskPct}%/lệnh · trần {overview.riskCapPct}%
+                Risk {overview.orderRiskPct}% · Trần {overview.riskCapPct}%
               </div>
             </div>
 
             <div
               className={`rounded-lg border p-2.5 ${
-                isStep3Ready
+                isStep3Ready || evaluation.execution?.position_status === 'open' || evaluation.execution?.position_status === 'staging'
                   ? 'border-bull-border bg-bull-bg/45'
                   : 'border-border-base bg-surface-2'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                <span>5. {pair.envLabel}</span>
+                <span>6. {pair.envLabel}</span>
                 <span className="font-mono text-[11px]">
                   {pair.env === 'shadow'
                     ? 'Chỉ Trace'
@@ -391,10 +427,17 @@ export function EmbeddedBotBrain({
                 </table>
               </div>
 
-              {/* Brain Sensors & Physical Guard Nấc 1 */}
+              {/* Brain Sensors & Physical Guard Nấc 1 + Baseline 2R comparison */}
               {((evaluation.features && Object.keys(evaluation.features).length > 0) ||
-                (evaluation.wouldBlock && evaluation.wouldBlock.length > 0)) && (
+                (evaluation.wouldBlock && evaluation.wouldBlock.length > 0) ||
+                evaluation.baseline2rOutcome) && (
                 <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border-base bg-surface-2/50 p-2.5 text-[11px] font-mono">
+                  {evaluation.baseline2rOutcome && (
+                    <span className="rounded border border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-2 py-0.5 font-semibold text-[var(--env-shadow-fg)]">
+                      Baseline 2R (shadow): {evaluation.baseline2rOutcome.r_multiple >= 0 ? '+' : ''}
+                      {evaluation.baseline2rOutcome.r_multiple.toFixed(2)}R ({evaluation.baseline2rOutcome.reason})
+                    </span>
+                  )}
                   {evaluation.features?.atr_regime && (
                     <span className="rounded border border-border-base bg-surface-1 px-2 py-0.5 text-text-secondary">
                       Regime: <strong className="text-text-primary">{String(evaluation.features.atr_regime)}</strong>

@@ -1,11 +1,11 @@
-"""Thin runner Broker adapters (find_order/submit/close, idempotent by key).
+"""Runner Broker adapters (find_order/submit/close + submit_dynamic/partial_close/update_stop, idempotent by key).
 
 MexcPaperBroker: Futures MEXC paper wallet. ExnessDemoBroker: Exness via ExnessDemoClient (demo client only;
 mutation still needs the EXNESS_* env flags). Neither adds or removes any Live guard.
 """
 
+import time
 import uuid
-from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 
 from sqlalchemy import select
@@ -58,11 +58,106 @@ class MexcPaperBroker:
             )
             tid = trade.id
             s.add(PaperCommand(id=_cmd_id(key), payload=payload, result={"trade_id": tid}))
-        return {"status": "accepted", "broker_order_id": str(tid), "stop_attached": True}
+        return {"status": "accepted", "broker_order_id": str(tid), "stop_attached": True, "fill_price": price}
+
+    def partial_close(self, key, symbol, side, fraction=0.5):
+        """Close a fraction of the open MEXC paper trade idempotently without changing remaining entry_fee/funding."""
+        from . import paper
+        from .futures_symbols import symbol_scope
+
+        cmd_key = _cmd_id(key, "tp1")
+        with symbol_scope(symbol), Session.begin() as s:
+            existing = s.get(PaperCommand, cmd_key)
+            if existing is not None:
+                return dict(existing.result)
+            wallet = paper.lock_wallet(s)
+            open_cmd = s.get(PaperCommand, _cmd_id(key))
+            if open_cmd is None:
+                return {"status": "not_found"}
+            trade = s.get(PaperTrade, open_cmd.result["trade_id"])
+            if trade is None or trade.exit_time is not None:
+                return {"status": "already_closed"}
+
+            info = wallet.contract or {}
+            c_size = float(info.get("contractSize") or 1.0)
+            vol_unit = int(info.get("volUnit") or 1)
+            min_vol = int(info.get("minVol") or 1)
+            if trade.contracts and c_size > 0:
+                cut_contracts = int(trade.contracts * fraction) // vol_unit * vol_unit
+                if cut_contracts < min_vol or (trade.contracts - cut_contracts) < min_vol:
+                    return {
+                        "status": "single_leg_fallback",
+                        "closed_size": 0.0,
+                        "remaining_size": float(trade.quantity),
+                    }
+                cut_qty = round(cut_contracts * c_size, 8)
+                rem_contracts = trade.contracts - cut_contracts
+                rem_qty = round(rem_contracts * c_size, 8)
+            else:
+                cut_qty = round(float(trade.quantity) * fraction, 8)
+                rem_qty = round(float(trade.quantity) - cut_qty, 8)
+                rem_contracts = trade.contracts
+                if cut_qty <= 0 or rem_qty <= 0:
+                    return {
+                        "status": "single_leg_fallback",
+                        "closed_size": 0.0,
+                        "remaining_size": float(trade.quantity),
+                    }
+
+            paper.fresh_quote(wallet)
+            price = paper.execution_price(wallet, side, opening=False)
+            fee = round(price * cut_qty * wallet.fee_bps / 10000, 8)
+            dir_sign = 1 if side == "long" else -1
+            gross = dir_sign * cut_qty * (price - trade.entry)
+            realized_leg = round(gross - fee, 8)
+            cash = paper.master(s)
+            cash.balance = round(cash.balance + realized_leg, 8)
+
+            mon = dict(trade.monitoring or {})
+            mon["realized_net"] = round(float(mon.get("realized_net", 0.0)) + realized_leg, 8)
+            mon["tp1_done"] = True
+            trade.monitoring = mon
+            trade.quantity = rem_qty
+            trade.contracts = rem_contracts
+            res = {
+                "status": "partial_closed",
+                "closed_size": cut_qty,
+                "remaining_size": rem_qty,
+                "realized_net": realized_leg,
+                "exit_price": price,
+            }
+            s.add(PaperCommand(id=cmd_key, payload={"key": key, "fraction": fraction}, result=res))
+            return res
+
+    def update_stop(self, key, symbol, side, new_stop):
+        """Strictly tighten protective SL on the open MEXC paper trade."""
+        from . import notifications, paper
+        from .futures_symbols import symbol_scope
+
+        with symbol_scope(symbol), Session.begin() as s:
+            wallet = paper.lock_wallet(s)
+            open_cmd = s.get(PaperCommand, _cmd_id(key))
+            if open_cmd is None:
+                return {"updated": False, "reason": "not_found"}
+            trade = s.get(PaperTrade, open_cmd.result["trade_id"])
+            if trade is None or trade.exit_time is not None:
+                return {"updated": False, "reason": "already_closed"}
+            next_stop = float(new_stop)
+            old_stop = float(trade.stop)
+            if (side == "long" and next_stop <= old_stop + 1e-9) or (
+                side == "short" and next_stop >= old_stop - 1e-9
+            ):
+                return {"updated": False, "reason": "not_tightened", "stop": old_stop}
+            q = wallet.quote or {}
+            mkt = q.get("bid1") if side == "long" else q.get("ask1")
+            if isinstance(mkt, (int, float)) and mkt > 0:
+                if (side == "long" and next_stop >= mkt) or (side == "short" and next_stop <= mkt):
+                    return {"updated": False, "reason": "crosses_market", "stop": old_stop}
+            trade.stop = next_stop
+            notifications.notify_stop_update(s, trade, old_stop, next_stop, int(self.now or time.time()))
+            return {"updated": True, "stop": next_stop}
 
     def close(self, key, symbol, side, size):
-        import time as _t
-
         from . import paper
         from .futures_symbols import symbol_scope
 
@@ -71,12 +166,8 @@ class MexcPaperBroker:
             wallet = paper.lock_wallet(s)
             trade = s.get(PaperTrade, s.get(PaperCommand, _cmd_id(order_key)).result["trade_id"])
             if trade.exit_time is None:
-                paper.close_position(s, wallet, trade, "runner", int(self.now or _t.time()))
+                paper.close_position(s, wallet, trade, "runner", int(self.now or time.time()))
             return {"net_pnl": trade.net_pnl, "source": "mexc_paper"}
-
-
-def _ts(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
 def _deal_amount(raw):
@@ -109,12 +200,19 @@ class ExnessDemoBroker:
         """client: ExnessDemoClient; quote_source(): fresh quote dict; history(api, kind, start, end): iterator."""
         self.client, self.quote_source, self.history = client, quote_source, history
 
-    def _position_id(self, key, start, end):
+    def _position_id_by_comment(self, comment, start, end):
         for item in self.history(self.client.api, "orders", start, end):
             o = item["order"]
-            if o.get("comment") == key[:32] and o.get("state") == "filled" and o.get("position_id"):
+            if o.get("comment") == comment and o.get("state") == "filled" and o.get("position_id"):
                 return str(o["position_id"])
         return None
+
+    def _position_id(self, key, start, end):
+        return self._position_id_by_comment(key[:32], start, end)
+
+    @staticmethod
+    def _tp1_comment(key: str) -> str:
+        return f"{key[:28]}:tp1"
 
     def _position_deals(self, pid, start, end):
         account = getattr(self.client.api, "account_id", "")
@@ -137,14 +235,13 @@ class ExnessDemoBroker:
         return remote or cached
 
     def find_order(self, key, since=None):
-        import time as _t
-
-        now = int(_t.time())
+        now = int(time.time())
         with Session() as s:
             pos = s.scalar(select(RunnerPosition).where(RunnerPosition.order_id == key).limit(1))
         base_since = int(since or (pos.opened_at if pos and pos.opened_at else None) or now)
         search_start = max(1, base_since - 86400)
         search_end = max(now + 60, base_since + 14 * 86400)
+        is_split = bool(pos and isinstance(pos.execution_plan, dict) and pos.execution_plan.get("split_legs"))
 
         pid = None
         if pos and pos.broker_order_id and not str(pos.broker_order_id).startswith("pending:"):
@@ -154,11 +251,24 @@ class ExnessDemoBroker:
         if pid is None:
             return None
 
+        tp1_pid = self._position_id_by_comment(self._tp1_comment(key), search_start, search_end) if is_split else None
+
         snap = self.client.snapshot()
+        open_pids = {str(p.get("position_id")) for p in snap["positions"]}
         out = {"broker_order_id": pid, "stop_attached": True}
-        if pid not in {str(p.get("position_id")) for p in snap["positions"]}:
-            deals = self._position_deals(pid, search_start, max(now + 60, search_start + 86400))
-            out.update(closed=True, net_pnl=_net_pnl_from_deals(deals))
+        if tp1_pid:
+            out["tp1_broker_order_id"] = tp1_pid
+        still_open = (pid in open_pids) or (tp1_pid is not None and tp1_pid in open_pids)
+        if not still_open:
+            deals_main = self._position_deals(pid, search_start, max(now + 60, search_start + 86400))
+            pnl_main = _net_pnl_from_deals(deals_main)
+            if tp1_pid:
+                deals_tp1 = self._position_deals(tp1_pid, search_start, max(now + 60, search_start + 86400))
+                pnl_tp1 = _net_pnl_from_deals(deals_tp1)
+                net = (pnl_main + pnl_tp1) if (pnl_main is not None and pnl_tp1 is not None) else None
+            else:
+                net = pnl_main
+            out.update(closed=True, net_pnl=net)
         return out
 
     def submit(self, key, symbol, side, size, stop, target):
@@ -180,12 +290,112 @@ class ExnessDemoBroker:
         self.client.mutate("POST", key, body, quote_source=self.quote_source, build=lambda _q: body)
         return {"status": "accepted", "broker_order_id": f"pending:{key[:32]}", "stop_attached": True}
 
+    def submit_dynamic(self, key, symbol, side, size, stop, tp1, tp2, split=False):
+        """Submit 2 split legs when volume >= 2 * volume_min; automatically falls back to 1 leg at min lot."""
+        cond = self.client.prepare(symbol, require_flat=False)
+        step, vmin = Decimal(str(cond["volume_step"])), Decimal(str(cond["volume_min"]))
+        lots = (Decimal(str(size)) / Decimal(str(cond["contract_size"])) / step).to_integral_value(ROUND_DOWN) * step
+        if lots < vmin or lots > Decimal(str(cond["volume_max"])):
+            return {"status": "rejected"}
+        if not (split and tp1 is not None and lots >= vmin * 2):
+            res = self.submit(key, symbol, side, size, stop, tp2)
+            return {**res, "split_legs": False, "single_leg_fallback": bool(split and lots < vmin * 2)}
+
+        leg1 = ((lots / Decimal(2)) / step).to_integral_value(ROUND_DOWN) * step
+        leg2 = lots - leg1
+        if leg1 < vmin or leg2 < vmin:
+            res = self.submit(key, symbol, side, size, stop, tp2)
+            return {**res, "split_legs": False, "single_leg_fallback": True}
+
+        tick = Decimal(1).scaleb(-cond["point_digits"])
+        ex_side = "buy" if side == "long" else "sell"
+        fmt_sl = format(Decimal(str(stop)).quantize(tick), "f")
+
+        body1 = {
+            "instrument": symbol,
+            "side": ex_side,
+            "volume": format(leg1, "f"),
+            "stop_loss_price": fmt_sl,
+            "take_profit_price": format(Decimal(str(tp1)).quantize(tick), "f"),
+            "comment": self._tp1_comment(key),
+        }
+        body2 = {
+            "instrument": symbol,
+            "side": ex_side,
+            "volume": format(leg2, "f"),
+            "stop_loss_price": fmt_sl,
+            "comment": key[:32],
+        }
+        if tp2 is not None:
+            body2["take_profit_price"] = format(Decimal(str(tp2)).quantize(tick), "f")
+
+        self.client.mutate("POST", f"{key}:tp1", body1, quote_source=self.quote_source, build=lambda _q: body1)
+        self.client.mutate("POST", key, body2, quote_source=self.quote_source, build=lambda _q: body2)
+        return {
+            "status": "accepted",
+            "broker_order_id": f"pending:{key[:32]}",
+            "stop_attached": True,
+            "split_legs": True,
+            "single_leg_fallback": False,
+        }
+
+    def update_stop(self, key, symbol, side, new_stop):
+        """Strictly tighten protective SL on Exness open SL/TP order(s) via signed PATCH."""
+        cond = self.client.prepare(symbol, require_flat=False)
+        tick = Decimal(1).scaleb(-cond["point_digits"])
+        fmt_stop = format(Decimal(str(new_stop)).quantize(tick), "f")
+        found = self.find_order(key)
+        if found is None or found.get("closed"):
+            return {"updated": False, "reason": "not_open"}
+
+        pids = [str(found["broker_order_id"])]
+        if found.get("tp1_broker_order_id"):
+            pids.append(str(found["tp1_broker_order_id"]))
+
+        snap = self.client.snapshot()
+        open_pids = {str(p.get("position_id")) for p in snap["positions"]}
+        updated_cnt = 0
+        for pid in pids:
+            if pid not in open_pids:
+                continue
+            sltp = next(
+                (
+                    row
+                    for row in snap["orders"]
+                    if str(row.get("position_id")) == pid and row.get("order_type") == "sltp"
+                ),
+                None,
+            )
+            if sltp is None or sltp.get("stop_loss_price") is None:
+                continue
+            old_sl = float(sltp["stop_loss_price"])
+            target_sl = float(fmt_stop)
+            if (side == "long" and target_sl <= old_sl + 1e-9) or (
+                side == "short" and target_sl >= old_sl - 1e-9
+            ):
+                continue
+            self.client.mutate(
+                "PATCH",
+                f"{key}:{pid}:sl:{fmt_stop}",
+                body={"stop_loss_price": fmt_stop},
+                order_id=str(sltp["order_id"]),
+                quote_source=self.quote_source,
+            )
+            updated_cnt += 1
+        return {"updated": updated_cnt > 0, "stop": float(fmt_stop), "legs_updated": updated_cnt}
+
     def close(self, key, symbol, side, size):
         order_key = key.removesuffix(":close")
         found = self.find_order(order_key)
         if found is None:
             raise RuntimeError("position not found; reconcile before close")
         if not found.get("closed"):
-            self.client.mutate("DELETE", key, position_id=found["broker_order_id"], quote_source=self.quote_source)
+            snap = self.client.snapshot()
+            open_pids = {str(p.get("position_id")) for p in snap["positions"]}
+            if str(found["broker_order_id"]) in open_pids:
+                self.client.mutate("DELETE", key, position_id=found["broker_order_id"], quote_source=self.quote_source)
+            tp1_pid = found.get("tp1_broker_order_id")
+            if tp1_pid and str(tp1_pid) in open_pids:
+                self.client.mutate("DELETE", f"{key}:tp1", position_id=str(tp1_pid), quote_source=self.quote_source)
             found = self.find_order(order_key) or found
         return {"net_pnl": found.get("net_pnl"), "source": "exness_demo"}

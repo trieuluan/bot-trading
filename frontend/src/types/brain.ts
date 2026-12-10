@@ -42,6 +42,60 @@ export interface StrategyMeta {
   exitRuleLabel: string;
 }
 
+export interface ExecutionPlanView {
+  strategy?: string;
+  stage?: string;
+  position_status?: string;
+  blocked_reason?: string | null;
+  entry_timeframe?: number;
+  max_wait_bars?: number;
+  bars_waited?: number;
+  signal_entry?: number | null;
+  fill_entry?: number | null;
+  fill_reason?: string | null;
+  initial_stop?: number | null;
+  current_stop?: number | null;
+  risk_dist?: number | null;
+  tp1?: number | null;
+  tp2?: number | null;
+  tp_source?: string | null;
+  partial_enabled?: boolean;
+  tp1_done?: boolean;
+  split_legs?: boolean;
+  single_leg_fallback?: boolean;
+  trail_enabled?: boolean;
+  trail_activated?: boolean;
+  nearest_obstacle?: number | null;
+  room_to_run_r?: number | null;
+}
+
+export interface Baseline2ROutcome {
+  r_multiple: number;
+  exit_price: number;
+  reason: string;
+  resolved_at: number;
+}
+
+export interface ExecutionPolicySummary {
+  enabled: boolean;
+  entry_timeframe: number;
+  max_wait_bars: number;
+  room_to_run_min_r: number | null;
+  structure_tp_enabled: boolean;
+  partial_tp_enabled: boolean;
+  partial_tp_r: number;
+  trail_enabled: boolean;
+  trail_activate_r: number;
+  trail_swing_only: boolean;
+}
+
+export interface Baseline2RComparison {
+  samples: number;
+  dynamic_mean_r: number | null;
+  baseline_mean_r: number | null;
+  delta_r: number | null;
+}
+
 export interface ChecklistBlock {
   id: string;
   passed: boolean | null;
@@ -82,6 +136,8 @@ export interface StrategyEvaluation {
   blockedReason: string | null;
   wouldBlock?: string[];
   features?: BrainSensorSnapshot;
+  execution?: ExecutionPlanView | null;
+  baseline2rOutcome?: Baseline2ROutcome | null;
 }
 
 export interface PairBrainOverview {
@@ -93,6 +149,7 @@ export interface PairBrainOverview {
   primaryStrategyId: StrategyId;
   primaryTimeframe: BrainTimeframe;
   evalState: EvalState;
+  executionBadge?: string | null;
   signalLabel: string;
   summaryText: string;
   riskUsedPct: number | null;

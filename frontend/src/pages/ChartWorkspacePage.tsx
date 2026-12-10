@@ -75,6 +75,7 @@ export function ChartWorkspacePage({
   const [overlays, setOverlays] = useState<ChartOverlayToggles>({
     entryZone: true,
     slTp: true,
+    structureLevel: true,
     ema50200: true,
     botSignals: true,
   });
@@ -304,7 +305,8 @@ export function ChartWorkspacePage({
             {(
               [
                 { key: 'entryZone', label: 'Vùng vào lệnh' },
-                { key: 'slTp', label: 'SL (2 ATR) / TP' },
+                { key: 'slTp', label: 'SL / TP1 / TP2' },
+                { key: 'structureLevel', label: 'Cản H4/D1' },
                 { key: 'ema50200', label: 'EMA50/200' },
                 { key: 'botSignals', label: 'Tín hiệu Bot' },
               ] as { key: keyof ChartOverlayToggles; label: string }[]
@@ -415,12 +417,58 @@ export function ChartWorkspacePage({
             </div>
           </div>
         ) : (
-          <WorkspaceChartCanvas
-            pair={pair}
-            candles={candles}
-            evaluation={activeEvaluation}
-            overlays={overlays}
-          />
+          <>
+            <WorkspaceChartCanvas
+              pair={pair}
+              candles={candles}
+              evaluation={activeEvaluation}
+              overlays={overlays}
+            />
+            {activeEvaluation.execution && (
+              <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                <div className="rounded-lg border border-border-subtle bg-surface-2/60 p-2.5">
+                  <div className="text-[11px] text-text-muted">Vào lệnh M15/H1</div>
+                  <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
+                    {activeEvaluation.execution.fill_entry != null
+                      ? `${formatPairPrice(activeEvaluation.execution.fill_entry, pair.decimals)} (${activeEvaluation.execution.fill_reason ?? 'filled'})`
+                      : activeEvaluation.execution.position_status === 'staging'
+                        ? `Canh nến ${activeEvaluation.execution.bars_waited ?? 0}/${activeEvaluation.execution.max_wait_bars ?? 6}`
+                        : formatPairPrice(activeEvaluation.entry, pair.decimals)}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border-subtle bg-surface-2/60 p-2.5">
+                  <div className="text-[11px] text-text-muted">SL H4 / Trailing</div>
+                  <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
+                    {formatPairPrice(activeEvaluation.stop, pair.decimals)}{' '}
+                    <span className="text-[11px] text-text-muted">
+                      {activeEvaluation.execution.trail_activated ? '(Đã dời Swing H4)' : '(Gốc 2 ATR)'}
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border-subtle bg-surface-2/60 p-2.5">
+                  <div className="text-[11px] text-text-muted">Chốt TP1 / TP2</div>
+                  <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
+                    {activeEvaluation.execution.tp1 != null
+                      ? `50% @ ${formatPairPrice(activeEvaluation.execution.tp1, pair.decimals)} · `
+                      : activeEvaluation.execution.single_leg_fallback
+                        ? '1 chân (min lot) · '
+                        : ''}
+                    {activeEvaluation.target != null
+                      ? `${formatPairPrice(activeEvaluation.target, pair.decimals)} (${activeEvaluation.execution.tp_source ?? '2R'})`
+                      : 'Kênh 10 H4 (null)'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border-subtle bg-surface-2/60 p-2.5">
+                  <div className="text-[11px] text-text-muted">Cản H4/D1 &amp; Room-to-Run</div>
+                  <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
+                    {activeEvaluation.execution.nearest_obstacle != null
+                      ? `${formatPairPrice(activeEvaluation.execution.nearest_obstacle, pair.decimals)} (${activeEvaluation.execution.room_to_run_r?.toFixed(2) ?? '—'}R)`
+                      : 'Trống cản'}
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
 

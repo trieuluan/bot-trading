@@ -17,7 +17,7 @@ import {
 import { UNIFIED_PAIRS, type EnvFilter, type UnifiedPair } from '../lib/shell-config';
 import type { PairBrainOverview } from '../types/brain';
 
-type BrainFilterTab = 'all' | 'ready' | 'futures' | 'forex';
+type BrainFilterTab = 'all' | 'ready' | 'dynamic' | 'futures' | 'forex';
 
 interface BotBrainPageProps {
   envFilter: EnvFilter;
@@ -111,6 +111,7 @@ export function BotBrainPage({
 
   const counts = useMemo(() => {
     const ready = envScoped.filter((p) => p.evalState === 'ready');
+    const dynamic = envScoped.filter((p) => Boolean(p.executionBadge));
     const unavailableOrInvalid = envScoped.filter(
       (p) => p.evalState === 'unavailable' || p.evalState === 'invalid',
     );
@@ -120,6 +121,7 @@ export function BotBrainPage({
     return {
       all: envScoped.length,
       ready,
+      dynamic: dynamic.length,
       unavailableOrInvalid,
       noSignal,
       futures: futures.length,
@@ -131,6 +133,7 @@ export function BotBrainPage({
     const q = query.trim().toLowerCase();
     return envScoped.filter((item) => {
       if (tab === 'ready' && item.evalState !== 'ready') return false;
+      if (tab === 'dynamic' && !item.executionBadge) return false;
       if (tab === 'futures' && item.pair.market !== 'futures') return false;
       if (tab === 'forex' && item.pair.market !== 'forex') return false;
       if (!q) return true;
@@ -239,6 +242,7 @@ export function BotBrainPage({
             [
               { id: 'all', label: `Tất cả (${counts.all})` },
               { id: 'ready', label: `READY (${counts.ready.length})` },
+              { id: 'dynamic', label: `Thực thi động (${counts.dynamic})` },
               { id: 'futures', label: `Futures (${counts.futures})` },
               { id: 'forex', label: `Forex (${counts.forex})` },
             ] as { id: BrainFilterTab; label: string }[]
@@ -322,6 +326,11 @@ export function BotBrainPage({
                     </td>
                     <td className="px-3 py-3">
                       <EvalStateBadge state={item.evalState} label={item.signalLabel} />
+                      {item.executionBadge && (
+                        <div className="mt-1 inline-block rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--env-demo-fg)]">
+                          {item.executionBadge}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3 font-mono text-[11px] text-text-secondary">
                       {item.primaryStrategyId} {verLabel}
@@ -364,7 +373,13 @@ export function BotBrainPage({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <EvalStateBadge state={item.evalState} label={item.signalLabel} />
-                  <EvalStateBadge state={item.evalState} />
+                  {item.executionBadge ? (
+                    <span className="rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--env-demo-fg)]">
+                      {item.executionBadge}
+                    </span>
+                  ) : (
+                    <EvalStateBadge state={item.evalState} />
+                  )}
                 </div>
                 <div className="font-mono text-[11px] text-text-muted">
                   {item.primaryStrategyId} {verLabel} · {formatPairPrice(item.price, item.pair.decimals)}

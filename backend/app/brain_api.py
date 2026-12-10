@@ -21,6 +21,7 @@ from .db import (
     Session,
     WorkspaceCandle,
 )
+from .execution_policy import policy_summary
 from .exness_quotes import quotes
 from .forex_symbols import SYMBOLS as FOREX_SYMBOLS
 from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
@@ -186,6 +187,47 @@ def _exness_market_info(session, symbol: str, now: int) -> dict:
     }
 
 
+def _execution_view(pos: RunnerPosition | None, snap: dict) -> dict | None:
+    planned = snap.get("planned") if isinstance(snap, dict) else None
+    raw = (
+        dict(pos.execution_plan)
+        if pos is not None and isinstance(pos.execution_plan, dict)
+        else dict(planned.get("execution_plan"))
+        if isinstance(planned, dict) and isinstance(planned.get("execution_plan"), dict)
+        else None
+    )
+    if not raw:
+        return None
+    if pos is not None:
+        raw["position_status"] = pos.status
+        raw["current_stop"] = float(pos.stop)
+        if pos.opened_at is not None and raw.get("fill_entry") is None:
+            raw["fill_entry"] = float(pos.entry)
+    return raw
+
+
+def _format_execution_badge(ev: dict, pos: RunnerPosition | None) -> str | None:
+    ex = ev.get("execution")
+    if isinstance(ex, dict):
+        if pos is not None and pos.status == "staging":
+            tf_lbl = "H1" if ex.get("entry_timeframe") == 3600 else "M15"
+            return f"STAGING {tf_lbl} ({ex.get('bars_waited', 0)}/{ex.get('max_wait_bars', 6)})"
+        if pos is not None and pos.status == "open":
+            if ex.get("single_leg_fallback"):
+                return "1 CHÂN (MIN LOT)"
+            if ex.get("tp1_done") and ex.get("trail_activated"):
+                return "TP1 50% · TRAIL"
+            if ex.get("trail_activated"):
+                return "TRAILING H4"
+            if ex.get("fill_reason") and str(ex["fill_reason"]).startswith("market_fallback"):
+                return "FALLBACK MKT"
+        br = str(ev.get("blocked_reason") or ex.get("blocked_reason") or "")
+        if br.startswith("room_to_run:"):
+            r_val = ex.get("room_to_run_r")
+            return f"BLOCKED: CẢN {r_val:.2f}R" if isinstance(r_val, (int, float)) else "BLOCKED: CẢN"
+    return None
+
+
 def _build_pair_entry(
     *,
     symbol: str,
@@ -201,12 +243,14 @@ def _build_pair_entry(
 ) -> dict:
     evaluations = {}
     unit = symbol.split("_")[0] if market == "futures" else "lot"
+    pos_by_strat = {p.strategy: p for p in active_positions}
     for sid in STRATEGY_IDS:
         mod = registry.get(sid)
         version = f"v{mod.version}" if mod else "v1.0.0"
         cfg_hash = strategies.config_hash(STRATEGY_DEFAULTS[sid])[:12]
         rows = traces_by_strat.get(sid, [])
         tf = STRATEGY_TIMEFRAMES[sid]
+        act_pos = pos_by_strat.get(sid)
         if not rows:
             evaluations[sid] = {
                 "strategy_id": sid,
@@ -224,6 +268,8 @@ def _build_pair_entry(
                 "blocked_reason": "Chưa có evaluation_trace từ runner",
                 "summary": "Chưa có bản ghi evaluation_trace từ runner H4/D1",
                 "traces": [],
+                "execution": _execution_view(act_pos, {}),
+                "baseline_2r_outcome": None,
             }
             continue
         latest = rows[0]
@@ -231,9 +277,27 @@ def _build_pair_entry(
         state = snap.get("state") or "unavailable"
         planned = snap.get("planned") or {}
         side = snap.get("side") or planned.get("side")
-        entry = snap.get("entry") if snap.get("entry") is not None else planned.get("entry")
-        stop = snap.get("stop") if snap.get("stop") is not None else planned.get("stop")
-        target = snap.get("target") if snap.get("target") is not None else planned.get("target")
+        entry = (
+            float(act_pos.entry)
+            if act_pos is not None
+            else snap.get("entry")
+            if snap.get("entry") is not None
+            else planned.get("entry")
+        )
+        stop = (
+            float(act_pos.stop)
+            if act_pos is not None
+            else snap.get("stop")
+            if snap.get("stop") is not None
+            else planned.get("stop")
+        )
+        target = (
+            float(act_pos.target)
+            if act_pos is not None and act_pos.target is not None
+            else snap.get("target")
+            if snap.get("target") is not None
+            else planned.get("target")
+        )
         would_block = list(snap.get("would_block") or [])
         feats = _unwrap_features(snap.get("features"))
         checklist = [
@@ -248,7 +312,10 @@ def _build_pair_entry(
             for blk in (snap.get("checklist") or [])
         ]
         blocked_reason = snap.get("blocked_reason")
-        if state == "ready":
+        exec_view = _execution_view(act_pos, snap)
+        if act_pos is not None and act_pos.status == "staging" and exec_view:
+            summary = f"Canh vào ({exec_view.get('bars_waited', 0)}/{exec_view.get('max_wait_bars', 6)}) · Cản/TP {target or 'null'}"
+        elif state == "ready":
             summary = f"{side.upper()} Entry {entry} · SL {stop}" if side and entry is not None else "READY"
         elif state == "blocked":
             summary = f"Bị chặn: {blocked_reason or ', '.join(would_block) or 'risk gate'}"
@@ -272,6 +339,8 @@ def _build_pair_entry(
             "features": feats,
             "blocked_reason": blocked_reason,
             "summary": summary,
+            "execution": exec_view,
+            "baseline_2r_outcome": snap.get("baseline_2r_outcome") if isinstance(snap, dict) else None,
             "traces": [
                 {
                     "evaluation_id": tr.id[:12],
@@ -288,12 +357,13 @@ def _build_pair_entry(
             ],
         }
 
-    # Priority: ready > blocked > open position strategy > no_signal > donchian
-    open_strats = {p.strategy for p in active_positions}
+    # Priority: staging/open active position > ready > blocked > no_signal > donchian
+    open_strats = set(pos_by_strat)
     primary = (
-        next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "ready"), None)
-        or next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "blocked"), None)
+        next((sid for sid in STRATEGY_IDS if sid in open_strats and pos_by_strat[sid].status == "staging"), None)
+        or next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "ready"), None)
         or next((sid for sid in STRATEGY_IDS if sid in open_strats), None)
+        or next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "blocked"), None)
         or next((sid for sid in STRATEGY_IDS if evaluations[sid]["state"] == "no_signal"), None)
         or "donchian_ts_momentum"
     )
@@ -308,6 +378,7 @@ def _build_pair_entry(
         "primary_strategy_id": primary,
         "primary_timeframe": prim_eval["timeframe"],
         "eval_state": prim_eval["state"],
+        "execution_badge": _format_execution_badge(prim_eval, pos_by_strat.get(primary)),
         "summary_text": prim_eval["summary"],
         "risk_used_pct": risk_used_pct,
         "risk_cap_pct": round(caps.risk_total * 100.0, 2),
@@ -342,7 +413,7 @@ def brain_overview():
             exness_equity = 10000.0
 
         active_pos = session.scalars(
-            select(RunnerPosition).where(RunnerPosition.status.in_(("pending", "open", "closing")))
+            select(RunnerPosition).where(RunnerPosition.status.in_(("staging", "pending", "open", "closing")))
         ).all()
         pos_by_key: dict[tuple[str, str], list[RunnerPosition]] = {}
         risk_sum_by_venue = {"mexc": 0.0, "exness": 0.0}
@@ -432,7 +503,8 @@ def brain_strategies():
             rs = [float(p.net_pnl) / float(p.risk) for p in closed if p.risk and p.risk > 0]
             return {
                 "trades": len(closed),
-                "open": sum(1 for p in strat_pos if p.venue == venue and p.status in ("open", "pending", "closing")),
+                "open": sum(1 for p in strat_pos if p.venue == venue and p.status in ("staging", "open", "pending", "closing")),
+                "staging": sum(1 for p in strat_pos if p.venue == venue and p.status == "staging"),
                 "win_rate": (sum(1 for p in closed if p.net_pnl > 0) / len(closed)) if closed else None,
                 "mean_r": (sum(rs) / len(rs)) if rs else None,
             }
@@ -446,6 +518,28 @@ def brain_strategies():
         would_block_cnt = sum(
             1 for t in strat_traces if isinstance(t.snapshot, dict) and (t.snapshot.get("would_block") or [])
         )
+        room_blocked_cnt = sum(
+            1
+            for t in strat_traces
+            if isinstance(t.snapshot, dict) and str(t.snapshot.get("blocked_reason") or "").startswith("room_to_run:")
+        )
+        pos_by_trace = {p.trace_id: p for p in strat_pos if p.trace_id}
+        dyn_rs: list[float] = []
+        base_rs: list[float] = []
+        for tr in strat_traces:
+            snap = tr.snapshot if isinstance(tr.snapshot, dict) else {}
+            b_out = snap.get("baseline_2r_outcome")
+            if not isinstance(b_out, dict) or b_out.get("r_multiple") is None:
+                continue
+            b_r = float(b_out["r_multiple"])
+            pos = pos_by_trace.get(tr.id)
+            if pos is not None and pos.status == "closed" and pos.net_pnl is not None and pos.risk and pos.risk > 0:
+                dyn_rs.append(float(pos.net_pnl) / float(pos.risk))
+                base_rs.append(b_r)
+            elif str(snap.get("blocked_reason") or "").startswith("room_to_run:"):
+                dyn_rs.append(0.0)
+                base_rs.append(b_r)
+
         items.append(
             {
                 "id": sid,
@@ -455,6 +549,7 @@ def brain_strategies():
                 "requires": list(mod.requires),
                 "timeframe": STRATEGY_TIMEFRAMES[sid],
                 "forward_days": forward_days,
+                "execution_policy": policy_summary(sid),
                 "paper": _stats_for_positions("mexc"),
                 "demo": _stats_for_positions("exness"),
                 "shadow_counterfactual": {
@@ -463,6 +558,13 @@ def brain_strategies():
                     "mean_r": (sum(shadow_rs) / len(shadow_rs)) if shadow_rs else None,
                 },
                 "would_block_count": would_block_cnt,
+                "room_to_run_blocked_count": room_blocked_cnt,
+                "baseline_2r_comparison": {
+                    "samples": len(dyn_rs),
+                    "dynamic_mean_r": (sum(dyn_rs) / len(dyn_rs)) if dyn_rs else None,
+                    "baseline_mean_r": (sum(base_rs) / len(base_rs)) if base_rs else None,
+                    "delta_r": ((sum(dyn_rs) - sum(base_rs)) / len(dyn_rs)) if dyn_rs else None,
+                },
             }
         )
     return {"strategies": items}

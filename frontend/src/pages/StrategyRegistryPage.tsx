@@ -76,23 +76,23 @@ const REGISTRY_SPECS: StrategyRegistrySpec[] = [
   {
     id: 'ema_pullback',
     displayName: 'EMA 50/200 Trend Pullback',
-    timeframeLabel: 'H4 · 4 tham số',
-    paramsCode: 'fast=50 · slow=200 · atr_period=14 · stop_atr=2',
-    exitRule: 'SL = 2 × ATR14 · TP = 2R cố định · Trend tồn tại tại nến trước',
+    timeframeLabel: 'H4 + Staging M15',
+    paramsCode: 'fast=50 · slow=200 · SL=2 ATR · M15 6 nến + MKT Fallback',
+    exitRule: 'Chặn cản <1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
   },
   {
     id: 'bb_squeeze_breakout',
     displayName: 'Bollinger Squeeze Breakout',
-    timeframeLabel: 'H4 · 4 tham số',
-    paramsCode: 'bb_period=20 · bb_std=2 · squeeze_lookback=100 · stop_atr=2',
-    exitRule: 'SL = 2 × ATR14 · TP = 2R cố định · Không mở trùng vị thế',
+    timeframeLabel: 'H4 + Staging M15',
+    paramsCode: 'bb=20,2 · squeeze=100 · SL=2 ATR · M15 4 nến + MKT Fallback',
+    exitRule: 'Chặn cản <1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
   },
   {
     id: 'rsi2_mean_reversion',
     displayName: 'RSI-2 Mean Reversion (D1)',
-    timeframeLabel: 'D1 · 5 tham số',
-    paramsCode: 'rsi=2 · low=10 · trend_sma=200 · exit_sma=5 · max_hold=5 · stop=2 ATR',
-    exitRule: 'SL = 2 × ATR14 · Thoát khi Close > SMA5 hoặc sau 5 nến D1',
+    timeframeLabel: 'D1 + Staging H1',
+    paramsCode: 'rsi=2 · low=10 · SMA200/5 · H1 4 nến + MKT Fallback',
+    exitRule: 'SL = 2 × ATR14 D1 · Dời BE sau +1.2R · Thoát SMA5 / 5 nến D1',
   },
 ];
 
@@ -372,10 +372,13 @@ export function StrategyRegistryPage({
             const displayHash = live ? live.config_hash.slice(0, 12) : 'unavailable';
             const dynamicLines = live
               ? [
-                  `FWD runtime: ${live.forward_days.toFixed(1)} ngày · would_block: ${live.would_block_count}`,
-                  `PAPER: ${live.paper.trades} lệnh (open ${live.paper.open ?? 0})${live.paper.mean_r !== null ? ` · Mean ${live.paper.mean_r.toFixed(2)}R` : ''}`,
-                  `DEMO: ${live.demo.trades} lệnh (open ${live.demo.open ?? 0})${live.demo.mean_r !== null ? ` · Mean ${live.demo.mean_r.toFixed(2)}R` : ''}`,
+                  `FWD runtime: ${live.forward_days.toFixed(1)} ngày · would_block: ${live.would_block_count} · chặn cản: ${live.room_to_run_blocked_count ?? 0}`,
+                  `PAPER: ${live.paper.trades} lệnh (mở ${live.paper.open ?? 0}${live.paper.staging ? `, staging ${live.paper.staging}` : ''})${live.paper.mean_r !== null ? ` · Mean ${live.paper.mean_r.toFixed(2)}R` : ''}`,
+                  `DEMO: ${live.demo.trades} lệnh (mở ${live.demo.open ?? 0}${live.demo.staging ? `, staging ${live.demo.staging}` : ''})${live.demo.mean_r !== null ? ` · Mean ${live.demo.mean_r.toFixed(2)}R` : ''}`,
                   `Shadow counterfactual: ${live.shadow_counterfactual.trades} trace${live.shadow_counterfactual.mean_r !== null ? ` · Mean ${live.shadow_counterfactual.mean_r.toFixed(2)}R` : ''}`,
+                  live.baseline_2r_comparison && live.baseline_2r_comparison.samples > 0
+                    ? `Động vs 2R cố định (${live.baseline_2r_comparison.samples} mẫu): ${live.baseline_2r_comparison.dynamic_mean_r?.toFixed(2) ?? '—'}R vs ${live.baseline_2r_comparison.baseline_mean_r?.toFixed(2) ?? '—'}R (Δ ${live.baseline_2r_comparison.delta_r !== null ? `${live.baseline_2r_comparison.delta_r >= 0 ? '+' : ''}${live.baseline_2r_comparison.delta_r.toFixed(2)}R` : '—'})`
+                    : 'Động vs 2R cố định: đang tích luỹ mẫu đối chứng',
                 ]
               : [statsState === 'loading' ? 'Đang tải…' : (statsError ?? 'unavailable: API không trả chiến thuật này')];
             return (
@@ -412,6 +415,28 @@ export function StrategyRegistryPage({
                   <div className="text-[11px] leading-relaxed text-text-muted">
                     {spec.exitRule}
                   </div>
+                  {live?.execution_policy && (
+                    <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px]">
+                      <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
+                        Staging {live.execution_policy.entry_timeframe === 3600 ? 'H1' : 'M15'} ({live.execution_policy.max_wait_bars})
+                      </span>
+                      {live.execution_policy.room_to_run_min_r != null && (
+                        <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
+                          Cản ≥ {live.execution_policy.room_to_run_min_r}R
+                        </span>
+                      )}
+                      {live.execution_policy.partial_tp_enabled && (
+                        <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
+                          50% @{live.execution_policy.partial_tp_r}R
+                        </span>
+                      )}
+                      {live.execution_policy.trail_enabled && (
+                        <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
+                          Trail {live.execution_policy.trail_swing_only ? 'Swing H4' : 'BE'} ≥+{live.execution_policy.trail_activate_r}R
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Col 3: Validation Gate Badge (Never green if not passed) */}

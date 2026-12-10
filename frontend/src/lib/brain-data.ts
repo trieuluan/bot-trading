@@ -25,27 +25,27 @@ export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
     name: 'EMA 50/200 Pullback',
     shortName: 'EMA Pullback',
     timeframes: ['H4'],
-    paramsSummary: 'fast=50 · slow=200 · atr=14 · stop=2 ATR · TP=2R',
+    paramsSummary: 'fast=50 · slow=200 · SL=2 ATR H4 · Staging M15 · TP cản [1.4..3.2R]/2R',
     requires: ['candles_h4', 'ema_50_200', 'atr_14'],
-    exitRuleLabel: 'TP cố định 2R',
+    exitRuleLabel: 'Cản >=1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
   },
   bb_squeeze_breakout: {
     id: 'bb_squeeze_breakout',
     name: 'Bollinger Squeeze Breakout',
     shortName: 'BB Squeeze',
     timeframes: ['H4'],
-    paramsSummary: 'bb=20,2 · squeeze=100 · stop=2 ATR · TP=2R',
+    paramsSummary: 'bb=20,2 · squeeze=100 · SL=2 ATR H4 · Staging M15 · TP cản/2R',
     requires: ['candles_h4', 'bb_20_2', 'atr_14'],
-    exitRuleLabel: 'TP cố định 2R',
+    exitRuleLabel: 'Cản >=1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
   },
   rsi2_mean_reversion: {
     id: 'rsi2_mean_reversion',
     name: 'RSI-2 Mean Reversion',
     shortName: 'RSI-2 MR',
     timeframes: ['D1'],
-    paramsSummary: 'rsi=2 · low=10 · trend=SMA200 · exit=SMA5 · max_hold=5 · stop=2 ATR',
+    paramsSummary: 'rsi=2 · trend=SMA200 · Staging H1 · exit=SMA5/5D · SL=2 ATR D1',
     requires: ['candles_d1', 'sma_200', 'atr_14'],
-    exitRuleLabel: 'Thoát theo SMA5 / max 5 ngày D1 (TP: null)',
+    exitRuleLabel: 'Staging H1 + Dời BE sau +1.2R + Thoát SMA5 / max 5D',
   },
 };
 
@@ -143,6 +143,8 @@ export function buildUnavailablePairOverview(
       blockedReason: reason,
       wouldBlock: [],
       features: {},
+      execution: null,
+      baseline2rOutcome: null,
     };
   }
 
@@ -155,6 +157,7 @@ export function buildUnavailablePairOverview(
     primaryStrategyId: 'donchian_ts_momentum',
     primaryTimeframe: 'H4',
     evalState: 'unavailable',
+    executionBadge: null,
     signalLabel: 'UNAVAILABLE',
     summaryText: reason,
     riskUsedPct: null,
@@ -175,6 +178,7 @@ export function mapBrainOverviewResponse(
     primary_strategy_id: StrategyId;
     primary_timeframe: BrainTimeframe;
     eval_state: EvalState;
+    execution_badge?: string | null;
     summary_text: string;
     risk_used_pct: number | null;
     risk_cap_pct: number;
@@ -197,6 +201,8 @@ export function mapBrainOverviewResponse(
         features?: Record<string, number | string | null>;
         blocked_reason: string | null;
         summary: string;
+        execution?: import('../types/brain').ExecutionPlanView | null;
+        baseline_2r_outcome?: import('../types/brain').Baseline2ROutcome | null;
         traces: EvaluationTraceItem[];
       }
     >;
@@ -242,6 +248,8 @@ export function mapBrainOverviewResponse(
         blockedReason: ev.blocked_reason,
         wouldBlock: ev.would_block ?? [],
         features: ev.features ?? {},
+        execution: ev.execution ?? null,
+        baseline2rOutcome: ev.baseline_2r_outcome ?? null,
       };
     }
     const primaryEval = evaluations[raw.primary_strategy_id];
@@ -254,6 +262,7 @@ export function mapBrainOverviewResponse(
       primaryStrategyId: raw.primary_strategy_id,
       primaryTimeframe: raw.primary_timeframe,
       evalState: raw.eval_state,
+      executionBadge: raw.execution_badge ?? null,
       signalLabel: primaryEval?.signalLabel ?? raw.eval_state.toUpperCase(),
       summaryText: raw.summary_text,
       riskUsedPct: raw.risk_used_pct,

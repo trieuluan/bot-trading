@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from backend.app import brain, runner
+from backend.app.execution_policy import DEFAULT_POLICIES
 from backend.app.market import Candle
 
 log = logging.getLogger("runner_worker")
@@ -49,6 +50,9 @@ class Target:
     features_fn: Callable = None
     gate_mode: str = "observe"
     raw_candles: Callable = None
+    execution_policy: object = None
+    sub_candles: Callable = None  # (entry_timeframe, as_of) -> list[Candle] for M15/H1 staged entry
+    d1_candles: Callable = None  # (as_of) -> list[Candle] for HTF swing obstacle detection
     done: dict = field(default_factory=dict)
     waits: dict = field(default_factory=dict)  # tf -> (close, attempts, next_try): no-data retry state
     min_bars: int = None  # strategy warmup; default from MIN_BARS by strategy name
@@ -207,6 +211,7 @@ def _advance_shadows(venue, symbol, tf, raw_rows):
     try:
         with Session.begin() as s:
             if tf == 14400:
+                strats = ("donchian_ts_momentum", "ema_pullback", "bb_squeeze_breakout")
                 brain.advance_shadow_traces(
                     s,
                     market=venue,
@@ -214,10 +219,28 @@ def _advance_shadows(venue, symbol, tf, raw_rows):
                     candles=raw_rows,
                     timeframe=tf,
                     max_hold_bars=30,
-                    strategies_filter=("donchian_ts_momentum", "ema_pullback", "bb_squeeze_breakout"),
+                    strategies_filter=strats,
+                )
+                brain.advance_baseline_2r_shadows(
+                    s,
+                    market=venue,
+                    symbol=symbol,
+                    candles=raw_rows,
+                    timeframe=tf,
+                    max_hold_bars=30,
+                    strategies_filter=strats,
                 )
             else:
                 brain.advance_shadow_traces(
+                    s,
+                    market=venue,
+                    symbol=symbol,
+                    candles=raw_rows,
+                    timeframe=tf,
+                    max_hold_bars=5,
+                    strategies_filter=("rsi2_mean_reversion",),
+                )
+                brain.advance_baseline_2r_shadows(
                     s,
                     market=venue,
                     symbol=symbol,
@@ -276,6 +299,21 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                 broker=t.broker,
                 now=now,
             )
+        if t.execution_policy is not None and getattr(t.execution_policy, "enabled", False):
+            try:
+                entry_tf = int(getattr(t.execution_policy, "entry_timeframe", 900))
+                sub_rows = t.sub_candles(entry_tf, now) if t.sub_candles else []
+                results += runner.advance_execution(
+                    account=t.account,
+                    symbol=t.symbol,
+                    sub_candles=sub_rows,
+                    quote=quote,
+                    quote_at=quote_at,
+                    broker=t.broker,
+                    now=now,
+                )
+            except Exception:
+                log.exception("advance_execution failed %s %s", t.symbol, t.strategy)
         for tf in t.timeframes:
             close = now // tf * tf
             if close < t.start_at:
@@ -337,6 +375,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                 beta_map = t.beta(tf, close) if t.beta else None
                 features = t.features_fn(tf, close, rows, quote, beta_map) if t.features_fn else None
                 would_block = brain.evaluate_physical_gates(venue=t.venue, features=features) if features else None
+                d1_rows = t.d1_candles(close) if (t.d1_candles and tf != 86400) else None
                 res = runner.process_close(
                     venue=t.venue,
                     account=t.account,
@@ -366,6 +405,8 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                     features=features,
                     would_block=would_block,
                     gate_mode=t.gate_mode,
+                    execution_policy=t.execution_policy,
+                    d1_candles=d1_rows,
                 )
             except Exception:
                 log.exception("process_close failed %s %s", t.symbol, tf)
@@ -451,7 +492,7 @@ def _stored(source, symbol, timeframe, price_type=None):
                         WorkspaceCandle.time < close,
                     )
                     .order_by(WorkspaceCandle.time.desc())
-                    .limit(400 * tf // 14400 + 24)
+                    .limit(max(400 * tf // 14400 + 24, bars))
                 ).all()
         return [Candle(t, o, h, lo, c, float(v or 0)) for t, o, h, lo, c, v in reversed(rows)]
 
@@ -569,6 +610,7 @@ def fwd1_targets(symbols, start_at, caps=None, epoch_id=None, entry_from=0):
         )
     for t in out:
         t.caps, t.epoch_id, t.entry_from = caps, epoch_id, entry_from
+        t.execution_policy = DEFAULT_POLICIES.get(t.strategy)
     out.sort(key=lambda t: (t.symbol, t.strategy))
     assert all(t.mode == "paper" and t.venue == "mexc" and t.account == "mexc_paper" for t in out)
     return out
@@ -678,6 +720,12 @@ def futures_targets(
         def raw_fn(tf, close, read=read):
             return aggregate(read(tf, close), 900, tf)
 
+        def sub_fn(entry_tf, as_of, read=read):
+            return aggregate(read(entry_tf, as_of, bars=16), 900, entry_tf)
+
+        def d1_fn(as_of, read=read):
+            return aggregate(read(86400, as_of, bars=120), 900, 86400)
+
         out.append(
             Target(
                 "mexc",
@@ -701,6 +749,8 @@ def futures_targets(
                 cluster="btc_beta",
                 features_fn=_mexc_features(symbol, read, fee_rate, funding_info),
                 raw_candles=raw_fn,
+                sub_candles=sub_fn,
+                d1_candles=d1_fn,
             )
         )
     return out
@@ -835,6 +885,13 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
         def candles_for(tf, close, read=read, sym=sym):
             return prepare_forex_candles(read(14400, close), tf, close, sym)
 
+        def sub_for(entry_tf, as_of, sym=sym):
+            tf_name = "1h" if entry_tf == 3600 else "15m"
+            return _stored("exness_forex", sym, tf_name, "bid")(entry_tf, as_of, bars=16)
+
+        def d1_for(as_of, read=read, sym=sym):
+            return prepare_forex_candles(read(14400, as_of, bars=240), 86400, as_of, sym)
+
         def raw_for(tf, close, read=read):
             rows = read(14400, close)
             return rows if tf == 14400 else aggregate(rows, 14400, tf)
@@ -866,6 +923,9 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
                     quote_to_account=q2a_fn,
                     features_fn=feat_fn,
                     raw_candles=raw_for,
+                    execution_policy=DEFAULT_POLICIES.get(name),
+                    sub_candles=sub_for,
+                    d1_candles=d1_for,
                 )
             )
     out.sort(key=lambda t: (t.symbol, t.strategy))

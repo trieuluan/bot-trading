@@ -549,6 +549,7 @@ export async function postRiskCaps(payload: RiskCapsPayload): Promise<RiskCapsRe
 export interface BrainStrategyVenueStats {
   trades: number;
   open?: number;
+  staging?: number;
   win_rate: number | null;
   mean_r: number | null;
 }
@@ -561,10 +562,13 @@ export interface BrainStrategyApiItem {
   requires: string[];
   timeframe: BrainTimeframe;
   forward_days: number;
+  execution_policy?: import('../types/brain').ExecutionPolicySummary;
   paper: BrainStrategyVenueStats;
   demo: BrainStrategyVenueStats;
   shadow_counterfactual: BrainStrategyVenueStats;
   would_block_count: number;
+  room_to_run_blocked_count?: number;
+  baseline_2r_comparison?: import('../types/brain').Baseline2RComparison;
 }
 
 export async function fetchBrainOverview(): Promise<{
