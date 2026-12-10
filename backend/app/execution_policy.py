@@ -128,6 +128,37 @@ def confirmed_pivots(candles: list, *, left: int = 3, right: int = 3) -> tuple[l
     return highs, lows
 
 
+def unbroken_pivots(
+    candles: list, *, left: int = 3, right: int = 3
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    """Return confirmed (time, level) swing highs/lows that have NOT been broken by any subsequent closed bar."""
+    n = len(candles) if candles else 0
+    if n < left + right + 1:
+        return [], []
+    highs: list[tuple[int, float]] = []
+    lows: list[tuple[int, float]] = []
+    for i in range(left, n - right):
+        window = candles[i - left : i + right + 1]
+        hi = float(candles[i].high)
+        lo = float(candles[i].low)
+        max_hi = max(c.high for c in window)
+        min_lo = min(c.low for c in window)
+        t_i = int(candles[i].time)
+        if (
+            hi >= max_hi
+            and any(c.high < hi for k, c in enumerate(window) if k != left)
+            and all(float(candles[j].high) <= hi for j in range(i + 1, n))
+        ):
+            highs.append((t_i, hi))
+        if (
+            lo <= min_lo
+            and any(c.low > lo for k, c in enumerate(window) if k != left)
+            and all(float(candles[j].low) >= lo for j in range(i + 1, n))
+        ):
+            lows.append((t_i, lo))
+    return highs, lows
+
+
 def find_swing_obstacles(
     *,
     side: str,
@@ -135,16 +166,32 @@ def find_swing_obstacles(
     candles_htf: list,
     candles_d1: list | None = None,
 ) -> list[float]:
-    """Return confirmed opposing structure levels beyond `entry`, sorted nearest-first."""
-    raw: list[float] = []
-    htf_hi, htf_lo = confirmed_pivots((candles_htf or [])[-120:], left=3, right=3)
-    raw.extend(htf_hi if side == "long" else htf_lo)
+    """Return confirmed, unbroken opposing structure levels beyond `entry`, sorted nearest-first."""
+    htf_slice = (candles_htf or [])[-120:]
+    htf_hi, htf_lo = unbroken_pivots(htf_slice, left=3, right=3)
+    raw: list[float] = [lvl for _t, lvl in (htf_hi if side == "long" else htf_lo)]
     if candles_d1:
-        d1_hi, d1_lo = confirmed_pivots(candles_d1[-90:], left=3, right=3)
-        raw.extend(d1_hi if side == "long" else d1_lo)
+        d1_slice = candles_d1[-90:]
+        d1_hi, d1_lo = unbroken_pivots(d1_slice, left=3, right=3)
+        for t_piv, lvl in d1_hi if side == "long" else d1_lo:
+            after_d1 = [c for c in htf_slice if int(c.time) >= t_piv + 86400]
+            still_intact = (
+                all(float(c.high) <= lvl for c in after_d1)
+                if side == "long"
+                else all(float(c.low) >= lvl for c in after_d1)
+            )
+            if still_intact:
+                raw.append(lvl)
     filtered = [lvl for lvl in raw if (lvl > entry if side == "long" else lvl < entry)]
     filtered.sort(key=lambda lvl: abs(lvl - entry))
-    return filtered
+    deduped: list[float] = []
+    seen: set[float] = set()
+    for lvl in filtered:
+        key = round(lvl, 8)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(lvl)
+    return deduped
 
 
 def build_execution_plan(

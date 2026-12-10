@@ -22,6 +22,7 @@ export interface BrainSensorSnapshot {
 }
 
 export type BrainTimeframe = 'H4' | 'D1';
+export type ChartTimeframe = 'M15' | 'H1' | 'H4' | 'D1';
 
 
 export type DiagnosticUiState =

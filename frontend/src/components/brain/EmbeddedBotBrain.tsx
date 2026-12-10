@@ -18,7 +18,7 @@ import {
   formatPairPrice,
 } from '../../lib/brain-data';
 import type {
-  BrainTimeframe,
+  ChartTimeframe,
   PairBrainOverview,
   StrategyId,
 } from '../../types/brain';
@@ -26,7 +26,7 @@ import type {
 interface EmbeddedBotBrainProps {
   overview: PairBrainOverview;
   selectedStrategyId: StrategyId;
-  timeframe: BrainTimeframe;
+  timeframe: ChartTimeframe;
   countdown: {
     remainingText: string;
     lastClosedUtcIso: string;
@@ -115,10 +115,10 @@ export function EmbeddedBotBrain({
             >
               <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
                 <span>1. Nến đóng</span>
-                <span className="font-mono text-[11px]">{timeframe} UTC</span>
+                <span className="font-mono text-[11px]">{evaluation.timeframe} UTC</span>
               </div>
               <div className="mt-1 font-mono text-[11px] text-text-muted">
-                As-of {countdown.lastClosedUtcIso}
+                As-of {evaluation.traces[0]?.as_of ?? countdown.lastClosedUtcIso}
               </div>
             </div>
 

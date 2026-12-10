@@ -4,6 +4,7 @@ import type { Candle } from '../types/trading';
 import type {
   AnalyticsSummaryResponse,
   BrainTimeframe,
+  ChartTimeframe,
   PortfolioAccountSummary,
   UnavailableField,
   UnifiedOrderRow,
@@ -13,12 +14,19 @@ const REQUEST_TIMEOUT_MS = 8000;
 
 export interface WorkspaceCandlesResult {
   candles: Candle[];
-  timeframe: BrainTimeframe;
+  timeframe: ChartTimeframe;
   source: string;
   priceType: 'last' | 'bid' | 'ask';
   hasMore: boolean;
   isStale: boolean;
   lastCandleTime: number | null;
+}
+
+function timeframeStepSeconds(timeframe: ChartTimeframe): number {
+  if (timeframe === 'D1') return 86400;
+  if (timeframe === 'H4') return 14400;
+  if (timeframe === 'H1') return 3600;
+  return 900;
 }
 
 /**
@@ -54,10 +62,10 @@ export function aggregateH4ToD1(candles: Candle[]): Candle[] {
 }
 
 /**
- * Compute server-anchored countdown to the next H4 or D1 UTC candle close.
+ * Compute server-anchored countdown to the next M15, H1, H4, or D1 UTC candle close.
  */
 export function computeNextCandleClose(
-  timeframe: BrainTimeframe,
+  timeframe: ChartTimeframe,
   serverOffsetMs = 0,
 ): {
   remainingText: string;
@@ -65,7 +73,7 @@ export function computeNextCandleClose(
   lastClosedUtcIso: string;
   remainingSeconds: number;
 } {
-  const stepSec = timeframe === 'D1' ? 86400 : 14400;
+  const stepSec = timeframeStepSeconds(timeframe);
   const nowSec = Math.floor((Date.now() + serverOffsetMs) / 1000);
   const lastClosedSec = Math.floor(nowSec / stepSec) * stepSec;
   const nextCloseSec = lastClosedSec + stepSec;
@@ -113,15 +121,16 @@ export async function fetchServerTimeOffset(): Promise<{
 
 export async function fetchWorkspaceCandles(
   pair: UnifiedPair,
-  timeframe: BrainTimeframe,
+  timeframe: ChartTimeframe,
   limit = 240,
 ): Promise<WorkspaceCandlesResult> {
   const workspaceId = pair.market === 'futures' ? 'mexc_futures' : 'exness_forex';
   const priceType: 'last' | 'bid' = pair.market === 'futures' ? 'last' : 'bid';
+  const apiTimeframe = timeframe === 'M15' ? '15m' : timeframe === 'H1' ? '1h' : '4h';
   const fetchLimit = timeframe === 'D1' ? Math.min(1000, limit * 6) : limit;
 
   const query = new URLSearchParams({
-    timeframe: '4h',
+    timeframe: apiTimeframe,
     price_type: priceType,
     limit: String(fetchLimit),
     symbol: pair.symbol,
@@ -148,9 +157,9 @@ export async function fetchWorkspaceCandles(
   const rawCandles: Candle[] = Array.isArray(data.candles) ? data.candles : [];
   const candles = timeframe === 'D1' ? aggregateH4ToD1(rawCandles) : rawCandles;
   const lastCandleTime = candles.length > 0 ? candles[candles.length - 1].time : null;
-  const stepSec = timeframe === 'D1' ? 86400 : 14400;
+  const stepSec = timeframeStepSeconds(timeframe);
   const nowSec = Math.floor(Date.now() / 1000);
-  const isStale = lastCandleTime !== null && nowSec - lastCandleTime > stepSec * 2;
+  const isStale = lastCandleTime !== null && nowSec - lastCandleTime > Math.max(stepSec * 3, 3600);
 
   return {
     candles,

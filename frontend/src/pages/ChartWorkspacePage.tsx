@@ -32,7 +32,7 @@ import {
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
 import type {
-  BrainTimeframe,
+  ChartTimeframe,
   DiagnosticUiState,
   PairBrainOverview,
   StrategyId,
@@ -54,7 +54,7 @@ export function ChartWorkspacePage({
   onNavigateBrainOverview,
 }: ChartWorkspacePageProps) {
   const pair = useMemo(() => findPair(symbol), [symbol]);
-  const [timeframe, setTimeframe] = useState<BrainTimeframe>('H4');
+  const [timeframe, setTimeframe] = useState<ChartTimeframe>('H4');
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [orderDrawerOpen, setOrderDrawerOpen] = useState(false);
 
@@ -216,13 +216,13 @@ export function ChartWorkspacePage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* H4 / D1 Timeframe Switcher (No M15) */}
+          {/* M15 / H1 / H4 / D1 Timeframe Switcher */}
           <div
             role="group"
-            aria-label="Chọn khung thời gian H4 hoặc D1"
+            aria-label="Chọn khung thời gian M15, H1, H4 hoặc D1"
             className="inline-flex rounded-lg border border-border-base bg-surface-1 p-0.5"
           >
-            {(['H4', 'D1'] as BrainTimeframe[]).map((tf) => {
+            {(['M15', 'H1', 'H4', 'D1'] as ChartTimeframe[]).map((tf) => {
               const active = timeframe === tf;
               return (
                 <button
@@ -400,7 +400,7 @@ export function ChartWorkspacePage({
                 Trạng thái UNAVAILABLE · Thiếu capability bắt buộc
               </h3>
               <p className="text-xs text-text-muted">
-                Thiếu chuỗi nến H4/D1 hoặc capability as-of (funding/swap). Không phát tín hiệu mới.
+                Thiếu chuỗi nến {timeframe} hoặc capability as-of (funding/swap). Không phát tín hiệu mới.
               </p>
             </div>
           </div>
@@ -409,7 +409,7 @@ export function ChartWorkspacePage({
             <Inbox size={24} className="text-text-muted" aria-hidden="true" />
             <div className="max-w-md space-y-1">
               <h3 className="text-sm font-bold text-text-primary">
-                Chưa có nến H4/D1 cho {pair.display}
+                Chưa có nến {timeframe} cho {pair.display}
               </h3>
               <p className="text-xs text-text-muted">
                 Kho dữ liệu chưa có nến đóng cho cặp này. Chuyển sang cặp khác hoặc bật chế độ dữ liệu minh họa để xem cấu trúc.

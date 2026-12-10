@@ -448,3 +448,69 @@ def test_baseline_2r_shadows_and_brain_api_endpoints():
     ema = next(row for row in st if row["id"] == "ema_pullback")
     assert ema["execution_policy"]["structure_tp_enabled"] is True
     assert ema["demo"]["staging"] == 1
+
+
+def test_broken_historical_and_wick_swept_pivots_do_not_block_room_to_run():
+    d1 = 86400
+    end_ts = BASE + 20 * d1
+    h4_bars = []
+    for k in range(40):
+        t = end_ts - (40 - k) * H4
+        if k == 10 or k == 30:
+            lo = 1478.82
+        elif k == 18:
+            lo = 1270.0
+        elif k == 39:
+            h4_bars.append(Candle(t, 1509.48, 1509.70, 1466.44, 1480.37, 10.0))
+            continue
+        else:
+            lo = 1490.0
+        h4_bars.append(Candle(t, 1500.0, 1515.0, lo, 1505.0, 10.0))
+
+    d1_bars = []
+    for d in range(20):
+        t = BASE + d * d1
+        lo = 1270.0 if d == 10 else 1475.0 if d == 15 else 1485.0
+        d1_bars.append(Candle(t, 1500.0, 1520.0, lo, 1505.0, 10.0))
+
+    obs = ep.find_swing_obstacles(side="short", entry=1480.37, candles_htf=h4_bars, candles_d1=d1_bars)
+    assert obs == [1270.0]
+
+    plan_short = ep.build_execution_plan(
+        strategy="ema_pullback",
+        side="short",
+        entry=1480.37,
+        stop=1560.73,
+        target=1319.65,
+        as_of=end_ts,
+        candles_htf=h4_bars,
+        candles_d1=d1_bars,
+    )
+    assert plan_short["stage"] == "staging"
+    assert "blocked_reason" not in plan_short
+    assert plan_short["room_to_run_r"] > 2.5
+
+    # Symmetric long check: old lower swing high broken by a higher peak is ignored, while intact 103.5 ceiling still blocks.
+    long_bars = [
+        Candle(
+            BASE + i * H4,
+            100.0,
+            102.5 if i == 10 else 103.5 if i == 24 else 100.5,
+            99.5,
+            100.1,
+            10.0,
+        )
+        for i in range(30)
+    ]
+    assert ep.find_swing_obstacles(side="long", entry=102.0, candles_htf=long_bars) == [103.5]
+    blocked_long = ep.build_execution_plan(
+        strategy="ema_pullback",
+        side="long",
+        entry=102.0,
+        stop=100.0,
+        target=106.0,
+        as_of=BASE + 30 * H4,
+        candles_htf=long_bars,
+    )
+    assert blocked_long["stage"] == "blocked"
+    assert blocked_long["blocked_reason"].startswith("room_to_run:0.75R<1.20R")
