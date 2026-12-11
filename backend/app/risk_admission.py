@@ -75,6 +75,10 @@ def _positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
+def _non_negative(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
 def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
                     portfolio_limit=0.04, order_limit=0.005, beta_limit=3, notional_limit=2.0,
                     cluster="btc_beta", allow_same_pair=False, pair_limit=0.02, strict_defaults=False):
@@ -97,9 +101,11 @@ def check_admission(equity, exposures, candidate, candles, as_of, timeframe, *,
     if not _positive(equity) or bad:
         raise AdmissionRejected("invalid limits or equity")
     rows = [*exposures, candidate]
-    for row in rows:
+    for idx, row in enumerate(rows):
+        # Active exposures may have risk == 0.0 (e.g. BE-locked positions), while the new candidate must have risk > 0.
+        risk_ok = _positive(row.risk) if idx == len(rows) - 1 else _non_negative(row.risk)
         if (not isinstance(row.symbol, str) or not row.symbol.strip() or row.side not in ("long", "short")
-                or not _positive(row.risk) or not _positive(row.notional)):
+                or not risk_ok or not _positive(row.notional)):
             raise AdmissionRejected("missing or invalid exposure")
     # allow_same_pair (FWD1 per-plugin positions): same-pair rows are separate positions; they still add to every cap below.
     if not allow_same_pair and any(row.symbol == candidate.symbol for row in exposures):

@@ -30,6 +30,8 @@ class ExecutionPolicy:
     trail_activate_r: float = 1.5
     trail_swing_only: bool = True
     trail_buffer_atr: float = 0.20
+    be_activate_r: float | None = 1.0
+    weekend_flatten_fx: bool = False
 
 
 DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
@@ -40,7 +42,10 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
         breakout_fallback_atr=0.15,
         room_to_run_min_r=None,
         structure_tp_enabled=False,
-        partial_tp_enabled=False,
+        partial_tp_enabled=True,
+        partial_tp_r=1.0,
+        partial_fraction=0.5,
+        be_activate_r=1.0,
         trail_enabled=True,
         trail_activate_r=2.0,
         trail_swing_only=True,
@@ -322,6 +327,8 @@ def build_execution_plan(
         "trail_activate_r": policy.trail_activate_r,
         "trail_swing_only": policy.trail_swing_only,
         "trail_buffer_atr": policy.trail_buffer_atr,
+        "be_activate_r": policy.be_activate_r,
+        "weekend_flatten_fx": policy.weekend_flatten_fx,
         "trail_activated": False,
         "nearest_obstacle": nearest_obstacle,
         "room_to_run_r": round(room_to_run_r, 4) if room_to_run_r is not None else None,
@@ -455,23 +462,30 @@ def compute_trailing_stop(
     swing_only = bool(plan.get("trail_swing_only", policy.trail_swing_only))
     buf_atr = float(plan.get("trail_buffer_atr", policy.trail_buffer_atr))
 
-    reached = direction * (last_close - float(entry)) / risk_dist >= activate_r
-    if not (reached or plan.get("trail_activated") or plan.get("tp1_done")):
+    r_now = direction * (last_close - float(entry)) / risk_dist
+    reached = r_now >= activate_r
+    full_trail = reached or bool(plan.get("trail_activated")) or bool(plan.get("tp1_done"))
+    be_activate_r = plan.get("be_activate_r", policy.be_activate_r)
+    be_reached = be_activate_r is not None and r_now >= float(be_activate_r)
+    if not full_trail and not be_reached:
         return None
 
-    be_buffer = 0.10 if swing_only else 0.05
-    candidate = float(entry) + direction * be_buffer * risk_dist
+    if not full_trail:
+        candidate = float(entry) + direction * 0.05 * risk_dist
+    else:
+        be_buffer = 0.10 if swing_only else 0.05
+        candidate = float(entry) + direction * be_buffer * risk_dist
 
-    if swing_only and len(htf_candles) >= 5:
-        swings_hi, swings_lo = confirmed_pivots(htf_candles[-60:], left=2, right=2)
-        if side == "long":
-            valid = [lvl - buf_atr * atr_htf for lvl in swings_lo if (lvl - buf_atr * atr_htf) < last_close]
-            if valid:
-                candidate = max(candidate, max(valid))
-        else:
-            valid = [lvl + buf_atr * atr_htf for lvl in swings_hi if (lvl + buf_atr * atr_htf) > last_close]
-            if valid:
-                candidate = min(candidate, min(valid))
+        if swing_only and len(htf_candles) >= 5:
+            swings_hi, swings_lo = confirmed_pivots(htf_candles[-60:], left=2, right=2)
+            if side == "long":
+                valid = [lvl - buf_atr * atr_htf for lvl in swings_lo if (lvl - buf_atr * atr_htf) < last_close]
+                if valid:
+                    candidate = max(candidate, max(valid))
+            else:
+                valid = [lvl + buf_atr * atr_htf for lvl in swings_hi if (lvl + buf_atr * atr_htf) > last_close]
+                if valid:
+                    candidate = min(candidate, min(valid))
 
     if side == "long":
         if candidate > float(current_stop) + 1e-9 and candidate < last_close:

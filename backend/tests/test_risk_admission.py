@@ -85,3 +85,30 @@ def test_above_default_limits_and_pair_limit():
         check([exposure("A", risk=40)], exposure("A", "short", risk=40), allow_same_pair=True, pair_limit=0.005 * 1.5,
               order_limit=0.005, portfolio_limit=0.04)
     check([exposure("A", risk=40)], exposure("A", "short", risk=40), allow_same_pair=True, pair_limit=0.02)
+
+
+def test_zero_risk_exposure_allowed_for_be_and_rejected_for_candidate():
+    # BE-locked existing exposure (risk=0.0) frees portfolio risk budget
+    be_rows = [exposure(f"P{i}", risk=0.0, notional=100) for i in range(8)]
+    check(be_rows, exposure("NEW", risk=50, notional=100), portfolio_limit=0.005, order_limit=0.005, beta_limit=10)
+
+    # Candidate with risk=0.0 or bool risk in exposures is still rejected
+    with pytest.raises(AdmissionRejected, match="missing or invalid exposure"):
+        check([exposure("A", risk=0.0)], exposure("B", risk=0.0))
+    with pytest.raises(AdmissionRejected, match="missing or invalid exposure"):
+        check([exposure("A", risk=False)], exposure("B", risk=50))
+
+    # BE-locked exposure still counts toward pair occupied, gross notional, BTC-beta, and currency limits
+    with pytest.raises(AdmissionRejected, match="pair already occupied"):
+        check([exposure("A", risk=0.0)], exposure("A", risk=50))
+    with pytest.raises(AdmissionRejected, match="gross notional limit"):
+        check([exposure("A", risk=0.0, notional=19500)], exposure("B", risk=50, notional=1000))
+    with pytest.raises(AdmissionRejected, match="BTC-beta direction limit"):
+        check([exposure(f"P{i}", risk=0.0, notional=100) for i in range(3)], exposure("NEW", risk=50, notional=100))
+    with pytest.raises(AdmissionRejected, match="currency direction limit"):
+        check(
+            [exposure("EURUSD", risk=0.0, notional=100), exposure("EURGBP", risk=0.0, notional=100)],
+            exposure("EURJPY", risk=50, notional=100),
+            cluster="currency",
+            beta_limit=2,
+        )

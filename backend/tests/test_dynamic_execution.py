@@ -514,3 +514,235 @@ def test_broken_historical_and_wick_swept_pivots_do_not_block_room_to_run():
     )
     assert blocked_long["stage"] == "blocked"
     assert blocked_long["blocked_reason"].startswith("room_to_run:0.75R<1.20R")
+
+
+def test_be_activate_r_early_breakeven_and_none_legacy_behavior():
+    htf = _htf_with_pivot_high(115.0, count=20, base=100.0)
+    plan_be = {
+        "strategy": "ema_pullback",
+        "risk_dist": 2.0,
+        "initial_stop": 98.0,
+        "atr_htf": 1.0,
+        "trail_enabled": True,
+        "trail_activate_r": 1.5,
+        "trail_swing_only": True,
+        "trail_buffer_atr": 0.2,
+        "be_activate_r": 1.0,
+    }
+    # +1.1R close (102.2): below trail_activate_r=1.5, but clears be_activate_r=1.0 -> early BE + 0.05R
+    bars_11r = list(htf[:-1]) + [Candle(htf[-1].time, 101.0, 102.3, 100.9, 102.2, 10.0)]
+    early = ep.compute_trailing_stop(plan_be, "long", 100.0, 98.0, bars_11r)
+    assert early == pytest.approx(100.1)
+
+    # Short symmetry: entry=100, stop=102 (R=2.0), close=97.8 (+1.1R) -> 100 - 0.05*2 = 99.9
+    short_plan = {**plan_be, "initial_stop": 102.0}
+    bars_short = list(htf[:-1]) + [Candle(htf[-1].time, 99.0, 99.1, 97.7, 97.8, 10.0)]
+    assert ep.compute_trailing_stop(short_plan, "short", 100.0, 102.0, bars_short) == pytest.approx(99.9)
+
+    # be_activate_r=None preserves legacy behavior (no move before trail_activate_r=1.5)
+    legacy_policy = ep.ExecutionPolicy(be_activate_r=None, trail_activate_r=1.5)
+    legacy_plan = {**plan_be, "be_activate_r": None}
+    assert ep.compute_trailing_stop(legacy_plan, "long", 100.0, 98.0, bars_11r, legacy_policy) is None
+
+
+def test_donchian_partial_tp_and_immutable_baseline_2r():
+    pol = ep.DEFAULT_POLICIES["donchian_ts_momentum"]
+    assert pol.partial_tp_enabled is True
+    assert pol.partial_tp_r == pytest.approx(1.0)
+    assert pol.partial_fraction == pytest.approx(0.5)
+    assert pol.be_activate_r == pytest.approx(1.0)
+
+    bars = _htf_with_pivot_high(110.0, count=20, base=100.0)
+    plan_don = ep.build_execution_plan(
+        strategy="donchian_ts_momentum",
+        side="long",
+        entry=102.0,
+        stop=100.0,
+        target=None,
+        as_of=BASE + 20 * H4,
+        candles_htf=bars,
+    )
+    assert plan_don["partial_enabled"] is True
+    assert plan_don["tp1"] == pytest.approx(104.0)  # +1.0R
+    assert plan_don["tp2"] is None
+    assert plan_don["baseline_2r"] == {
+        "side": "long",
+        "entry": 102.0,
+        "stop": 100.0,
+        "target": None,
+        "risk_dist": 2.0,
+    }
+
+    plan_ema = ep.build_execution_plan(
+        strategy="ema_pullback",
+        side="long",
+        entry=100.0,
+        stop=98.0,
+        target=104.0,
+        as_of=BASE + 20 * H4,
+        candles_htf=_htf_with_pivot_high(104.8, count=20, base=100.0),
+    )
+    assert plan_ema["baseline_2r"]["target"] == pytest.approx(104.0)
+
+
+def test_runner_reserve_releases_be_risk_only_when_stop_on_broker_and_past_entry(monkeypatch):
+    close_t = BASE + 40 * H4
+    for offset in (0, H4, 2 * H4):
+        d = datetime.fromtimestamp(close_t + offset, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        runner.snapshot_opening_equity("10000", d, "s")
+    htf = _htf_with_pivot_high(115.0, count=25, base=100.0)
+    htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
+
+    # Insert existing open position consuming 100% of default portfolio_limit (400 / 10000 = 4%)
+    with db.Session.begin() as s:
+        s.add(
+            RunnerPosition(
+                id="pos-be-1",
+                venue="mexc",
+                account="mexc_paper",
+                symbol="ETH_USDT",
+                strategy="ema_pullback",
+                side="long",
+                status="open",
+                size=1.0,
+                entry=100.0,
+                stop=100.0,  # at entry, but stop_on_broker=False initially
+                target=110.0,
+                risk=400.0,
+                notional=1000.0,
+                stop_on_broker=False,
+                order_id="ord-be-1",
+                opened_at=close_t - H4,
+            )
+        )
+
+    ready = {"state": "ready", "checklist": [], "side": "long", "entry": 100.0, "SL": 98.0, "TP": 104.0, "size": 20.0}
+    monkeypatch.setattr(runner.strategies, "evaluate", lambda c, ctx, *a, **k: dict(ready))
+    broker = MexcPaperBroker(now=close_t + 10)
+
+    # stop_on_broker=False -> risk still counts -> portfolio risk limit blocks new entry
+    res_blocked = runner.process_close(
+        venue="mexc", account="mexc_paper", symbol="BTC_USDT", strategy="ema_pullback",
+        timeframe=H4, candle_close=close_t, candles=htf, mode="paper", broker=broker,
+        size=20.0, equity=10000.0, equity_at=datetime.fromtimestamp(close_t, timezone.utc),
+        now=close_t + 10, pair_policy="per_plugin",
+    )
+    assert res_blocked["status"] == "blocked"
+    assert "portfolio risk limit" in res_blocked["reason"]
+
+    # stop_on_broker=True, stop < entry -> risk still counts -> still blocked
+    with db.Session.begin() as s:
+        s.execute(text("UPDATE runner_positions SET stop_on_broker = true, stop = 99.0 WHERE id = 'pos-be-1'"))
+    res_blocked2 = runner.process_close(
+        venue="mexc", account="mexc_paper", symbol="BTC_USDT", strategy="ema_pullback",
+        timeframe=H4, candle_close=close_t + H4, candles=[*htf, Candle(close_t, 100.0, 100.5, 99.5, 100.1, 10.0)],
+        mode="paper", broker=broker, size=20.0, equity=10000.0,
+        equity_at=datetime.fromtimestamp(close_t + H4, timezone.utc), now=close_t + H4 + 10, pair_policy="per_plugin",
+    )
+    assert res_blocked2["status"] == "blocked"
+    assert "portfolio risk limit" in res_blocked2["reason"]
+
+    # stop_on_broker=True AND stop >= entry -> BE risk released to 0.0 -> new entry admitted
+    with db.Session.begin() as s:
+        s.execute(text("UPDATE runner_positions SET stop_on_broker = true, stop = 100.2 WHERE id = 'pos-be-1'"))
+    with symbol_scope("BTC_USDT"):
+        paper.sync_paper_quote(Market(100.0))
+    broker.now = close_t + 2 * H4 + 10
+    res_ok = runner.process_close(
+        venue="mexc", account="mexc_paper", symbol="BTC_USDT", strategy="ema_pullback",
+        timeframe=H4, candle_close=close_t + 2 * H4,
+        candles=[*htf, Candle(close_t, 100.0, 100.5, 99.5, 100.1, 10.0), Candle(close_t + H4, 100.1, 100.5, 99.6, 100.2, 10.0)],
+        mode="paper", broker=broker, size=20.0, equity=10000.0,
+        equity_at=datetime.fromtimestamp(close_t + 2 * H4, timezone.utc), now=close_t + 2 * H4 + 10, pair_policy="per_plugin",
+    )
+    assert res_ok["status"] == "opened", res_ok
+
+
+def test_weekend_flatten_fx_closes_non_be_only_on_exness_friday_20utc(monkeypatch):
+    # 2026-04-10 is a Friday
+    fri_16 = int(datetime(2026, 4, 10, 16, 0, tzinfo=timezone.utc).timestamp())
+    fri_20 = int(datetime(2026, 4, 10, 20, 0, tzinfo=timezone.utc).timestamp())
+    d = datetime(2026, 4, 10, 0, 0, tzinfo=timezone.utc)
+    assert runner.snapshot_opening_equity("10000", d, "s")
+
+    htf_16 = [Candle(fri_16 - (20 - i) * H4, 1.1000, 1.1010, 1.0990, 1.1000, 10.0) for i in range(20)]
+    htf_20 = [*htf_16, Candle(fri_16, 1.1000, 1.1010, 1.0990, 1.1000, 10.0)]
+
+    closed_calls = []
+
+    class StubBroker:
+        def close(self, key, symbol, side, size):
+            closed_calls.append((key, symbol, side, size))
+            return {"net_pnl": 12.5, "source": "stub_fx"}
+
+    monkeypatch.setattr(runner.strategies, "evaluate", lambda c, ctx, *a, **k: {"state": "no_signal", "checklist": []})
+
+    def _insert_pos(pid, venue, account, stop, stop_on_broker=True):
+        with db.Session.begin() as s:
+            s.add(
+                RunnerPosition(
+                    id=pid, venue=venue, account=account, symbol="EURUSD", strategy="ema_pullback",
+                    side="long", status="open", size=0.1, entry=1.1000, stop=stop, target=1.1100,
+                    risk=50.0, notional=11000.0, stop_on_broker=stop_on_broker, order_id=f"ord-{pid}",
+                    opened_at=fri_16 - 2 * H4, execution_plan={"strategy": "ema_pullback", "trail_enabled": False},
+                )
+            )
+
+    pol_on = ep.ExecutionPolicy(weekend_flatten_fx=True, trail_enabled=False)
+    pol_off = ep.ExecutionPolicy(weekend_flatten_fx=False, trail_enabled=False)
+
+    # 1. Friday 16:00 UTC (< 20:00) -> stays open
+    _insert_pos("fx-1", "exness", "exness_demo", stop=1.0950)
+    res_16 = runner.process_close(
+        venue="exness", account="exness_demo", symbol="EURUSD", strategy="ema_pullback",
+        timeframe=H4, candle_close=fri_16, candles=htf_16, mode="demo", broker=StubBroker(),
+        size=0.1, equity=10000.0, equity_at=d, c6_passed=True, now=fri_16 + 5, execution_policy=pol_on,
+    )
+    assert res_16["status"] == "no_signal"
+    assert closed_calls == []
+
+    # 2. Friday 20:00 UTC with weekend_flatten_fx=False -> stays open
+    res_off = runner.process_close(
+        venue="exness", account="exness_demo", symbol="EURUSD", strategy="ema_pullback",
+        timeframe=H4, candle_close=fri_20, candles=htf_20, mode="demo", broker=StubBroker(),
+        size=0.1, equity=10000.0, equity_at=d, c6_passed=True, now=fri_20 + 5, execution_policy=pol_off,
+    )
+    assert res_off["status"] == "no_signal"
+    assert closed_calls == []
+
+    # 3. Friday 20:00 UTC with weekend_flatten_fx=True and non-BE stop -> flattened
+    with db.Session.begin() as s:
+        s.execute(text("DELETE FROM runner_evaluations"))
+    res_on = runner.process_close(
+        venue="exness", account="exness_demo", symbol="EURUSD", strategy="ema_pullback",
+        timeframe=H4, candle_close=fri_20, candles=htf_20, mode="demo", broker=StubBroker(),
+        size=0.1, equity=10000.0, equity_at=d, c6_passed=True, now=fri_20 + 5, execution_policy=pol_on,
+    )
+    assert res_on == {"status": "exit", "reason": "weekend_flatten"}
+    assert len(closed_calls) == 1
+
+    # 4. Friday 20:00 UTC with BE-locked stop -> NOT flattened
+    with db.Session.begin() as s:
+        s.execute(text("DELETE FROM runner_evaluations"))
+        s.execute(text("DELETE FROM runner_positions"))
+    _insert_pos("fx-be", "exness", "exness_demo", stop=1.1005, stop_on_broker=True)
+    res_be = runner.process_close(
+        venue="exness", account="exness_demo", symbol="EURUSD", strategy="ema_pullback",
+        timeframe=H4, candle_close=fri_20, candles=htf_20, mode="demo", broker=StubBroker(),
+        size=0.1, equity=10000.0, equity_at=d, c6_passed=True, now=fri_20 + 5, execution_policy=pol_on,
+    )
+    assert res_be["status"] == "no_signal"
+    assert len(closed_calls) == 1
+
+    # 5. Friday 20:00 UTC on venue='mexc' -> NOT flattened
+    with db.Session.begin() as s:
+        s.execute(text("DELETE FROM runner_evaluations"))
+        s.execute(text("DELETE FROM runner_positions"))
+    _insert_pos("mexc-1", "mexc", "mexc_paper", stop=1.0950, stop_on_broker=True)
+    res_mexc = runner.process_close(
+        venue="mexc", account="mexc_paper", symbol="EURUSD", strategy="ema_pullback",
+        timeframe=H4, candle_close=fri_20, candles=htf_20, mode="paper", broker=StubBroker(),
+        size=0.1, equity=10000.0, equity_at=d, now=fri_20 + 5, execution_policy=pol_on,
+    )
+    assert res_mexc["status"] == "no_signal"
+    assert len(closed_calls) == 1

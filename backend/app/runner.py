@@ -67,8 +67,22 @@ def _locked(account):
             conn.rollback()
             raise
 
-def _now(now):
+def _now(now=None):
     return int(time.time()) if now is None else int(now)
+
+
+def _is_be_locked(pos):
+    if pos["status"] != "open" or not bool(pos.get("stop_on_broker")):
+        return False
+    side = pos["side"]
+    stop = float(pos["stop"])
+    entry = float(pos["entry"])
+    return (side == "long" and stop >= entry) or (side == "short" and stop <= entry)
+
+
+def _is_friday_flatten_window(candle_close: int) -> bool:
+    dt = datetime.fromtimestamp(int(candle_close), timezone.utc)
+    return dt.weekday() == 4 and dt.hour >= 20
 
 def _active(conn, account, symbol, strategy=None):
     """Active row on the pair; with `strategy`, only that plugin's own row."""
@@ -262,11 +276,36 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         close_position(held["id"], "channel_exit", broker, now)
         return {"status": "exit"}
     if own and held["status"] == "open" and execution_policy is not None and not gaps and candles:
+        plan_cur = held.get("execution_plan") or {}
         new_stop = compute_trailing_stop(
-            held.get("execution_plan") or {}, held["side"], held["entry"], held["stop"], candles, execution_policy
+            plan_cur, held["side"], held["entry"], held["stop"], candles, execution_policy
         )
         if new_stop is not None:
-            _apply_trailing_stop(held, new_stop, broker)
+            risk_dist = float(plan_cur.get("risk_dist") or abs(float(held["entry"]) - float(plan_cur.get("initial_stop", held["stop"]))))
+            activate_r = float(plan_cur.get("trail_activate_r", execution_policy.trail_activate_r))
+            direction = 1 if held["side"] == "long" else -1
+            trail_reached = bool(
+                plan_cur.get("trail_activated")
+                or plan_cur.get("tp1_done")
+                or (risk_dist > 0 and direction * (float(candles[-1].close) - float(held["entry"])) / risk_dist >= activate_r)
+            )
+            if _apply_trailing_stop(held, new_stop, broker, trail_activated=trail_reached, now=now):
+                held = {**held, "stop": new_stop}
+    if (
+        own
+        and held["status"] == "open"
+        and venue == "exness"
+        and execution_policy is not None
+        and getattr(execution_policy, "weekend_flatten_fx", False)
+        and _is_friday_flatten_window(candle_close)
+        and not _is_be_locked(held)
+    ):
+        with _locked(account) as conn:
+            _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
+                   order_id=held["order_id"], would_block=would_block, planned=planned)
+        _done(ev["id"], "weekend_flatten")
+        close_position(held["id"], "weekend_flatten", broker, now)
+        return {"status": "exit", "reason": "weekend_flatten"}
     plan = None
     if evaluation.get("state") == "ready" and execution_policy is not None and getattr(execution_policy, "enabled", False):
         plan = build_execution_plan(
@@ -346,9 +385,28 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
     initial_status = "staging" if staged else "pending"
 
     def read(conn):
-        rows = conn.execute(select(POS.c.symbol, POS.c.side, POS.c.risk, POS.c.notional)
-                            .where(POS.c.account == ev["account"], POS.c.status.in_(ACTIVE))).all()
-        return equity, [Exposure(*r) for r in rows], beta_candles or {}, ev["candle_close"], ev["timeframe"]
+        rows = conn.execute(
+            select(
+                POS.c.symbol,
+                POS.c.side,
+                POS.c.risk,
+                POS.c.notional,
+                POS.c.status,
+                POS.c.stop_on_broker,
+                POS.c.entry,
+                POS.c.stop,
+            ).where(POS.c.account == ev["account"], POS.c.status.in_(ACTIVE))
+        ).mappings().all()
+        exposures = [
+            Exposure(
+                r["symbol"],
+                r["side"],
+                0.0 if _is_be_locked(r) else float(r["risk"]),
+                r["notional"],
+            )
+            for r in rows
+        ]
+        return equity, exposures, beta_candles or {}, ev["candle_close"], ev["timeframe"]
 
     def write(conn, _candidate):
         with OrmSession(bind=conn) as s:
@@ -511,7 +569,7 @@ def _cancel_staging(account, position_id, now, reason):
     return True
 
 
-def _apply_trailing_stop(pos, new_stop, broker):
+def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=None):
     next_stop = float(new_stop)
     if (pos["side"] == "long" and next_stop <= float(pos["stop"]) + 1e-9) or (
         pos["side"] == "short" and next_stop >= float(pos["stop"]) - 1e-9
@@ -534,7 +592,10 @@ def _apply_trailing_stop(pos, new_stop, broker):
             return False
         plan = dict(cur.get("execution_plan") or {})
         plan["current_stop"] = next_stop
-        plan["trail_activated"] = True
+        if trail_activated:
+            plan["trail_activated"] = True
+        else:
+            plan["be_activated"] = True
         upd = conn.execute(
             update(POS)
             .where(POS.c.id == pos["id"], POS.c.status == "open")
@@ -542,7 +603,7 @@ def _apply_trailing_stop(pos, new_stop, broker):
         )
         if upd.rowcount == 1:
             with OrmSession(bind=conn) as s:
-                notify_runner_stop_update(s, cur, float(cur["stop"]), next_stop, _now())
+                notify_runner_stop_update(s, cur, float(cur["stop"]), next_stop, _now(now))
                 s.flush()
     return True
 
