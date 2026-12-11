@@ -12,6 +12,7 @@ from .db import (
     EvaluationTrace,
     ExnessDeal,
     ExnessExecutionState,
+    ForexInstrumentState,
     MarketCandle,
     PaperTrade,
     PaperWallet,
@@ -59,10 +60,13 @@ def _num(value):
 
 
 def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
-    """Fetch latest bid/fair/close mark per symbol without N+1 queries."""
+    """Fetch latest bid/ask/fair marks per symbol without N+1 queries.
+
+    Returns dict[(market, symbol)] -> (bid_px, ask_px, mark_time).
+    """
     from .exness_quotes import quotes
 
-    marks: dict[tuple[str, str], tuple[float, int | None]] = {}
+    marks: dict[tuple[str, str], tuple[float, float, int | None]] = {}
     if futures_syms:
         for wallet in session.scalars(select(PaperWallet)).all():
             if not (1 <= wallet.id <= len(FUTURES_SYMBOLS)):
@@ -70,11 +74,15 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
             sym = FUTURES_SYMBOLS[wallet.id - 1]
             if sym not in futures_syms or not isinstance(wallet.quote, dict):
                 continue
-            price = _num(wallet.quote.get("fairPrice")) or _num(wallet.quote.get("lastPrice"))
+            fair = _num(wallet.quote.get("fairPrice")) or _num(wallet.quote.get("lastPrice"))
+            bid = _num(wallet.quote.get("bid1")) or fair
+            ask = _num(wallet.quote.get("ask1")) or fair
             ts = wallet.quote.get("time")
             mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
-            if price is not None:
-                marks[("futures", sym)] = (price, mark_time)
+            if bid is not None and ask is not None:
+                marks[("futures", sym)] = (bid, ask, mark_time)
+            elif fair is not None:
+                marks[("futures", sym)] = (fair, fair, mark_time)
         missing_fut = futures_syms - {sym for market, sym in marks if market == "futures"}
         for sym in missing_fut:
             variants = tuple({sym, sym.replace("_", "/") + ":USDT"})
@@ -91,20 +99,31 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
             if candle is not None:
                 close_px = _num(candle.close)
                 if close_px is not None:
-                    marks[("futures", sym)] = (close_px, int(candle.time))
+                    marks[("futures", sym)] = (close_px, close_px, int(candle.time))
 
-    if forex_syms:
-        for sym in list(forex_syms):
+    # Preload common USD quote legs so cross pairs (EURJPY, EURGBP, GBPJPY) can convert PnL to USD.
+    fx_lookup_syms = set(forex_syms)
+    for s in list(forex_syms):
+        if len(s) == 6 and s.isalpha() and not s.endswith("USD"):
+            q_ccy = s[3:]
+            fx_lookup_syms.add(f"USD{q_ccy}")
+            fx_lookup_syms.add(f"{q_ccy}USD")
+
+    if fx_lookup_syms:
+        for sym in list(fx_lookup_syms):
             snap = quotes.snapshot(sym)
             q = snap.get("quote") if isinstance(snap, dict) else None
             if isinstance(q, dict):
-                px = _num(q.get("bid")) or _num(q.get("ask"))
+                bid = _num(q.get("bid"))
+                ask = _num(q.get("ask"))
+                px_b = bid or ask
+                px_a = ask or bid
                 ts = q.get("time")
                 mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
-                if px is not None:
-                    marks[("forex", sym)] = (px, mark_time)
+                if px_b is not None and px_a is not None:
+                    marks[("forex", sym)] = (px_b, px_a, mark_time)
 
-        missing_fx = forex_syms - {sym for market, sym in marks if market == "forex"}
+        missing_fx = fx_lookup_syms - {sym for market, sym in marks if market == "forex"}
         if missing_fx:
             latest_times = (
                 select(
@@ -128,14 +147,39 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
                 ).where(
                     WorkspaceCandle.workspace_id == "exness_forex",
                     WorkspaceCandle.timeframe == "15m",
-                    WorkspaceCandle.price_type == "bid",
                 )
             ).all()
+            by_sym_pt: dict[str, dict[str, WorkspaceCandle]] = {}
             for candle in fx_rows:
-                close_px = _num(candle.close)
-                if close_px is not None:
-                    marks[("forex", candle.symbol)] = (close_px, int(candle.time))
+                by_sym_pt.setdefault(candle.symbol, {})[candle.price_type] = candle
+            for sym, pts in by_sym_pt.items():
+                b_c = pts.get("bid")
+                a_c = pts.get("ask")
+                b_px = _num(b_c.close) if b_c else (_num(a_c.close) if a_c else None)
+                a_px = _num(a_c.close) if a_c else b_px
+                t_val = int((b_c or a_c).time) if (b_c or a_c) else None
+                if b_px is not None and a_px is not None:
+                    marks[("forex", sym)] = (b_px, a_px, t_val)
     return marks
+
+
+def _fx_quote_to_usd(symbol: str, marks: dict, fallback_px: float | None = None) -> float | None:
+    if not isinstance(symbol, str) or len(symbol) != 6:
+        return None
+    base, q_ccy = symbol[:3].upper(), symbol[3:].upper()
+    if q_ccy == "USD":
+        return 1.0
+    if base == "USD":
+        ref = marks.get(("forex", symbol))
+        px = ((ref[0] + ref[1]) / 2.0) if ref else fallback_px
+        return (1.0 / px) if px and px > 0 else None
+    direct = marks.get(("forex", f"{q_ccy}USD"))
+    if direct:
+        return (direct[0] + direct[1]) / 2.0
+    inv = marks.get(("forex", f"USD{q_ccy}"))
+    if inv and (inv[0] + inv[1]) > 0:
+        return 2.0 / (inv[0] + inv[1])
+    return None
 
 
 def normalized(source, identity, values, *, extra=None):
@@ -162,6 +206,26 @@ def orders():
         ).all()
         states = session.scalars(select(ExnessExecutionState)).all()
         deals = session.scalars(select(ExnessDeal)).all()
+        fx_instruments = session.scalars(
+            select(ForexInstrumentState).where(ForexInstrumentState.workspace_id == "exness_forex")
+        ).all()
+        fx_contract_sizes: dict[str, float] = {}
+        for inst in fx_instruments:
+            snap = inst.snapshot if isinstance(inst.snapshot, dict) else {}
+            cs = _num(snap.get("contract_size") or (snap.get("trading_conditions") or {}).get("contract_size"))
+            if cs and cs > 0:
+                fx_contract_sizes[inst.symbol] = cs
+
+        exness_open_meta: dict[tuple[str, str], dict] = {}
+        for state in states:
+            for bpos in (state.snapshot or {}).get("broker", {}).get("positions", []):
+                bpid = str(bpos.get("position_id") or "")
+                if not bpid:
+                    continue
+                exness_open_meta[(state.account, bpid)] = {
+                    "commission": _num(bpos.get("commission")) or 0.0,
+                    "swap": _num(bpos.get("swap")) or 0.0,
+                }
 
         mexc_by_trade_id = {
             str(rp.broker_order_id): rp for rp in runner_rows if rp.venue == "mexc" and rp.broker_order_id
@@ -195,16 +259,22 @@ def orders():
         for trade in futures:
             rp = mexc_by_trade_id.get(str(trade.id))
             is_open = trade.exit_time is None
+            qty = _num(trade.quantity) or 0.0
+            entry_fee = _num(trade.entry_fee) or 0.0
+            funding_cost = _num(trade.funding_cost) or 0.0
             risk_amt = _num(rp.risk) if rp and rp.risk else None
-            if risk_amt is None and trade.entry and trade.stop and trade.quantity:
-                risk_amt = abs(float(trade.entry) - float(trade.stop)) * float(trade.quantity)
-            mark_px = live_marks.get(("futures", trade.symbol), (None, None))[0] if is_open else None
+            if risk_amt is None and trade.entry and trade.stop and qty > 0:
+                risk_amt = abs(float(trade.entry) - float(trade.stop)) * qty + abs(entry_fee)
+            fut_mark_tuple = live_marks.get(("futures", trade.symbol)) if is_open else None
+            mark_px = None
+            if fut_mark_tuple is not None:
+                mark_px = fut_mark_tuple[0] if trade.side == "long" else fut_mark_tuple[1]
             floating_pnl = None
             floating_r = None
-            if is_open and mark_px is not None and trade.entry and trade.quantity:
+            if is_open and mark_px is not None and trade.entry and qty > 0:
                 sign = 1.0 if trade.side == "long" else -1.0
-                gross = sign * float(trade.quantity) * (mark_px - float(trade.entry))
-                floating_pnl = round(gross - float(trade.entry_fee or 0.0) - float(trade.funding_cost or 0.0), 4)
+                gross = sign * qty * (mark_px - float(trade.entry))
+                floating_pnl = round(gross - entry_fee - funding_cost, 4)
                 if risk_amt and risk_amt > 0:
                     floating_r = round(floating_pnl / risk_amt, 3)
 
@@ -234,6 +304,9 @@ def orders():
                 extra={
                     "trace_id": rp.trace_id if rp else None,
                     "risk_amount": round(risk_amt, 4) if risk_amt is not None else None,
+                    "usd_per_price_unit": round(qty, 8) if qty > 0 else None,
+                    "commission": round(-entry_fee, 4) if is_open else None,
+                    "swap": round(-funding_cost, 4) if is_open else None,
                     "current_price": mark_px,
                     "floating_pnl": floating_pnl,
                     "floating_r": floating_r,
@@ -274,7 +347,8 @@ def orders():
             if is_open_shadow:
                 mark_pair = shadow_marks.get((market_name, trace.symbol))
                 if mark_pair is not None:
-                    cand_px, cand_ts = mark_pair
+                    cand_bid, cand_ask, cand_ts = mark_pair
+                    cand_px = cand_ask if side_val == "short" else cand_bid
                     if cand_ts is None or cand_ts >= (trace.as_of or 0):
                         mark_price = cand_px
                 if (
@@ -384,26 +458,51 @@ def orders():
                     pos_entry = _num(position.get("open_price"))
                     pos_stop = _num(position.get("stop")) or (rp_fx.stop if rp_fx else None)
                     pos_target = _num(position.get("target")) or (rp_fx.target if rp_fx else None)
-                    fx_risk_amt = _num(rp_fx.risk) if rp_fx and rp_fx.risk else None
-                    fx_mark = (
-                        live_marks.get(("forex", symbol), (None, None))[0]
-                        if position.get("status") == "open"
+                    lots = _num(position.get("volume"))
+                    contract_sz = fx_contract_sizes.get(symbol) or (100.0 if symbol == "XAUUSD" else 100_000.0)
+                    q2usd = _fx_quote_to_usd(symbol, live_marks, pos_entry)
+                    usd_per_price_unit = (
+                        round(lots * contract_sz * q2usd, 4)
+                        if lots is not None and lots > 0 and q2usd is not None and q2usd > 0
                         else None
                     )
+                    meta_costs = exness_open_meta.get((account, pid), {})
+                    fx_comm = float(meta_costs.get("commission") or 0.0)
+                    fx_swap = float(meta_costs.get("swap") or 0.0)
+
+                    # Actual SL dollar risk for the real filled lot size (+ entry commission).
+                    if (
+                        usd_per_price_unit is not None
+                        and pos_entry is not None
+                        and pos_stop is not None
+                        and abs(pos_entry - pos_stop) > 0
+                    ):
+                        fx_risk_amt = abs(pos_entry - pos_stop) * usd_per_price_unit + abs(fx_comm)
+                    else:
+                        fx_risk_amt = _num(rp_fx.risk) if rp_fx and rp_fx.risk else None
+
+                    fx_mark_tuple = live_marks.get(("forex", symbol)) if position.get("status") == "open" else None
+                    fx_mark = None
+                    if fx_mark_tuple is not None:
+                        fx_mark = fx_mark_tuple[1] if pos_side_val == "short" else fx_mark_tuple[0]
+
                     fx_floating_r = None
                     fx_floating_pnl = None
                     if (
                         position.get("status") == "open"
                         and fx_mark is not None
                         and pos_entry is not None
-                        and pos_stop is not None
                         and pos_side_val in ("long", "short")
-                        and abs(pos_entry - pos_stop) > 0
                     ):
                         sign = 1.0 if pos_side_val == "long" else -1.0
-                        fx_floating_r = round(sign * (fx_mark - pos_entry) / abs(pos_entry - pos_stop), 3)
-                        if fx_risk_amt and fx_risk_amt > 0:
-                            fx_floating_pnl = round(fx_floating_r * fx_risk_amt, 2)
+                        if usd_per_price_unit is not None:
+                            fx_floating_pnl = round(sign * (fx_mark - pos_entry) * usd_per_price_unit + fx_comm + fx_swap, 2)
+                            if fx_risk_amt and fx_risk_amt > 0:
+                                fx_floating_r = round(fx_floating_pnl / fx_risk_amt, 3)
+                        elif pos_stop is not None and abs(pos_entry - pos_stop) > 0:
+                            fx_floating_r = round(sign * (fx_mark - pos_entry) / abs(pos_entry - pos_stop), 3)
+                            if fx_risk_amt and fx_risk_amt > 0:
+                                fx_floating_pnl = round(fx_floating_r * fx_risk_amt, 2)
 
                     row = normalized(
                         "forex_broker",
@@ -430,6 +529,9 @@ def orders():
                         extra={
                             "trace_id": rp_fx.trace_id if rp_fx else None,
                             "risk_amount": round(fx_risk_amt, 2) if fx_risk_amt is not None else None,
+                            "usd_per_price_unit": usd_per_price_unit,
+                            "commission": round(fx_comm, 2),
+                            "swap": round(fx_swap, 2),
                             "current_price": fx_mark,
                             "floating_pnl": fx_floating_pnl,
                             "floating_r": fx_floating_r,
@@ -447,7 +549,15 @@ def orders():
             if rp.broker_order_id and (rp.account, str(rp.broker_order_id)) in seen_exness_pids:
                 continue
             fx_r_risk = _num(rp.risk)
-            fx_r_mark = live_marks.get(("forex", rp.symbol), (None, None))[0] if rp.status == "open" else None
+            fx_r_tuple = live_marks.get(("forex", rp.symbol)) if rp.status == "open" else None
+            fx_r_mark = (fx_r_tuple[1] if rp.side == "short" else fx_r_tuple[0]) if fx_r_tuple else None
+            fx_r_units = _num(rp.size)
+            fx_r_q2usd = _fx_quote_to_usd(rp.symbol, live_marks, _num(rp.entry))
+            fx_r_usd_unit = (
+                round(fx_r_units * fx_r_q2usd, 4)
+                if fx_r_units is not None and fx_r_units > 0 and fx_r_q2usd is not None and fx_r_q2usd > 0
+                else None
+            )
             fx_r_float_r = None
             fx_r_float_pnl = None
             if (
@@ -488,6 +598,9 @@ def orders():
                 extra={
                     "trace_id": rp.trace_id,
                     "risk_amount": round(fx_r_risk, 2) if fx_r_risk is not None else None,
+                    "usd_per_price_unit": fx_r_usd_unit,
+                    "commission": 0.0,
+                    "swap": 0.0,
                     "current_price": fx_r_mark,
                     "floating_pnl": fx_r_float_pnl,
                     "floating_r": fx_r_float_r,

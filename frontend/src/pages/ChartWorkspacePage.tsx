@@ -1299,6 +1299,8 @@ export function ChartWorkspacePage({
               overlays={overlays}
               ghostLines={ghostLines}
               activePositionOverlay={activePositionOverlay}
+              openPositions={pairActiveOrders}
+              selectedOrderId={inspectedFocus?.order?.id ?? null}
               focusTimestamp={inspectedFocus?.asOfTs ?? null}
               focusMarkerLabel={
                 inspectedFocus
@@ -1319,6 +1321,7 @@ export function ChartWorkspacePage({
                 const found = pairActiveOrders.find((o) => o.id === orderId);
                 if (found) void inspectOrder(found, true);
               }}
+              onSelectPosition={(ord) => void inspectOrder(ord, true)}
             />
             <OrderQuickSwitcherBar
               pair={pair}

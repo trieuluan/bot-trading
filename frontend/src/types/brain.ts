@@ -193,6 +193,9 @@ export interface UnifiedOrderRow {
   floating_r?: number | null;
   floating_pnl?: number | null;
   risk_amount?: number | null;
+  usd_per_price_unit?: number | null;
+  commission?: number | null;
+  swap?: number | null;
   cost_to_risk_r?: number | null;
   is_shadow_tracking?: boolean;
   trace_id?: string | null;

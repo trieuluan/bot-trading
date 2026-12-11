@@ -1,4 +1,4 @@
-import { ArrowRight, Lock, RefreshCw } from 'lucide-react';
+import { ArrowRight, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CandlestickSeries,
@@ -19,9 +19,19 @@ import {
 } from 'lightweight-charts';
 import type { Candle } from '../../types/trading';
 import type { UnifiedPair } from '../../lib/shell-config';
-import type { ChartTimeframe, GhostOrderLine, StrategyEvaluation } from '../../types/brain';
+import type {
+  ChartTimeframe,
+  GhostOrderLine,
+  StrategyEvaluation,
+  UnifiedOrderRow,
+} from '../../types/brain';
 import { formatAccountMoney, type LiveChartTick, type LiveFormingCandle } from '../../lib/c7-api';
 import { formatPairPrice } from '../../lib/brain-data';
+import { clusterEntryTags } from '../../lib/chart-tags';
+import {
+  ChartPositionClusterTag,
+  computeLiveOrderMetrics,
+} from './ChartPositionClusterTag';
 
 export interface ChartPositionOverlay {
   env: 'paper' | 'demo' | 'live' | 'shadow';
@@ -53,6 +63,8 @@ interface WorkspaceChartCanvasProps {
   overlays: ChartOverlayToggles;
   ghostLines?: GhostOrderLine[];
   activePositionOverlay?: ChartPositionOverlay | null;
+  openPositions?: UnifiedOrderRow[];
+  selectedOrderId?: string | null;
   focusTimestamp?: number | null;
   focusMarkerLabel?: string | null;
   heightClass?: string;
@@ -63,6 +75,7 @@ interface WorkspaceChartCanvasProps {
   onLiveBarUpdate?: (bar: LiveFormingCandle) => void;
   onLoadMore?: () => void;
   onSelectGhostOrder?: (orderId: string) => void;
+  onSelectPosition?: (order: UnifiedOrderRow) => void;
 }
 
 function computeEma(candles: Candle[], period: number): { time: UTCTimestamp; value: number }[] {
@@ -116,6 +129,8 @@ export function WorkspaceChartCanvas({
   overlays,
   ghostLines = [],
   activePositionOverlay = null,
+  openPositions = [],
+  selectedOrderId = null,
   focusTimestamp = null,
   focusMarkerLabel = null,
   heightClass,
@@ -126,6 +141,7 @@ export function WorkspaceChartCanvas({
   onLiveBarUpdate,
   onLoadMore,
   onSelectGhostOrder,
+  onSelectPosition,
 }: WorkspaceChartCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -134,7 +150,7 @@ export function WorkspaceChartCanvas({
   const ema200SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
-  const currentLineRef = useRef<IPriceLine | null>(null);
+  const [coordTick, setCoordTick] = useState(0);
   const onLoadMoreRef = useRef(onLoadMore);
   const onLiveBarUpdateRef = useRef(onLiveBarUpdate);
   const hasMoreRef = useRef(hasMore);
@@ -262,10 +278,17 @@ export function WorkspaceChartCanvas({
       if (range.from < 35 && hasMoreRef.current && !loadingMoreRef.current) {
         onLoadMoreRef.current?.();
       }
+      setCoordTick((t) => t + 1);
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleLogicalRange);
 
+    const resizeObs = new ResizeObserver(() => {
+      setCoordTick((t) => t + 1);
+    });
+    if (containerRef.current) resizeObs.observe(containerRef.current);
+
     return () => {
+      resizeObs.disconnect();
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleLogicalRange);
       chart.remove();
       chartRef.current = null;
@@ -343,13 +366,10 @@ export function WorkspaceChartCanvas({
       candleSeries.removePriceLine(line);
     }
     priceLinesRef.current = [];
-    if (currentLineRef.current) {
-      candleSeries.removePriceLine(currentLineRef.current);
-      currentLineRef.current = null;
-    }
 
     const posOvl = activePositionOverlay;
     const fmtSignedR = (r: number) => `${r > 0 ? '+' : r < 0 ? '-' : ''}${Math.abs(r).toFixed(2)}R`;
+    const activeEntryPx = posOvl?.entry ?? evaluation.entry;
     const riskDist =
       posOvl && Number.isFinite(posOvl.entry) && Number.isFinite(posOvl.stop)
         ? Math.abs(posOvl.entry - posOvl.stop)
@@ -409,15 +429,15 @@ export function WorkspaceChartCanvas({
       }
     }
 
-    if (overlays.entryZone && evaluation.entry !== null) {
+    if (overlays.entryZone && activeEntryPx !== null) {
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
-          price: evaluation.entry,
+          price: activeEntryPx,
           color: palette.entry,
           lineWidth: 2,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `ENTRY ${formatPairPrice(evaluation.entry, pair.decimals)}`,
+          title: 'ENTRY',
         }),
       );
     }
@@ -432,15 +452,13 @@ export function WorkspaceChartCanvas({
             lineWidth: 1,
             lineStyle: LineStyle.Dotted,
             axisLabelVisible: true,
-            title: `SL GỐC ${formatPairPrice(exec.initial_stop, pair.decimals)}`,
+            title: 'SL GỐC',
           }),
         );
       }
-      const slBaseLabel = exec?.trail_activated
-        ? `SL SWING H4 ${formatPairPrice(evaluation.stop, pair.decimals)}`
-        : `SL ${formatPairPrice(evaluation.stop, pair.decimals)}`;
+      const slBaseLabel = exec?.trail_activated ? 'SL SWING' : 'SL';
       const slSuffix = posOvl
-        ? ` · -1.00R${showMoney && posOvl.riskAmount ? ` · ${formatAccountMoney(-posOvl.riskAmount, moneyCcy, { signed: true })}` : ''}`
+        ? ` -1R${showMoney && posOvl.riskAmount ? ` · ${formatAccountMoney(-posOvl.riskAmount, moneyCcy, { signed: true })}` : ''}`
         : exec?.trail_activated
           ? ''
           : ' (2 ATR)';
@@ -469,7 +487,7 @@ export function WorkspaceChartCanvas({
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
-          title: `TP1 50% ${formatPairPrice(tp1Px, pair.decimals)} · +1.50R${tp1Money}`,
+          title: `TP1 +1.5R${tp1Money}`,
         }),
       );
     }
@@ -482,8 +500,8 @@ export function WorkspaceChartCanvas({
             ? 'TP 2R'
             : 'TP';
       const tpR =
-        riskDist > 0 && posSign !== 0 && evaluation.entry !== null
-          ? (posSign * (evaluation.target - evaluation.entry)) / riskDist
+        riskDist > 0 && posSign !== 0 && activeEntryPx !== null
+          ? (posSign * (evaluation.target - activeEntryPx)) / riskDist
           : null;
       const tpMoney =
         showMoney && posOvl?.riskAmount && tpR !== null
@@ -496,7 +514,7 @@ export function WorkspaceChartCanvas({
           lineWidth: 2,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `${tpTag} ${formatPairPrice(evaluation.target, pair.decimals)}${tpR !== null ? ` · ${fmtSignedR(tpR)}` : ''}${tpMoney}`,
+          title: `${tpTag}${tpR !== null ? ` ${fmtSignedR(tpR)}` : ''}${tpMoney}`,
         }),
       );
     } else if (overlays.slTp && evaluation.exitChannelLevel !== null) {
@@ -507,33 +525,9 @@ export function WorkspaceChartCanvas({
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
-          title: evaluation.exitChannelLabel ?? 'TP: Thoát kênh 10 nến',
+          title: evaluation.exitChannelLabel ?? 'TP Kênh 10',
         }),
       );
-    }
-
-    if (overlays.slTp && posOvl && riskDist > 0 && posSign !== 0) {
-      const initCurPx =
-        liveTick && liveTick.symbol === pair.symbol && typeof liveTick.price === 'number'
-          ? liveTick.price
-          : posOvl.currentPrice ?? (candles.length > 0 ? candles[candles.length - 1].close : null);
-      if (initCurPx !== null && Number.isFinite(initCurPx)) {
-        const curR = (posSign * (initCurPx - posOvl.entry)) / riskDist;
-        const curMoney =
-          showMoney && posOvl.riskAmount !== null
-            ? ` · ${formatAccountMoney(curR * posOvl.riskAmount, moneyCcy, { signed: true })}`
-            : '';
-        const isGain = curR >= 0;
-        currentLineRef.current = candleSeries.createPriceLine({
-          price: initCurPx,
-          color: isGain ? palette.up : palette.down,
-          lineWidth: 1,
-          lineStyle: LineStyle.Solid,
-          axisLabelVisible: true,
-          axisLabelColor: isGain ? palette.up : palette.down,
-          title: `CURRENT ${formatPairPrice(initCurPx, pair.decimals)} · ${fmtSignedR(curR)}${curMoney}`,
-        });
-      }
     }
 
     if (overlays.structureLevel && evaluation.execution?.nearest_obstacle != null) {
@@ -687,6 +681,7 @@ export function WorkspaceChartCanvas({
         firstTime: nextFirstTime,
         count: formattedCandles.length + (activeLive && activeLive.bar.time > lastClosedTime ? 1 : 0),
       };
+      requestAnimationFrame(() => setCoordTick((t) => t + 1));
     } else {
       formingBarRef.current = null;
       emaPrefixRef.current = null;
@@ -801,54 +796,30 @@ export function WorkspaceChartCanvas({
     }
 
     onLiveBarUpdateRef.current?.(nextBar);
+    setCoordTick((t) => t + 1);
+  }, [candles, liveTick, overlays.ema50200, pair.symbol, timeframe]);
 
-    if (currentLineRef.current && activePositionOverlay && overlays.slTp) {
-      const dist = Math.abs(activePositionOverlay.entry - activePositionOverlay.stop);
-      const sign = activePositionOverlay.side === 'long' ? 1 : -1;
-      if (dist > 0) {
-        const pal = readThemePalette();
-        const curR = (sign * (tickPx - activePositionOverlay.entry)) / dist;
-        const rTxt = `${curR > 0 ? '+' : curR < 0 ? '-' : ''}${Math.abs(curR).toFixed(2)}R`;
-        const showMoney =
-          !activePositionOverlay.isShadow &&
-          activePositionOverlay.riskAmount !== null &&
-          activePositionOverlay.riskAmount > 0;
-        const moneyTxt =
-          showMoney && activePositionOverlay.riskAmount !== null
-            ? ` · ${formatAccountMoney(curR * activePositionOverlay.riskAmount, activePositionOverlay.currency, { signed: true })}`
-            : '';
-        const isGain = curR >= 0;
-        currentLineRef.current.applyOptions({
-          price: tickPx,
-          color: isGain ? pal.up : pal.down,
-          axisLabelColor: isGain ? pal.up : pal.down,
-          title: `CURRENT ${formatPairPrice(tickPx, pair.decimals)} · ${rTxt}${moneyTxt}`,
-        });
-      }
+  const clusteredTags = useMemo(() => {
+    void coordTick;
+    const series = candleSeriesRef.current;
+    const height = containerRef.current?.clientHeight ?? 0;
+    if (!overlays.entryZone || !series || height <= 40 || openPositions.length === 0) {
+      return [];
     }
-  }, [activePositionOverlay, candles, liveTick, overlays.ema50200, overlays.slTp, pair.decimals, pair.symbol, timeframe]);
-
-  const positionCardMetrics = useMemo(() => {
-    const posOvl = activePositionOverlay;
-    if (!posOvl) return null;
-    const dist = Math.abs(posOvl.entry - posOvl.stop);
-    if (dist <= 0) return null;
-    const sign = posOvl.side === 'long' ? 1 : -1;
-    const livePx =
-      liveTick && liveTick.symbol === pair.symbol && typeof liveTick.price === 'number'
-        ? liveTick.price
-        : posOvl.currentPrice ?? (candles.length > 0 ? candles[candles.length - 1].close : null);
-    const curR = livePx !== null ? (sign * (livePx - posOvl.entry)) / dist : null;
-    const curMoney =
-      curR !== null && !posOvl.isShadow && posOvl.riskAmount !== null && posOvl.riskAmount > 0
-        ? curR * posOvl.riskAmount
-        : null;
-    const tpR =
-      posOvl.target !== null ? (sign * (posOvl.target - posOvl.entry)) / dist : null;
-    const rrText =
-      tpR !== null && tpR > 0 ? `1 : ${tpR.toFixed(2)}` : 'Thoát kênh 10 nến';
-    return { curR, curMoney, rrText };
-  }, [activePositionOverlay, candles, liveTick, pair.symbol]);
+    const rawTags = openPositions
+      .map((ord) => {
+        if (typeof ord.entry !== 'number' || !Number.isFinite(ord.entry)) return null;
+        const y = series.priceToCoordinate(ord.entry);
+        if (y === null || !Number.isFinite(y)) return null;
+        return {
+          id: ord.id,
+          y: Number(y),
+          metrics: computeLiveOrderMetrics(ord, pair, liveTick),
+        };
+      })
+      .filter((t): t is NonNullable<typeof t> => t !== null);
+    return clusterEntryTags(rawTags, height, 42);
+  }, [coordTick, liveTick, openPositions, overlays.entryZone, pair]);
 
   return (
     <div className="relative w-full">
@@ -866,7 +837,7 @@ export function WorkspaceChartCanvas({
           <span>Đang tải thêm nến cũ…</span>
         </div>
       )}
-      {overlays.entryZone && ghostLines.length > 0 && (
+      {overlays.entryZone && clusteredTags.length === 0 && ghostLines.length > 0 && (
         <div
           aria-label="Chú giải các vạch mờ lệnh đang chạy khác"
           className={`absolute left-2.5 z-10 flex max-w-[calc(100%-5.5rem)] flex-wrap items-center gap-1.5 ${
@@ -907,67 +878,35 @@ export function WorkspaceChartCanvas({
           })}
         </div>
       )}
-      {activePositionOverlay && positionCardMetrics && (
-        <div
-          aria-label="Thông tin vị thế đang xem"
-          className={`pointer-events-none absolute left-2.5 z-10 max-w-[calc(100%-6rem)] rounded-lg border px-2.5 py-1.5 shadow-md backdrop-blur-xs ${
-            loadingMore || (overlays.entryZone && ghostLines.length > 0) ? 'top-12' : 'top-2.5'
-          } ${
-            activePositionOverlay.isLive
-              ? 'border-bear-border bg-surface-1/92'
-              : activePositionOverlay.isShadow
-                ? 'border-dashed border-border-active bg-surface-1/90'
-                : 'border-border-base bg-surface-1/92'
-          }`}
-        >
-          <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
-            <span
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs ${
-                activePositionOverlay.isLive
-                  ? 'border-bear-border bg-bear-bg text-[var(--bear-text)]'
-                  : activePositionOverlay.isShadow
-                    ? 'border-dashed border-border-base bg-surface-2 text-text-secondary'
-                    : activePositionOverlay.env === 'demo'
-                      ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] text-[var(--env-demo-fg)]'
-                      : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
-              }`}
-            >
-              {activePositionOverlay.isLive && <Lock size={11} aria-hidden="true" />}
-              <span>{activePositionOverlay.env.toUpperCase()}</span>
-            </span>
-            <span className="font-mono text-text-primary uppercase">
-              {activePositionOverlay.side} · {pair.display}
-            </span>
-            {activePositionOverlay.sizeLabel && (
-              <span className="font-mono text-text-muted">{activePositionOverlay.sizeLabel}</span>
-            )}
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-xs tabular-nums">
-            <span className="font-semibold text-[var(--env-demo-fg)]">
-              R:R {positionCardMetrics.rrText}
-            </span>
-            {activePositionOverlay.isShadow ? (
-              <span className="text-text-muted">SHADOW · mô phỏng chi phí</span>
-            ) : activePositionOverlay.riskAmount !== null ? (
-              <span className="text-text-secondary">
-                Rủi ro {formatAccountMoney(activePositionOverlay.riskAmount, activePositionOverlay.currency)}
-              </span>
-            ) : null}
-            {positionCardMetrics.curR !== null && (
-              <span
-                className={`font-semibold ${
-                  positionCardMetrics.curR >= 0 ? 'text-bull' : 'text-[var(--bear-text)]'
-                }`}
-              >
-                {positionCardMetrics.curMoney !== null
-                  ? `${formatAccountMoney(positionCardMetrics.curMoney, activePositionOverlay.currency, { signed: true })} (`
-                  : 'Tạm '}
-                {positionCardMetrics.curR > 0 ? '+' : positionCardMetrics.curR < 0 ? '-' : ''}
-                {Math.abs(positionCardMetrics.curR).toFixed(2)}R
-                {positionCardMetrics.curMoney !== null ? ')' : ''}
-              </span>
-            )}
-          </div>
+      {overlays.entryZone && clusteredTags.length > 0 && (
+        <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-label="Thẻ vị thế trên biểu đồ">
+          <svg
+            className="pointer-events-none absolute inset-0 h-full w-full stroke-text-muted opacity-60 [stroke-dasharray:2_3]"
+            aria-hidden="true"
+          >
+            {clusteredTags
+              .filter((tag) => Math.abs(tag.y - tag.displayY) > 2)
+              .map((tag) => (
+                <line
+                  key={`leader-${tag.id}`}
+                  x1={4}
+                  y1={tag.y}
+                  x2={10 + tag.column * 235}
+                  y2={tag.displayY}
+                />
+              ))}
+          </svg>
+          {clusteredTags.map((tag) => (
+            <ChartPositionClusterTag
+              key={tag.id}
+              pair={pair}
+              members={tag.members.map((m) => m.metrics)}
+              displayY={tag.displayY}
+              column={tag.column}
+              selectedOrderId={selectedOrderId}
+              onSelectOrder={onSelectPosition}
+            />
+          ))}
         </div>
       )}
       {isScrolledBack && (
