@@ -249,3 +249,61 @@ def test_mexc_shadow_candles_floating_r_and_status_groups():
     assert candles_res["source"] == "mexc_futures"
     assert len(candles_res["candles"]) == 37
     assert candles_res["current_price"] == 100.0
+
+
+def test_exness_pending_broker_order_id_merges_without_duplicate_manual_row(monkeypatch):
+    from backend.app.db import ExnessExecutionState, RunnerPosition, Session
+    from backend.app.main import app
+
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "30000149831")
+    open_ts = 1796919319
+    with Session.begin() as session:
+        session.add(
+            ExnessExecutionState(
+                account="30000149831",
+                enabled=True,
+                started_at=open_ts - 60,
+                snapshot={
+                    "account_mode": "demo",
+                    "demo_verified": True,
+                    "broker": {
+                        "positions": [
+                            {
+                                "position_id": "26722532",
+                                "direction": "sell",
+                                "instrument": "AUDUSD",
+                                "volume": "0.11",
+                                "open_price": "0.65327",
+                                "state": "open",
+                                "create_time": "2026-12-10T16:15:19.315+00:00",
+                            }
+                        ]
+                    },
+                },
+            )
+        )
+        session.add(
+            RunnerPosition(
+                id="rp-aud-1",
+                venue="exness",
+                account="30000149831",
+                symbol="AUDUSD",
+                strategy="donchian_ts_momentum",
+                side="short",
+                status="open",
+                size=11000.0,
+                entry=0.65327,
+                stop=0.65854,
+                risk=60.0,
+                notional=7186.0,
+                order_id="a6b09371c5903b09671fc76c093aac72",
+                broker_order_id="pending:a6b09371c5903b09671fc76c093aac72",
+                opened_at=open_ts + 100,
+            )
+        )
+
+    client = TestClient(app)
+    items = client.get("/api/orders/unified", params={"symbol": "AUDUSD", "environment": "demo"}).json()["items"]
+    assert len(items) == 1
+    assert items[0]["ticket"] == "26722532"
+    assert items[0]["strategy"] == "donchian_ts_momentum"

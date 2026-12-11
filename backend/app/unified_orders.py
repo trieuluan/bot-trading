@@ -305,6 +305,7 @@ def orders():
                 symbols[state.account].update(p["instrument"] for p in broker.get("positions", []) if p.get("instrument"))
 
         seen_exness_pids = set()
+        matched_runner_ids = set()
         for account, environment in accounts.items():
             for symbol in symbols[account]:
                 _, _, _, positions = execution_account_rows(account, symbol)
@@ -314,6 +315,28 @@ def orders():
                     pid = str(position["position_id"])
                     seen_exness_pids.add((account, pid))
                     rp_fx = exness_by_pid.get((account, pid))
+                    if rp_fx is None:
+                        pos_side = {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side"))
+                        pos_open = position.get("open_time")
+                        rp_fx = next(
+                            (
+                                rp
+                                for rp in runner_rows
+                                if rp.id not in matched_runner_ids
+                                and rp.venue == "exness"
+                                and rp.account == account
+                                and rp.symbol == symbol
+                                and rp.side == pos_side
+                                and rp.status in ("open", "closing", "closed")
+                                and (not rp.broker_order_id or str(rp.broker_order_id).startswith("pending:"))
+                                and rp.opened_at is not None
+                                and pos_open is not None
+                                and abs(int(rp.opened_at) - int(pos_open)) <= 3600
+                            ),
+                            None,
+                        )
+                    if rp_fx is not None:
+                        matched_runner_ids.add(rp_fx.id)
                     row = normalized(
                         "forex_broker",
                         (account, pid),
@@ -344,6 +367,8 @@ def orders():
 
         for rp in runner_rows:
             if rp.venue != "exness":
+                continue
+            if rp.id in matched_runner_ids:
                 continue
             if rp.broker_order_id and (rp.account, str(rp.broker_order_id)) in seen_exness_pids:
                 continue
