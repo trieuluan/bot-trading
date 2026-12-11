@@ -58,17 +58,9 @@ def _num(value):
         return None
 
 
-def _latest_shadow_marks(session, shadow_traces):
-    """Fetch latest bid/fair/close mark per symbol for unresolved shadow traces without N+1 queries."""
-    futures_syms = set()
-    forex_syms = set()
-    for trace in shadow_traces:
-        if (trace.label or {}).get("closed_at") is not None:
-            continue
-        if trace.market == "mexc" or trace.market == "futures":
-            futures_syms.add(trace.symbol)
-        elif trace.market == "exness" or trace.market == "forex":
-            forex_syms.add(trace.symbol)
+def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
+    """Fetch latest bid/fair/close mark per symbol without N+1 queries."""
+    from .exness_quotes import quotes
 
     marks: dict[tuple[str, str], tuple[float, int | None]] = {}
     if futures_syms:
@@ -78,7 +70,7 @@ def _latest_shadow_marks(session, shadow_traces):
             sym = FUTURES_SYMBOLS[wallet.id - 1]
             if sym not in futures_syms or not isinstance(wallet.quote, dict):
                 continue
-            price = _num(wallet.quote.get("fairPrice"))
+            price = _num(wallet.quote.get("fairPrice")) or _num(wallet.quote.get("lastPrice"))
             ts = wallet.quote.get("time")
             mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
             if price is not None:
@@ -102,35 +94,47 @@ def _latest_shadow_marks(session, shadow_traces):
                     marks[("futures", sym)] = (close_px, int(candle.time))
 
     if forex_syms:
-        latest_times = (
-            select(
-                WorkspaceCandle.symbol.label("sym"),
-                func.max(WorkspaceCandle.time).label("max_t"),
+        for sym in list(forex_syms):
+            snap = quotes.snapshot(sym)
+            q = snap.get("quote") if isinstance(snap, dict) else None
+            if isinstance(q, dict):
+                px = _num(q.get("bid")) or _num(q.get("ask"))
+                ts = q.get("time")
+                mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+                if px is not None:
+                    marks[("forex", sym)] = (px, mark_time)
+
+        missing_fx = forex_syms - {sym for market, sym in marks if market == "forex"}
+        if missing_fx:
+            latest_times = (
+                select(
+                    WorkspaceCandle.symbol.label("sym"),
+                    func.max(WorkspaceCandle.time).label("max_t"),
+                )
+                .where(
+                    WorkspaceCandle.workspace_id == "exness_forex",
+                    WorkspaceCandle.symbol.in_(tuple(missing_fx)),
+                    WorkspaceCandle.timeframe == "15m",
+                    WorkspaceCandle.price_type == "bid",
+                )
+                .group_by(WorkspaceCandle.symbol)
+                .subquery()
             )
-            .where(
-                WorkspaceCandle.workspace_id == "exness_forex",
-                WorkspaceCandle.symbol.in_(tuple(forex_syms)),
-                WorkspaceCandle.timeframe == "15m",
-                WorkspaceCandle.price_type == "bid",
-            )
-            .group_by(WorkspaceCandle.symbol)
-            .subquery()
-        )
-        fx_rows = session.scalars(
-            select(WorkspaceCandle).join(
-                latest_times,
-                (WorkspaceCandle.symbol == latest_times.c.sym)
-                & (WorkspaceCandle.time == latest_times.c.max_t),
-            ).where(
-                WorkspaceCandle.workspace_id == "exness_forex",
-                WorkspaceCandle.timeframe == "15m",
-                WorkspaceCandle.price_type == "bid",
-            )
-        ).all()
-        for candle in fx_rows:
-            close_px = _num(candle.close)
-            if close_px is not None:
-                marks[("forex", candle.symbol)] = (close_px, int(candle.time))
+            fx_rows = session.scalars(
+                select(WorkspaceCandle).join(
+                    latest_times,
+                    (WorkspaceCandle.symbol == latest_times.c.sym)
+                    & (WorkspaceCandle.time == latest_times.c.max_t),
+                ).where(
+                    WorkspaceCandle.workspace_id == "exness_forex",
+                    WorkspaceCandle.timeframe == "15m",
+                    WorkspaceCandle.price_type == "bid",
+                )
+            ).all()
+            for candle in fx_rows:
+                close_px = _num(candle.close)
+                if close_px is not None:
+                    marks[("forex", candle.symbol)] = (close_px, int(candle.time))
     return marks
 
 
@@ -167,10 +171,43 @@ def orders():
             for rp in runner_rows
             if rp.venue == "exness" and rp.broker_order_id
         }
+        fut_syms_needed = {t.symbol for t in futures if t.exit_time is None} | {
+            t.symbol
+            for t in shadow_traces
+            if (t.label or {}).get("closed_at") is None and t.market in ("mexc", "futures")
+        }
+        fx_syms_needed = {
+            p.symbol for p in runner_rows if p.venue == "exness" and p.status in ("open", "closing")
+        } | {
+            t.symbol
+            for t in shadow_traces
+            if (t.label or {}).get("closed_at") is None and t.market in ("exness", "forex")
+        }
+        for state in states:
+            for pos in (state.snapshot or {}).get("broker", {}).get("positions", []):
+                if pos.get("instrument"):
+                    fx_syms_needed.add(pos["instrument"])
+
+        live_marks = _latest_open_marks(session, fut_syms_needed, fx_syms_needed)
+
         rows = []
         order_key_by_row_id = {}
         for trade in futures:
             rp = mexc_by_trade_id.get(str(trade.id))
+            is_open = trade.exit_time is None
+            risk_amt = _num(rp.risk) if rp and rp.risk else None
+            if risk_amt is None and trade.entry and trade.stop and trade.quantity:
+                risk_amt = abs(float(trade.entry) - float(trade.stop)) * float(trade.quantity)
+            mark_px = live_marks.get(("futures", trade.symbol), (None, None))[0] if is_open else None
+            floating_pnl = None
+            floating_r = None
+            if is_open and mark_px is not None and trade.entry and trade.quantity:
+                sign = 1.0 if trade.side == "long" else -1.0
+                gross = sign * float(trade.quantity) * (mark_px - float(trade.entry))
+                floating_pnl = round(gross - float(trade.entry_fee or 0.0) - float(trade.funding_cost or 0.0), 4)
+                if risk_amt and risk_amt > 0:
+                    floating_r = round(floating_pnl / risk_amt, 3)
+
             row = normalized(
                 "futures_paper",
                 (trade.id,),
@@ -194,13 +231,19 @@ def orders():
                     "closed_at": trade.exit_time,
                     "reason": trade.exit_reason,
                 },
-                extra={"trace_id": rp.trace_id if rp else None},
+                extra={
+                    "trace_id": rp.trace_id if rp else None,
+                    "risk_amount": round(risk_amt, 4) if risk_amt is not None else None,
+                    "current_price": mark_px,
+                    "floating_pnl": floating_pnl,
+                    "floating_r": floating_r,
+                },
             )
             rows.append(row)
             if rp and rp.order_id:
                 order_key_by_row_id[rp.order_id] = row["id"]
 
-        shadow_marks = _latest_shadow_marks(session, shadow_traces)
+        shadow_marks = live_marks
         for trace in shadow_traces:
             snap = trace.snapshot or {}
             planned = snap.get("planned") or {}
@@ -337,6 +380,31 @@ def orders():
                         )
                     if rp_fx is not None:
                         matched_runner_ids.add(rp_fx.id)
+                    pos_side_val = {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side"))
+                    pos_entry = _num(position.get("open_price"))
+                    pos_stop = _num(position.get("stop")) or (rp_fx.stop if rp_fx else None)
+                    pos_target = _num(position.get("target")) or (rp_fx.target if rp_fx else None)
+                    fx_risk_amt = _num(rp_fx.risk) if rp_fx and rp_fx.risk else None
+                    fx_mark = (
+                        live_marks.get(("forex", symbol), (None, None))[0]
+                        if position.get("status") == "open"
+                        else None
+                    )
+                    fx_floating_r = None
+                    fx_floating_pnl = None
+                    if (
+                        position.get("status") == "open"
+                        and fx_mark is not None
+                        and pos_entry is not None
+                        and pos_stop is not None
+                        and pos_side_val in ("long", "short")
+                        and abs(pos_entry - pos_stop) > 0
+                    ):
+                        sign = 1.0 if pos_side_val == "long" else -1.0
+                        fx_floating_r = round(sign * (fx_mark - pos_entry) / abs(pos_entry - pos_stop), 3)
+                        if fx_risk_amt and fx_risk_amt > 0:
+                            fx_floating_pnl = round(fx_floating_r * fx_risk_amt, 2)
+
                     row = normalized(
                         "forex_broker",
                         (account, pid),
@@ -345,13 +413,13 @@ def orders():
                             "symbol": symbol,
                             "market": "forex",
                             "environment": environment,
-                            "side": {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side")),
+                            "side": pos_side_val,
                             "status": position.get("status"),
                             "strategy": position.get("strategy") or (rp_fx.strategy if rp_fx else None),
-                            "entry": position.get("open_price"),
+                            "entry": pos_entry,
                             "exit": position.get("close_price"),
-                            "stop": position.get("stop"),
-                            "target": position.get("target"),
+                            "stop": pos_stop,
+                            "target": pos_target,
                             "size": position.get("volume"),
                             # Keep live read-only with net_pnl=None; demo uses deal-verified net PnL.
                             "net_pnl": position.get("pnl") if environment == "demo" and position.get("status") == "closed" else None,
@@ -359,7 +427,13 @@ def orders():
                             "closed_at": position.get("close_time"),
                             "reason": position.get("close_reason"),
                         },
-                        extra={"trace_id": rp_fx.trace_id if rp_fx else None},
+                        extra={
+                            "trace_id": rp_fx.trace_id if rp_fx else None,
+                            "risk_amount": round(fx_risk_amt, 2) if fx_risk_amt is not None else None,
+                            "current_price": fx_mark,
+                            "floating_pnl": fx_floating_pnl,
+                            "floating_r": fx_floating_r,
+                        },
                     )
                     rows.append(row)
                     if rp_fx and rp_fx.order_id:
@@ -372,6 +446,23 @@ def orders():
                 continue
             if rp.broker_order_id and (rp.account, str(rp.broker_order_id)) in seen_exness_pids:
                 continue
+            fx_r_risk = _num(rp.risk)
+            fx_r_mark = live_marks.get(("forex", rp.symbol), (None, None))[0] if rp.status == "open" else None
+            fx_r_float_r = None
+            fx_r_float_pnl = None
+            if (
+                rp.status == "open"
+                and fx_r_mark is not None
+                and rp.entry is not None
+                and rp.stop is not None
+                and rp.side in ("long", "short")
+                and abs(float(rp.entry) - float(rp.stop)) > 0
+            ):
+                sign = 1.0 if rp.side == "long" else -1.0
+                fx_r_float_r = round(sign * (fx_r_mark - float(rp.entry)) / abs(float(rp.entry) - float(rp.stop)), 3)
+                if fx_r_risk and fx_r_risk > 0:
+                    fx_r_float_pnl = round(fx_r_float_r * fx_r_risk, 2)
+
             row = normalized(
                 "forex_demo_runner",
                 (rp.id,),
@@ -394,7 +485,13 @@ def orders():
                     "closed_at": rp.closed_at,
                     "reason": rp.status,
                 },
-                extra={"trace_id": rp.trace_id},
+                extra={
+                    "trace_id": rp.trace_id,
+                    "risk_amount": round(fx_r_risk, 2) if fx_r_risk is not None else None,
+                    "current_price": fx_r_mark,
+                    "floating_pnl": fx_r_float_pnl,
+                    "floating_r": fx_r_float_r,
+                },
             )
             rows.append(row)
             if rp.order_id:
@@ -457,7 +554,7 @@ def list_orders(
     status: str | None = None,
     strategy: str | None = None,
     offset: int = Query(0, ge=0),
-    limit: int = Query(25, ge=1, le=100),
+    limit: int = Query(25, ge=1, le=200),
 ):
     filters = {
         "symbol": symbol,

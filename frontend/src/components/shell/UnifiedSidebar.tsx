@@ -2,6 +2,8 @@ import {
   Activity,
   Brain,
   CandlestickChart,
+  ChevronDown,
+  ChevronRight,
   Database,
   LayoutDashboard,
   LayoutGrid,
@@ -15,6 +17,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import { useState } from 'react';
 import {
   formatAccountMoney,
   type AccountCapitalsMap,
@@ -80,9 +83,44 @@ export function UnifiedSidebar({
   onNavigate,
   onOpenControlModal,
 }: UnifiedSidebarProps) {
+  const [expandedWallet, setExpandedWallet] = useState<RuntimeEnvId | null>(null);
   const paperCap = accountCapitals?.futures_paper;
   const demoCap = accountCapitals?.forex_demo;
   const liveCap = accountCapitals?.forex_live;
+
+  const formatPnlSubline = (
+    cap: typeof paperCap,
+    ccy: string,
+  ): { text: string; toneClass: string; details: string | null } => {
+    const pnl = typeof cap?.unrealized_pnl === 'number' && Number.isFinite(cap.unrealized_pnl) ? cap.unrealized_pnl : null;
+    const base = typeof cap?.balance === 'number' && cap.balance > 0 ? cap.balance : typeof cap?.equity === 'number' && cap.equity > 0 ? cap.equity : null;
+    const pct = pnl !== null && base !== null ? (pnl / base) * 100 : null;
+    const openCnt = cap?.open_positions ?? 0;
+
+    let text = `PnL ${formatAccountMoney(0, ccy)} · 0 lệnh`;
+    let toneClass = 'text-text-muted';
+    if (pnl !== null && (openCnt > 0 || Math.abs(pnl) >= 0.005)) {
+      const pctTxt = pct !== null ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)` : '';
+      text = `PnL ${formatAccountMoney(pnl, ccy, { signed: true })}${pctTxt}`;
+      toneClass = pnl >= 0 ? 'text-bull' : 'text-[var(--bear-text)]';
+    } else if (openCnt > 0) {
+      text = `${openCnt} lệnh đang mở`;
+      toneClass = 'text-text-secondary';
+    }
+
+    const balTxt = formatAccountMoney(cap?.balance, ccy);
+    const marginTxt = formatAccountMoney(cap?.used_margin, ccy);
+    const freeTxt = formatAccountMoney(cap?.free_margin, ccy);
+    const details =
+      cap && (cap.balance !== null || cap.used_margin !== null || cap.free_margin !== null)
+        ? `Số dư ${balTxt} · Ký quỹ ${marginTxt} · Khả dụng ${freeTxt}`
+        : null;
+    return { text, toneClass, details };
+  };
+
+  const paperSub = formatPnlSubline(paperCap, paperCap?.currency ?? 'USDT');
+  const demoSub = formatPnlSubline(demoCap, demoCap?.currency ?? 'USD');
+  const liveSub = formatPnlSubline(liveCap, liveCap?.currency ?? 'USD');
 
   const paperEquityText = formatAccountMoney(
     paperCap?.equity ?? paperCap?.balance,
@@ -214,115 +252,129 @@ export function UnifiedSidebar({
           {/* Environment Summary Footer — Live reflects real /api/controls state & capital */}
           <div className="border-t border-border-subtle pt-3 md:hidden lg:block lg:in-[[data-sidebar=collapsed]]:hidden">
             <div className="flex flex-col gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  if (onOpenControlModal) {
-                    onOpenControlModal('futures_paper', paperState === 'running' ? 'stop' : 'start');
-                  } else {
-                    onNavigate('risk');
-                  }
-                }}
-                title="Bấm để Bật / Dừng Futures Paper"
-                className="flex w-full items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-border-base hover:bg-surface-3"
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-medium text-text-primary">Futures Paper</div>
-                  <div
-                    className={`truncate text-[10px] ${
-                      paperState === 'running'
-                        ? 'text-bull'
-                        : paperState === 'manage_only'
-                          ? 'text-[var(--warn-text)]'
-                          : 'text-text-muted'
-                    }`}
-                  >
-                    ● {paperLabel}
-                  </div>
-                </div>
-                <strong className="shrink-0 font-mono text-[11px] font-semibold text-text-primary tabular-nums">
-                  {paperEquityText}
-                </strong>
-              </button>
+              {(
+                [
+                  {
+                    id: 'futures_paper' as RuntimeEnvId,
+                    name: 'Futures Paper',
+                    state: paperState,
+                    label: paperLabel,
+                    equityText: paperEquityText,
+                    sub: paperSub,
+                    activeHighlight: false,
+                    liveBorder: false,
+                    title: 'Bấm để Bật / Dừng Futures Paper',
+                    dot: '● ',
+                  },
+                  {
+                    id: 'forex_demo' as RuntimeEnvId,
+                    name: 'Forex Demo',
+                    state: demoState,
+                    label: demoLabel,
+                    equityText: demoEquityText,
+                    sub: demoSub,
+                    activeHighlight: activeForexEnv === 'forex_demo',
+                    liveBorder: false,
+                    title: demoAccountTag
+                      ? `Forex Demo (#${demoAccountTag}) · Bấm để Bật / Dừng (tự động tắt Live)`
+                      : 'Bấm để Bật / Dừng Forex Demo (tự động tắt Live)',
+                    dot: demoState === 'running' ? '● ' : '○ ',
+                  },
+                  {
+                    id: 'forex_live' as RuntimeEnvId,
+                    name: 'Forex Live',
+                    state: liveState,
+                    label: liveLabel,
+                    equityText: liveEquityText,
+                    sub: liveSub,
+                    activeHighlight: activeForexEnv === 'forex_live',
+                    liveBorder: true,
+                    title: liveAccountTag
+                      ? `Forex Live (#${liveAccountTag}) · Bấm để Bật / Dừng (tự động tắt Demo)`
+                      : 'Bấm để Bật / Dừng Forex Live (tự động tắt Demo)',
+                    dot: '● ',
+                  },
+                ]
+              ).map((item) => {
+                const isDetailsOpen = expandedWallet === item.id;
+                const statusColor =
+                  item.id === 'forex_live'
+                    ? item.state === 'running'
+                      ? 'text-[var(--bear-text)]'
+                      : item.state === 'manage_only'
+                        ? 'text-[var(--warn-text)]'
+                        : 'text-text-muted'
+                    : item.state === 'running'
+                      ? 'text-bull'
+                      : item.state === 'manage_only'
+                        ? 'text-[var(--warn-text)]'
+                        : item.id === 'forex_demo'
+                          ? 'text-[var(--env-demo-fg)]'
+                          : 'text-text-muted';
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (onOpenControlModal) {
-                    onOpenControlModal('forex_demo', demoState === 'running' ? 'stop' : 'start');
-                  } else {
-                    onNavigate('risk');
-                  }
-                }}
-                title={
-                  demoAccountTag
-                    ? `Forex Demo (#${demoAccountTag}) · Bấm để Bật / Dừng (tự động tắt Live)`
-                    : 'Bấm để Bật / Dừng Forex Demo (tự động tắt Live)'
-                }
-                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left text-[11px] transition-colors ${
-                  activeForexEnv === 'forex_demo'
-                    ? 'border-[var(--env-demo-border)] bg-surface-3'
-                    : 'border-border-subtle bg-surface-2 hover:border-border-base hover:bg-surface-3'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-medium text-text-primary">Forex Demo</div>
+                return (
                   <div
-                    className={`truncate text-[10px] ${
-                      demoState === 'running'
-                        ? 'text-bull'
-                        : demoState === 'manage_only'
-                          ? 'text-[var(--warn-text)]'
-                          : 'text-[var(--env-demo-fg)]'
+                    key={item.id}
+                    className={`rounded border px-2 py-1.5 transition-colors ${
+                      item.activeHighlight
+                        ? item.liveBorder
+                          ? 'border-bear-border bg-surface-3'
+                          : 'border-[var(--env-demo-border)] bg-surface-3'
+                        : 'border-border-subtle bg-surface-2 hover:border-border-base'
                     }`}
                   >
-                    {demoState === 'running' ? '● ' : '○ '}
-                    {demoLabel}
-                  </div>
-                </div>
-                <strong className="shrink-0 font-mono text-[11px] font-semibold text-text-primary tabular-nums">
-                  {demoEquityText}
-                </strong>
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onOpenControlModal) {
+                          onOpenControlModal(item.id, item.state === 'running' ? 'stop' : 'start');
+                        } else {
+                          onNavigate('risk');
+                        }
+                      }}
+                      title={item.title}
+                      className="flex w-full items-start justify-between gap-2 text-left text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-text-primary">{item.name}</div>
+                        <div className={`truncate text-xs ${statusColor}`}>
+                          {item.dot}
+                          {item.label}
+                        </div>
+                      </div>
+                      <div className="shrink-0 text-right">
+                        <div className="font-mono text-xs font-semibold text-text-primary tabular-nums">
+                          {item.equityText}
+                        </div>
+                        <div className={`font-mono text-xs tabular-nums ${item.sub.toneClass}`}>
+                          {item.sub.text}
+                        </div>
+                      </div>
+                    </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (onOpenControlModal) {
-                    onOpenControlModal('forex_live', liveState === 'running' ? 'stop' : 'start');
-                  } else {
-                    onNavigate('risk');
-                  }
-                }}
-                title={
-                  liveAccountTag
-                    ? `Forex Live (#${liveAccountTag}) · Bấm để Bật / Dừng (tự động tắt Demo)`
-                    : 'Bấm để Bật / Dừng Forex Live (tự động tắt Demo)'
-                }
-                className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left text-[11px] transition-colors ${
-                  activeForexEnv === 'forex_live'
-                    ? 'border-bear-border bg-surface-3'
-                    : 'border-border-subtle bg-surface-2 hover:border-border-base hover:bg-surface-3'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-medium text-text-primary">Forex Live</div>
-                  <div
-                    className={`truncate text-[10px] ${
-                      liveState === 'running'
-                        ? 'text-[var(--bear-text)]'
-                        : liveState === 'manage_only'
-                          ? 'text-[var(--warn-text)]'
-                          : 'text-text-muted'
-                    }`}
-                  >
-                    ● {liveLabel}
+                    {item.sub.details && (
+                      <div className="mt-1 border-t border-border-subtle/70 pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedWallet((cur) => (cur === item.id ? null : item.id))
+                          }
+                          className="flex w-full items-center justify-between gap-1 text-left font-mono text-xs text-text-muted hover:text-text-primary"
+                        >
+                          <span className="truncate">
+                            {isDetailsOpen ? item.sub.details : 'Số dư · Ký quỹ · Khả dụng'}
+                          </span>
+                          {isDetailsOpen ? (
+                            <ChevronDown size={12} className="shrink-0" />
+                          ) : (
+                            <ChevronRight size={12} className="shrink-0" />
+                          )}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </div>
-                <strong className="shrink-0 font-mono text-[11px] font-semibold text-text-primary tabular-nums">
-                  {liveEquityText}
-                </strong>
-              </button>
+                );
+              })}
             </div>
           </div>
         </div>

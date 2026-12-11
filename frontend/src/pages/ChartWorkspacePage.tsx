@@ -24,6 +24,7 @@ import {
 import {
   WorkspaceChartCanvas,
   type ChartOverlayToggles,
+  type ChartPositionOverlay,
 } from '../components/chart/WorkspaceChartCanvas';
 import { PairSwitcherPopover } from '../components/chart/PairSwitcherPopover';
 import { ManualOrderDrawer } from '../components/chart/ManualOrderDrawer';
@@ -180,10 +181,12 @@ export function ChartWorkspacePage({
   const [liveBar, setLiveBar] = useState<LiveFormingCandle | null>(null);
   const lastBucketRef = useRef<number | null>(null);
   const [pairOrders, setPairOrders] = useState<UnifiedOrderRow[]>([]);
+  const [allOpenOrders, setAllOpenOrders] = useState<UnifiedOrderRow[]>([]);
   const [pairOrdersTotal, setPairOrdersTotal] = useState<number>(0);
   const [showGhostLines, setShowGhostLines] = useState<boolean>(false);
   const [inspectedFocus, setInspectedFocus] = useState<InspectedFocusState | null>(null);
   const inspectSeqRef = useRef(0);
+  const pendingJumpOrderRef = useRef<UnifiedOrderRow | null>(null);
   const traceDetailCacheRef = useRef<Map<string, BrainTraceDetailResponse>>(new Map());
 
   const overview: PairBrainOverview = useMemo(() => {
@@ -267,10 +270,11 @@ export function ChartWorkspacePage({
     setLoading(true);
     setApiError(null);
     try {
-      const [candleRes, portfolioRes, ordersRes, brainRes] = await Promise.all([
+      const [candleRes, portfolioRes, ordersRes, openOrdersRes, brainRes] = await Promise.all([
         fetchWorkspaceCandles(pair, timeframe, 360),
         fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 60 }).catch(() => null),
+        fetchUnifiedOrders({ status: 'open', limit: 200 }).catch(() => null),
         fetchBrainOverview().catch(() => null),
       ]);
       if (seq !== requestSeqRef.current) return;
@@ -279,6 +283,9 @@ export function ChartWorkspacePage({
         setPairOrdersTotal(
           typeof ordersRes.total === 'number' ? ordersRes.total : ordersRes.items.length,
         );
+      }
+      if (openOrdersRes && Array.isArray(openOrdersRes.items)) {
+        setAllOpenOrders(openOrdersRes.items);
       }
       if (brainRes && Array.isArray(brainRes.pairs)) {
         setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
@@ -359,10 +366,11 @@ export function ChartWorkspacePage({
   const refreshClosedState = useCallback(async () => {
     const seq = requestSeqRef.current;
     try {
-      const [candleRes, portfolioRes, ordersRes, brainRes] = await Promise.all([
+      const [candleRes, portfolioRes, ordersRes, openOrdersRes, brainRes] = await Promise.all([
         fetchWorkspaceCandles(pair, timeframe, 360),
         fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 60 }).catch(() => null),
+        fetchUnifiedOrders({ status: 'open', limit: 200 }).catch(() => null),
         fetchBrainOverview().catch(() => null),
       ]);
       if (seq !== requestSeqRef.current) return;
@@ -371,6 +379,9 @@ export function ChartWorkspacePage({
         setPairOrdersTotal(
           typeof ordersRes.total === 'number' ? ordersRes.total : ordersRes.items.length,
         );
+      }
+      if (openOrdersRes && Array.isArray(openOrdersRes.items)) {
+        setAllOpenOrders(openOrdersRes.items);
       }
       if (brainRes && Array.isArray(brainRes.pairs)) {
         setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
@@ -657,8 +668,14 @@ export function ChartWorkspacePage({
     onClearFocusedOrder?.();
   }, [onClearFocusedOrder]);
 
-  // Automatically inspect focusedOrder when jumping from Sổ lệnh & Lịch sử
+  // Automatically inspect focusedOrder when jumping from Sổ lệnh & Lịch sử or PairSwitcherPopover
   useEffect(() => {
+    if (pendingJumpOrderRef.current && pendingJumpOrderRef.current.symbol === pair.symbol) {
+      const target = pendingJumpOrderRef.current;
+      pendingJumpOrderRef.current = null;
+      void inspectOrder(target, false);
+      return;
+    }
     if (focusedOrder && focusedOrder.symbol === pair.symbol) {
       void inspectOrder(focusedOrder, false);
     }
@@ -791,6 +808,111 @@ export function ChartWorkspacePage({
       ? `LIVE${activeAccountId ? ` #${activeAccountId}` : ''}`
       : `DEMO${activeAccountId ? ` #${activeAccountId}` : ''}`;
 
+  const activeUnrealizedPnl =
+    typeof matchedFetchedAccount?.unrealized_pnl === 'number' &&
+    Number.isFinite(matchedFetchedAccount.unrealized_pnl)
+      ? matchedFetchedAccount.unrealized_pnl
+      : typeof shellCap?.unrealized_pnl === 'number' && Number.isFinite(shellCap.unrealized_pnl)
+        ? shellCap.unrealized_pnl
+        : null;
+  const activeUsedMargin = shellCap?.used_margin ?? null;
+  const activeFreeMargin = shellCap?.free_margin ?? null;
+  const activeOpenCount = shellCap?.open_positions ?? null;
+  const activeUnrealizedPct =
+    activeUnrealizedPnl !== null && typeof activeBalance === 'number' && activeBalance > 0
+      ? (activeUnrealizedPnl / activeBalance) * 100
+      : null;
+
+  const activePositionOverlay = useMemo<ChartPositionOverlay | null>(() => {
+    const inspectedOrder =
+      inspectedFocus?.kind === 'order' && inspectedFocus.order ? inspectedFocus.order : null;
+    const isInspectedClosed = Boolean(
+      inspectedFocus?.isClosed ||
+        (inspectedOrder &&
+          (inspectedOrder.closed_at !== null ||
+            normalizeOrderStatusGroup(inspectedOrder.status, inspectedOrder) === 'closed')),
+    );
+    if (inspectedOrder && isInspectedClosed) return null;
+
+    const matchedOpen =
+      inspectedOrder ??
+      pairActiveOrders.find(
+        (o) =>
+          (o.strategy ?? '').split(' ')[0] === selectedStrategyId &&
+          !inspectedFocus,
+      ) ??
+      (!inspectedFocus && pairActiveOrders.length > 0 ? pairActiveOrders[0] : null);
+
+    if (!matchedOpen) return null;
+
+    const entry = matchedOpen.entry ?? activeEvaluation.entry;
+    const stop = matchedOpen.stop ?? activeEvaluation.stop;
+    const target = matchedOpen.target ?? activeEvaluation.target;
+    const side =
+      matchedOpen.side === 'long' || matchedOpen.side === 'short'
+        ? matchedOpen.side
+        : activeEvaluation.side;
+    if (
+      typeof entry !== 'number' ||
+      !Number.isFinite(entry) ||
+      typeof stop !== 'number' ||
+      !Number.isFinite(stop) ||
+      !side
+    ) {
+      return null;
+    }
+
+    const rawEnv = (matchedOpen.environment ?? 'paper').toLowerCase();
+    const env: ChartPositionOverlay['env'] =
+      rawEnv === 'live' || rawEnv === 'demo' || rawEnv === 'shadow' ? rawEnv : 'paper';
+    const isShadow = env === 'shadow';
+    const isLive = env === 'live';
+    const currency: 'USDT' | 'USD' = pair.market === 'futures' ? 'USDT' : 'USD';
+
+    let sizeLabel: string | null = null;
+    if (!isShadow && typeof matchedOpen.size === 'number' && Number.isFinite(matchedOpen.size)) {
+      sizeLabel =
+        pair.market === 'futures'
+          ? `${Number(matchedOpen.size.toFixed(3))} ${pair.symbol.split('_')[0]}`
+          : `${matchedOpen.size.toFixed(2)} lot`;
+    }
+
+    const riskAmount =
+      !isShadow && typeof matchedOpen.risk_amount === 'number' && Number.isFinite(matchedOpen.risk_amount)
+        ? matchedOpen.risk_amount
+        : !isShadow && activeRiskBudget !== null
+          ? activeRiskBudget
+          : null;
+
+    return {
+      env,
+      side,
+      sizeLabel,
+      entry,
+      stop,
+      target: typeof target === 'number' && Number.isFinite(target) ? target : null,
+      currentPrice:
+        typeof matchedOpen.current_price === 'number' && Number.isFinite(matchedOpen.current_price)
+          ? matchedOpen.current_price
+          : null,
+      riskAmount,
+      currency,
+      isShadow,
+      isLive,
+    };
+  }, [
+    activeEvaluation.entry,
+    activeEvaluation.side,
+    activeEvaluation.stop,
+    activeEvaluation.target,
+    activeRiskBudget,
+    inspectedFocus,
+    pair.market,
+    pair.symbol,
+    pairActiveOrders,
+    selectedStrategyId,
+  ]);
+
   return (
     <div className="flex flex-col gap-3.5">
       {/* Top Workspace Control Bar */}
@@ -824,24 +946,84 @@ export function ChartWorkspacePage({
 
           <div
             title={`Ví áp dụng: ${walletTag} · Equity ${formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}`}
-            className="inline-flex min-h-[36px] flex-wrap items-center gap-1.5 rounded-lg border border-border-base bg-surface-1 px-2.5 py-1 font-mono text-xs tabular-nums"
+            className="inline-flex min-h-[36px] flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border-base bg-surface-1 px-2.5 py-1 font-mono text-xs tabular-nums"
           >
-            <span className="font-sans text-[11px] font-semibold text-text-muted">
+            <span className="font-sans text-xs font-semibold text-text-muted">
               Vốn {walletTag}:
             </span>
             <strong className="font-semibold text-text-primary">
               {formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}
             </strong>
-            {activeRiskBudget !== null && (
+            {activeUnrealizedPnl !== null && (
               <>
                 <span className="text-text-muted">·</span>
-                <span className="text-[11px] text-text-secondary">
+                <span className="text-xs text-text-secondary">
+                  PnL{' '}
+                  <strong
+                    className={`font-semibold ${
+                      activeUnrealizedPnl > 0
+                        ? 'text-bull'
+                        : activeUnrealizedPnl < 0
+                          ? 'text-[var(--bear-text)]'
+                          : 'text-text-primary'
+                    }`}
+                  >
+                    {formatAccountMoney(activeUnrealizedPnl, activeCurrency, { signed: true })}
+                    {activeUnrealizedPct !== null
+                      ? ` (${activeUnrealizedPct > 0 ? '+' : ''}${activeUnrealizedPct.toFixed(2)}%)`
+                      : ''}
+                  </strong>
+                </span>
+              </>
+            )}
+            {activeBalance !== null && (
+              <span className="hidden items-center gap-1.5 text-xs text-text-secondary md:inline-flex">
+                <span className="text-text-muted">·</span>
+                <span>
+                  Số dư{' '}
+                  <strong className="font-semibold text-text-primary">
+                    {formatAccountMoney(activeBalance, activeCurrency)}
+                  </strong>
+                </span>
+              </span>
+            )}
+            {activeUsedMargin !== null && (
+              <span className="hidden items-center gap-1.5 text-xs text-text-secondary xl:inline-flex">
+                <span className="text-text-muted">·</span>
+                <span>
+                  Ký quỹ{' '}
+                  <strong className="font-semibold text-text-primary">
+                    {formatAccountMoney(activeUsedMargin, activeCurrency)}
+                  </strong>
+                </span>
+              </span>
+            )}
+            {activeFreeMargin !== null && (
+              <span className="hidden items-center gap-1.5 text-xs text-text-secondary xl:inline-flex">
+                <span className="text-text-muted">·</span>
+                <span>
+                  Khả dụng{' '}
+                  <strong className="font-semibold text-text-primary">
+                    {formatAccountMoney(activeFreeMargin, activeCurrency)}
+                  </strong>
+                </span>
+              </span>
+            )}
+            {activeRiskBudget !== null && (
+              <span className="hidden items-center gap-1.5 text-xs text-text-secondary sm:inline-flex">
+                <span className="text-text-muted">·</span>
+                <span>
                   {activeRiskPct.toFixed(1)}% Risk:{' '}
                   <strong className="font-semibold text-text-primary">
                     {formatAccountMoney(activeRiskBudget, activeCurrency)}
                   </strong>
                 </span>
-              </>
+              </span>
+            )}
+            {activeOpenCount !== null && (
+              <span className="hidden rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-xs text-text-secondary sm:inline">
+                {activeOpenCount} lệnh mở
+              </span>
             )}
           </div>
         </div>
@@ -1116,6 +1298,7 @@ export function ChartWorkspacePage({
               evaluation={activeEvaluation}
               overlays={overlays}
               ghostLines={ghostLines}
+              activePositionOverlay={activePositionOverlay}
               focusTimestamp={inspectedFocus?.asOfTs ?? null}
               focusMarkerLabel={
                 inspectedFocus
@@ -1238,9 +1421,18 @@ export function ChartWorkspacePage({
       <PairSwitcherPopover
         open={switcherOpen}
         pairs={allSwitcherPairs}
+        openOrders={allOpenOrders}
         selectedSymbol={pair.symbol}
         onClose={() => setSwitcherOpen(false)}
         onSelectPair={onSelectPair}
+        onSelectOrder={(targetPair, targetOrder) => {
+          if (targetPair.symbol === pair.symbol) {
+            void inspectOrder(targetOrder, false);
+          } else {
+            pendingJumpOrderRef.current = targetOrder;
+            onSelectPair(targetPair);
+          }
+        }}
       />
 
       {/* Manual Order Drawer */}
