@@ -57,6 +57,36 @@ def test_futures_pagination_closed_bars_and_seconds():
     assert requests[0].url.params["end"] == str(BASE + 2000 * 900 - 1)
 
 
+@pytest.mark.parametrize("failure", [None, "empty", "gap", "missing_end"])
+def test_chart_suffix_pagination_keeps_trading_history_strict(failure):
+    start, end, step = 1763162100, 1768347000, 900
+    first = start + (2000 + 964) * step
+    bars = [Candle(t, 1, 2, 0.5, 1.5, 1) for t in range(first, end, step)]
+    if failure == "empty":
+        bars = []
+    elif failure == "gap":
+        del bars[1100]
+    elif failure == "missing_end":
+        bars.pop()
+    counts = []
+
+    def handler(request):
+        response = response_data(request, bars)
+        counts.append(len(response.json()["data"]["time"]))
+        return response
+
+    client = adapter(handler)
+    if failure:
+        with pytest.raises(MarketDataError):
+            client.history(start, end, end, chart_suffix=True)
+    else:
+        result = client.history(start, end, end, chart_suffix=True)
+        assert counts == [0, 1036, 1761]
+        assert [bar.time for bar in result] == list(range(first, end, step))
+        with pytest.raises(MarketDataError):
+            client.history(start, end, end)
+
+
 def test_gap_invalid_ohlc_and_conflicting_duplicates_are_rejected():
     for bars in (
         [candle(0), candle(2)],

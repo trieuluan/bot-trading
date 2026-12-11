@@ -131,7 +131,7 @@ class MexcFuturesAdapter:
 
     def history(
         self, start: int, end: int, server_time: int | None = None, fair: bool = False,
-        interval: str = "Min15",
+        interval: str = "Min15", *, chart_suffix: bool = False,
     ) -> list[Candle]:
         """Fetch [start, end), UTC seconds; exclude the still-open candle."""
         if interval not in ("Min1", "Min15"):
@@ -165,7 +165,7 @@ class MexcFuturesAdapter:
                 self.sleep(0.1)
         candles = sorted(result.values(), key=lambda candle: candle.time)
         validate_candles(candles, step=step)
-        if not candles or candles[0].time != start or candles[-1].time != end - step:
+        if not candles or (not chart_suffix and candles[0].time != start) or candles[-1].time != end - step:
             raise MarketDataError("MEXC history is incomplete; retry to backfill missing candles")
         return candles
 

@@ -258,7 +258,7 @@ def backfill_older_candles(before, limit):
         start = max(0, end - max(BACKFILL_BARS, limit + 1) * 900)
         if end <= start:
             return
-        candles = adapter.history(start, end, now)
+        candles = adapter.history(start, end, now, chart_suffix=True)
         with Session.begin() as session:
             save_candles(session, candles)
     except MarketDataError as exc:
