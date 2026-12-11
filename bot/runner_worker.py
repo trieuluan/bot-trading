@@ -4,6 +4,7 @@ Per tick: heartbeat -> 00:00 UTC equity snapshot -> quote-driven stops -> new cl
 -> Brain sensors & Tier-1 would_block -> counterfactual shadow trace resolution.
 """
 
+import inspect
 import logging
 import os
 import time
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
-from backend.app import brain, runner
+from backend.app import brain, runner, strategies
 from backend.app.execution_policy import DEFAULT_POLICIES
 from backend.app.market import Candle
 
@@ -400,7 +401,26 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                         else t.size
                     )
                 beta_map = t.beta(tf, close) if t.beta else None
-                features = t.features_fn(tf, close, rows, quote, beta_map) if t.features_fn else None
+                signal_side = None
+                if t.features_fn and rows and rows[-1].time + tf == close and not runner.find_gaps(rows, tf, close):
+                    ev_ctx = {
+                        "as_of": close,
+                        "interval": tf,
+                        "position": "flat",
+                        "size": size,
+                        "bars_held": 0,
+                        "config": t.config or {"version": 1, "strategy": t.strategy},
+                    }
+                    ev_preview = strategies.evaluate(rows, ev_ctx)
+                    if ev_preview.get("state") == "ready":
+                        signal_side = ev_preview.get("side")
+                if t.features_fn:
+                    if "side" in inspect.signature(t.features_fn).parameters:
+                        features = t.features_fn(tf, close, rows, quote, beta_map, side=signal_side)
+                    else:
+                        features = t.features_fn(tf, close, rows, quote, beta_map)
+                else:
+                    features = None
                 would_block = brain.evaluate_physical_gates(venue=t.venue, features=features) if features else None
                 d1_rows = t.d1_candles(close) if (t.d1_candles and tf != 86400) else None
                 res = runner.process_close(
@@ -672,7 +692,7 @@ def beta_series(symbols, read_for):
 
 
 def _mexc_features(symbol, h4_read, fee_getter, funding_getter):
-    def build(tf, close, eval_rows, quote, beta_map):
+    def build(tf, close, eval_rows, quote, beta_map, *, side=None):
         h4_rows = eval_rows if tf == 14400 else aggregate(h4_read(14400, close), 900, 14400)
         return brain.compute_brain_features(
             venue="mexc",
@@ -685,6 +705,7 @@ def _mexc_features(symbol, h4_read, fee_getter, funding_getter):
             funding=funding_getter(close),
             fee_rate=fee_getter(),
             beta_candles=beta_map,
+            side=side,
         )
 
     return build
@@ -810,7 +831,7 @@ def _exness_q2a_factory(symbol):
 
 
 def _exness_features_factory(symbol, h4_readers, q2a_fn):
-    def build(tf, close, eval_rows, quote, _beta):
+    def build(tf, close, eval_rows, quote, _beta, *, side=None):
         fx_map = {}
         for sym, r_fn in h4_readers.items():
             prep = prepare_forex_candles(r_fn(14400, close), 14400, close, sym)
@@ -832,6 +853,7 @@ def _exness_features_factory(symbol, h4_readers, q2a_fn):
             fee_rate=0.0,
             slip_rate=0.0001,
             fx_h4_by_symbol=fx_map,
+            side=side,
         )
 
     return build

@@ -545,12 +545,30 @@ def test_be_activate_r_early_breakeven_and_none_legacy_behavior():
     assert ep.compute_trailing_stop(legacy_plan, "long", 100.0, 98.0, bars_11r, legacy_policy) is None
 
 
-def test_donchian_partial_tp_and_immutable_baseline_2r():
+    # tp1_done=True or trail_activated=True must NOT force full_trail when r_now < trail_activate_r
+    forced_flags_plan = {**plan_be, "tp1_done": True, "trail_activated": True}
+    # At +1.1R (< 1.5R trail_activate_r), only BE+0.05R (100.1) is returned, not swing full_trail
+    assert ep.compute_trailing_stop(forced_flags_plan, "long", 100.0, 98.0, bars_11r) == pytest.approx(100.1)
+    # With be_activate_r=None and r_now < trail_activate_r, tp1_done/trail_activated still do NOT force full_trail
+    assert ep.compute_trailing_stop(
+        {**forced_flags_plan, "be_activate_r": None}, "long", 100.0, 98.0, bars_11r, legacy_policy
+    ) is None
+
+
+def test_donchian_original_policy_and_immutable_baseline_2r():
     pol = ep.DEFAULT_POLICIES["donchian_ts_momentum"]
-    assert pol.partial_tp_enabled is True
-    assert pol.partial_tp_r == pytest.approx(1.0)
-    assert pol.partial_fraction == pytest.approx(0.5)
-    assert pol.be_activate_r == pytest.approx(1.0)
+    assert pol.partial_tp_enabled is False
+    assert pol.be_activate_r is None
+    assert pol.trail_activate_r == pytest.approx(2.0)
+    assert pol.weekend_flatten_fx is False
+
+    # Other 3 strategies keep BOTT-94 defaults
+    for strat in ("ema_pullback", "bb_squeeze_breakout", "rsi2_mean_reversion"):
+        assert ep.DEFAULT_POLICIES[strat].be_activate_r == pytest.approx(1.0)
+        assert ep.DEFAULT_POLICIES[strat].weekend_flatten_fx is False
+    for strat in ("ema_pullback", "bb_squeeze_breakout"):
+        assert ep.DEFAULT_POLICIES[strat].partial_tp_enabled is True
+        assert ep.DEFAULT_POLICIES[strat].partial_tp_r == pytest.approx(1.5)
 
     bars = _htf_with_pivot_high(110.0, count=20, base=100.0)
     plan_don = ep.build_execution_plan(
@@ -562,8 +580,8 @@ def test_donchian_partial_tp_and_immutable_baseline_2r():
         as_of=BASE + 20 * H4,
         candles_htf=bars,
     )
-    assert plan_don["partial_enabled"] is True
-    assert plan_don["tp1"] == pytest.approx(104.0)  # +1.0R
+    assert plan_don["partial_enabled"] is False
+    assert plan_don["tp1"] is None
     assert plan_don["tp2"] is None
     assert plan_don["baseline_2r"] == {
         "side": "long",
@@ -583,6 +601,52 @@ def test_donchian_partial_tp_and_immutable_baseline_2r():
         candles_htf=_htf_with_pivot_high(104.8, count=20, base=100.0),
     )
     assert plan_ema["baseline_2r"]["target"] == pytest.approx(104.0)
+
+
+def test_runner_worker_passes_signal_side_to_compute_brain_features(monkeypatch):
+    from bot import runner_worker as rw
+
+    close_t = BASE + 40 * H4
+    d = datetime.fromtimestamp(close_t, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    runner.snapshot_opening_equity("10000", d, "s")
+    htf = _htf_with_pivot_high(115.0, count=25, base=100.0)
+    htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
+
+    monkeypatch.setattr(
+        rw.strategies,
+        "evaluate",
+        lambda c, ctx, *a, **k: {"state": "ready", "checklist": [], "side": "short", "entry": 100.0, "SL": 102.0, "TP": 96.0, "size": 1.0},
+    )
+    seen_sides = []
+    orig_compute = rw.brain.compute_brain_features
+
+    def spy_compute(**kw):
+        seen_sides.append(kw.get("side"))
+        return orig_compute(**kw)
+
+    monkeypatch.setattr(rw.brain, "compute_brain_features", spy_compute)
+    feat_fn = rw._mexc_features("BTC_USDT", lambda tf, c: htf, lambda: 0.0004, lambda c: None)
+    broker = MexcPaperBroker(now=close_t + 10)
+    with symbol_scope("BTC_USDT"):
+        paper.sync_paper_quote(Market(100.0))
+    t = rw.Target(
+        venue="mexc",
+        account="mexc_paper",
+        symbol="BTC_USDT",
+        strategy="ema_pullback",
+        mode="paper",
+        broker=broker,
+        candles=lambda tf, c: htf,
+        quote=lambda: {"bid": 99.9, "ask": 100.1, "time": close_t + 5},
+        equity=lambda: (10000.0, close_t, "s"),
+        size=1.0,
+        timeframes=(H4,),
+        min_bars=0,
+        daily_loss="observe",
+        features_fn=feat_fn,
+    )
+    rw.tick([t], now=close_t + 10, c6_passed=lambda: True)
+    assert seen_sides == ["short"]
 
 
 def test_runner_reserve_releases_be_risk_only_when_stop_on_broker_and_past_entry(monkeypatch):
@@ -746,3 +810,107 @@ def test_weekend_flatten_fx_closes_non_be_only_on_exness_friday_20utc(monkeypatc
     )
     assert res_mexc["status"] == "no_signal"
     assert len(closed_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    ["donchian_ts_momentum", "ema_pullback", "bb_squeeze_breakout", "rsi2_mean_reversion"],
+)
+def test_active_risk_release_all_four_strategies_and_donchian_2r_trail(monkeypatch, strategy):
+    close_t = BASE + 40 * H4
+    for offset in (0, H4, 2 * H4):
+        d = datetime.fromtimestamp(close_t + offset, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        runner.snapshot_opening_equity("10000", d, "s")
+    htf = _htf_with_pivot_high(115.0, count=25, base=100.0)
+    htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
+
+    with db.Session.begin() as s:
+        s.add(
+            RunnerPosition(
+                id=f"pos-{strategy}",
+                venue="mexc",
+                account="mexc_paper",
+                symbol="ETH_USDT",
+                strategy=strategy,
+                side="long",
+                status="open",
+                size=1.0,
+                entry=100.0,
+                stop=98.0,
+                target=110.0,
+                risk=400.0,
+                notional=1000.0,
+                stop_on_broker=True,
+                order_id=f"ord-{strategy}",
+                opened_at=close_t - H4,
+                execution_plan={
+                    "strategy": strategy,
+                    "risk_dist": 2.0,
+                    "initial_stop": 98.0,
+                    "atr_htf": 1.0,
+                    "trail_enabled": True,
+                    "trail_activate_r": ep.DEFAULT_POLICIES[strategy].trail_activate_r,
+                    "trail_swing_only": ep.DEFAULT_POLICIES[strategy].trail_swing_only,
+                    "trail_buffer_atr": ep.DEFAULT_POLICIES[strategy].trail_buffer_atr,
+                    "be_activate_r": ep.DEFAULT_POLICIES[strategy].be_activate_r,
+                },
+            )
+        )
+
+    ready = {"state": "ready", "checklist": [], "side": "long", "entry": 100.0, "SL": 98.0, "TP": 104.0, "size": 20.0}
+    monkeypatch.setattr(runner.strategies, "evaluate", lambda c, ctx, *a, **k: dict(ready))
+    broker = MexcPaperBroker(now=close_t + 10)
+
+    # 1. Before SL passes entry -> portfolio risk limit blocks new entry
+    res_blocked = runner.process_close(
+        venue="mexc", account="mexc_paper", symbol="BTC_USDT", strategy=strategy,
+        timeframe=H4, candle_close=close_t, candles=htf, mode="paper", broker=broker,
+        size=20.0, equity=10000.0, equity_at=datetime.fromtimestamp(close_t, timezone.utc),
+        now=close_t + 10, pair_policy="per_plugin",
+    )
+    assert res_blocked["status"] == "blocked"
+    assert "portfolio risk limit" in res_blocked["reason"]
+
+    # 2. For Donchian, verify compute_trailing_stop at +2.1R (104.2) moves SL > entry (100.0)
+    if strategy == "donchian_ts_momentum":
+        bars_21r = list(htf[:-1]) + [Candle(htf[-1].time, 102.0, 104.5, 101.8, 104.2, 10.0)]
+        trailed = ep.compute_trailing_stop(
+            {"strategy": strategy, "risk_dist": 2.0, "initial_stop": 98.0, "atr_htf": 1.0},
+            "long", 100.0, 98.0, bars_21r, ep.DEFAULT_POLICIES[strategy],
+        )
+        assert trailed is not None and trailed > 100.0
+
+    # 3. Once SL >= entry on broker -> risk released to 0.0 -> new entry admitted
+    with db.Session.begin() as s:
+        s.execute(text(f"UPDATE runner_positions SET stop = 100.2, stop_on_broker = true WHERE id = 'pos-{strategy}'"))
+    with symbol_scope("BTC_USDT"):
+        paper.sync_paper_quote(Market(100.0))
+    broker.now = close_t + H4 + 10
+    res_ok = runner.process_close(
+        venue="mexc", account="mexc_paper", symbol="BTC_USDT", strategy=strategy,
+        timeframe=H4, candle_close=close_t + H4,
+        candles=[*htf, Candle(close_t, 100.0, 100.5, 99.5, 100.1, 10.0)],
+        mode="paper", broker=broker, size=20.0, equity=10000.0,
+        equity_at=datetime.fromtimestamp(close_t + H4, timezone.utc),
+        now=close_t + H4 + 10, pair_policy="per_plugin",
+    )
+    assert res_ok["status"] == "opened", res_ok
+
+
+def test_q_score_changes_with_signal_side():
+    from backend.app import brain
+
+    bars = []
+    px = 100.0
+    for i in range(60):
+        o = px
+        c = px + (0.8 if i % 3 != 0 else -0.2)
+        bars.append(Candle(BASE + i * H4, o, max(o, c) + 0.15, min(o, c) - 0.10, c, 100.0))
+        px = c
+    as_of = bars[-1].time + H4
+    q_long = brain.compute_brain_features(venue="mexc", symbol="BTC_USDT", as_of=as_of, timeframe=H4, eval_candles=bars, side="long")["setup_quality_q"]["value"]
+    q_short = brain.compute_brain_features(venue="mexc", symbol="BTC_USDT", as_of=as_of, timeframe=H4, eval_candles=bars, side="short")["setup_quality_q"]["value"]
+    q_none = brain.compute_brain_features(venue="mexc", symbol="BTC_USDT", as_of=as_of, timeframe=H4, eval_candles=bars, side=None)["setup_quality_q"]["value"]
+    assert q_long != q_short
+    assert q_long != q_none
+    assert q_short != q_none

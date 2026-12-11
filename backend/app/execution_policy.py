@@ -42,10 +42,8 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
         breakout_fallback_atr=0.15,
         room_to_run_min_r=None,
         structure_tp_enabled=False,
-        partial_tp_enabled=True,
-        partial_tp_r=1.0,
-        partial_fraction=0.5,
-        be_activate_r=1.0,
+        partial_tp_enabled=False,
+        be_activate_r=None,
         trail_enabled=True,
         trail_activate_r=2.0,
         trail_swing_only=True,
@@ -464,7 +462,7 @@ def compute_trailing_stop(
 
     r_now = direction * (last_close - float(entry)) / risk_dist
     reached = r_now >= activate_r
-    full_trail = reached or bool(plan.get("trail_activated")) or bool(plan.get("tp1_done"))
+    full_trail = reached
     be_activate_r = plan.get("be_activate_r", policy.be_activate_r)
     be_reached = be_activate_r is not None and r_now >= float(be_activate_r)
     if not full_trail and not be_reached:
