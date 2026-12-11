@@ -266,7 +266,7 @@ export function WorkspaceChartCanvas({
         timeVisible: true,
         secondsVisible: false,
         borderColor: palette.border,
-        rightOffset: 6,
+        rightOffset: 16,
       },
       rightPriceScale: {
         borderColor: palette.border,
@@ -710,9 +710,10 @@ export function WorkspaceChartCanvas({
       const nextFirstTime = formattedCandles[0].time as number;
       if (prevMeta.key !== datasetKey || prevMeta.count === 0) {
         const visible = Math.min(140, Math.max(40, formattedCandles.length));
+        const rightPaddingBars = Math.max(14, Math.round(visible * 0.12));
         chart.timeScale().setVisibleLogicalRange({
           from: (formattedCandles.length - visible) as Logical,
-          to: (formattedCandles.length + 6) as Logical,
+          to: (formattedCandles.length + rightPaddingBars) as Logical,
         });
       } else if (prevMeta.firstTime !== null && nextFirstTime < prevMeta.firstTime) {
         const foundIdx = formattedCandles.findIndex((c) => (c.time as number) === prevMeta.firstTime);

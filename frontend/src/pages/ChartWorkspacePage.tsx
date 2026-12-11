@@ -894,6 +894,17 @@ export function ChartWorkspacePage({
   const activeUsedMargin = shellCap?.used_margin ?? null;
   const activeFreeMargin = shellCap?.free_margin ?? null;
   const activeOpenCount = shellCap?.open_positions ?? null;
+  const contextOpenOrders = useMemo(
+    () =>
+      allOpenOrders.filter(
+        (order) =>
+          order.environment === expectedApiEnv &&
+          !order.is_shadow_tracking &&
+          (!order.market || order.market === pair.market),
+      ),
+    [allOpenOrders, expectedApiEnv, pair.market],
+  );
+  const chipOpenCount = activeOpenCount ?? contextOpenOrders.length;
   const activeUnrealizedPct =
     activeUnrealizedPnl !== null && typeof activeBalance === 'number' && activeBalance > 0
       ? (activeUnrealizedPnl / activeBalance) * 100
@@ -1251,7 +1262,7 @@ export function ChartWorkspacePage({
           >
             <ClipboardList size={12} className="shrink-0 text-text-muted" aria-hidden="true" />
             <span className="font-semibold text-text-primary">
-              {activeOpenCount ?? allOpenOrders.length} lệnh
+              {chipOpenCount} lệnh
             </span>
             {pairPnlText && (
               <>
@@ -1278,8 +1289,8 @@ export function ChartWorkspacePage({
               className="absolute right-0 top-[calc(100%+6px)] z-50 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border border-border-strong bg-surface-1 p-2.5 shadow-2xl"
             >
               <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5">
-                <span className="font-sans text-xs font-bold text-text-primary">
-                  Lệnh đang mở ({allOpenOrders.length > 0 ? allOpenOrders.length : (activeOpenCount ?? 0)})
+                <span className="shrink-0 whitespace-nowrap font-sans text-xs font-bold text-text-primary">
+                  Lệnh đang mở ({chipOpenCount})
                 </span>
                 <span className="text-[11px] text-text-muted">
                   Riêng {pair.display}:{' '}
@@ -1297,9 +1308,9 @@ export function ChartWorkspacePage({
                 </span>
               </div>
 
-              {allOpenOrders.length > 0 ? (
+              {contextOpenOrders.length > 0 ? (
                 <div className="flex max-h-[220px] flex-col gap-1 overflow-y-auto">
-                  {allOpenOrders.map((order) => {
+                  {contextOpenOrders.map((order) => {
                     const isCurrentPair = order.symbol === pair.symbol;
                     const liveMetrics = isCurrentPair
                       ? computeLiveOrderMetrics(order, pair, activeTick)
@@ -1361,6 +1372,21 @@ export function ChartWorkspacePage({
               ) : (
                 <div className="py-1 font-sans text-[11px] text-text-muted">
                   Chưa có lệnh đang mở nào trong phiên này.
+                </div>
+              )}
+
+              {onNavigateOrdersForSymbol && (
+                <div className="flex items-center justify-end border-t border-border-subtle pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenOrdersPopoverOpen(false);
+                      onNavigateOrdersForSymbol('');
+                    }}
+                    className="inline-flex items-center gap-1 font-sans text-[11px] font-medium text-accent transition-colors hover:underline"
+                  >
+                    Xem tất cả{allOpenOrders.length > chipOpenCount ? ` (${allOpenOrders.length})` : ''} →
+                  </button>
                 </div>
               )}
             </div>
