@@ -8,9 +8,10 @@ from sqlalchemy import select
 from . import macro_calendar
 from .db import EvaluationTrace
 from .evaluation_trace import label_shadow_trace
+from .execution_policy import confirmed_pivots
 from .risk_admission import btc_beta, currency_legs
 from .strategies import atr_regime
-from .strategies._common import atr, bands
+from .strategies._common import atr, bands, ema
 
 
 def utc_session_name(timestamp: int) -> str:
@@ -116,6 +117,156 @@ def compute_btc_correlation(symbol: str, timeframe: int, as_of: int, beta_candle
     return max(-1.0, min(1.0, corr)) if math.isfinite(corr) else None
 
 
+def _clamp01(value: float) -> float:
+    return min(1.0, max(0.0, float(value)))
+
+
+def _is_valid_candle(c) -> bool:
+    vals = (c.open, c.high, c.low, c.close)
+    return (
+        all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) for v in vals)
+        and c.high >= c.low
+    )
+
+
+def compute_candle_quality(candles: list, atr_val: float, side: str | None = None) -> float | None:
+    """Observe-only candle geometry score in [0, 1] normalized by ATR(14)."""
+    if not candles or not isinstance(atr_val, (int, float)) or isinstance(atr_val, bool) or not math.isfinite(atr_val) or atr_val <= 0:
+        return None
+    c = candles[-1]
+    if not _is_valid_candle(c):
+        return None
+    rng = c.high - c.low
+    if rng <= 0:
+        return 0.0
+    clv = (c.close - c.low) / rng
+    if side == "long":
+        clv_score = clv
+        wick_score = _clamp01(1.0 - (c.high - max(c.open, c.close)) / rng)
+    elif side == "short":
+        clv_score = 1.0 - clv
+        wick_score = _clamp01(1.0 - (min(c.open, c.close) - c.low) / rng)
+    else:
+        clv_score = abs(2.0 * clv - 1.0)
+        lower_wick = min(c.open, c.close) - c.low
+        upper_wick = c.high - max(c.open, c.close)
+        wick_score = _clamp01(1.0 - min(lower_wick, upper_wick) / (0.5 * rng))
+
+    range_atr = rng / atr_val
+    if range_atr < 0.15:
+        size_factor = _clamp01(range_atr / 0.15)
+    elif range_atr > 2.2:
+        size_factor = math.exp(-0.5 * ((range_atr - 2.2) / 0.8) ** 2)
+    else:
+        size_factor = 1.0
+
+    score = _clamp01((0.60 * clv_score + 0.40 * wick_score) * size_factor)
+    return score if math.isfinite(score) else None
+
+
+def compute_structure_quality(candles: list, atr_val: float, side: str | None = None) -> float | None:
+    """Observe-only causal S/R zone freshness and impulse strength in [0, 1]."""
+    if not candles or len(candles) < 21 or not math.isfinite(atr_val) or atr_val <= 0:
+        return None
+    window = candles[-min(len(candles), 120):]
+    if any(not _is_valid_candle(c) for c in window):
+        return None
+    highs, lows = confirmed_pivots(window, left=3, right=3)
+    close = window[-1].close
+    all_levels = highs + lows
+    candidates = lows if (side == "long" and lows) else highs if (side == "short" and highs) else all_levels
+    if candidates:
+        nearest = min(candidates, key=lambda lvl: abs(lvl - close))
+        tests = sum(1 for lvl in all_levels if abs(lvl - nearest) <= 0.5 * atr_val)
+        if tests <= 2:
+            zone_score = 1.0
+        elif tests == 3:
+            zone_score = 0.65
+        else:
+            zone_score = max(0.15, 1.0 - 0.25 * (tests - 2))
+    else:
+        zone_score = 0.35
+
+    recent = window[-min(len(window), 20):]
+    swing_amp = max(c.high for c in recent) - min(c.low for c in recent)
+    impulse_score = _clamp01((swing_amp / atr_val - 1.0) / 4.0)
+    score = _clamp01(0.55 * zone_score + 0.45 * impulse_score)
+    return score if math.isfinite(score) else None
+
+
+def compute_confluence_quality(
+    candles: list,
+    atr_val: float,
+    side: str | None = None,
+    currency_strength: float | None = None,
+) -> float | None:
+    """Observe-only continuous confluence score in [0, 1] using ATR-normalized Gaussian kernels."""
+    if not candles or len(candles) < 50 or not math.isfinite(atr_val) or atr_val <= 0:
+        return None
+    swing_win = candles[-min(len(candles), 60):]
+    if any(not _is_valid_candle(c) for c in swing_win):
+        return None
+    close = candles[-1].close
+    sw_high = max(c.high for c in swing_win)
+    sw_low = min(c.low for c in swing_win)
+    sw_range = sw_high - sw_low
+    if sw_range > 0:
+        if side == "long":
+            dist_fib_atr = abs(close - (sw_high - 0.56 * sw_range)) / atr_val
+        elif side == "short":
+            dist_fib_atr = abs(close - (sw_low + 0.56 * sw_range)) / atr_val
+        else:
+            dist_fib_atr = min(
+                abs(close - (sw_high - 0.56 * sw_range)),
+                abs(close - (sw_low + 0.56 * sw_range)),
+            ) / atr_val
+        fib_score = math.exp(-0.5 * (dist_fib_atr / 1.0) ** 2)
+    else:
+        fib_score = 0.0
+
+    ema50 = ema(candles[-min(len(candles), 200):], 50)
+    if not math.isfinite(ema50):
+        return None
+    dist_ema_atr = abs(close - ema50) / atr_val
+    ema_score = math.exp(-0.5 * (dist_ema_atr / 1.5) ** 2)
+
+    if currency_strength is not None and not isinstance(currency_strength, bool) and math.isfinite(currency_strength):
+        norm_cs = max(-1.0, min(1.0, float(currency_strength) / 0.02))
+        if side == "long":
+            cs_score = _clamp01(0.5 + 0.5 * norm_cs)
+        elif side == "short":
+            cs_score = _clamp01(0.5 - 0.5 * norm_cs)
+        else:
+            cs_score = _clamp01(abs(norm_cs))
+        score = _clamp01(0.40 * fib_score + 0.40 * ema_score + 0.20 * cs_score)
+    else:
+        score = _clamp01(0.50 * fib_score + 0.50 * ema_score)
+    return score if math.isfinite(score) else None
+
+
+def compute_setup_quality_q(
+    *,
+    candle_quality: float,
+    structure_quality: float,
+    confluence_quality: float,
+    features: dict,
+) -> float:
+    """Observe-only composite Setup Quality Score Q in [0, 1]; never used in physical gates."""
+    er = (features.get("er_h4") or {}).get("value")
+    regime_val = (features.get("atr_regime") or {}).get("value")
+    regime_score = 1.0 if regime_val == "expansion" else 0.6 if regime_val == "contraction" else 0.5
+    if isinstance(er, (int, float)) and not isinstance(er, bool) and math.isfinite(er):
+        regime_er = 0.6 * float(er) + 0.4 * regime_score
+    else:
+        regime_er = regime_score
+    q = 0.30 * candle_quality + 0.30 * structure_quality + 0.25 * confluence_quality + 0.15 * _clamp01(regime_er)
+    c2r = (features.get("cost_to_risk") or {}).get("value")
+    if isinstance(c2r, (int, float)) and not isinstance(c2r, bool) and math.isfinite(c2r) and c2r > 0.08:
+        penalty = min(0.5, (float(c2r) - 0.08) * 2.0)
+        q = max(0.0, q * (1.0 - penalty))
+    return _clamp01(q)
+
+
 def compute_brain_features(
     *,
     venue: str,
@@ -132,6 +283,7 @@ def compute_brain_features(
     stop_atr: float = 2.0,
     beta_candles: dict | None = None,
     fx_h4_by_symbol: dict | None = None,
+    side: str | None = None,
 ) -> dict:
     """Compute point-in-time Brain features strictly <= `as_of`."""
     features: dict = {
@@ -145,8 +297,10 @@ def compute_brain_features(
             "source": "macro_calendar",
         }
 
-    h4 = h4_candles if h4_candles is not None else (eval_candles if timeframe == 14400 else [])
-    atr_val = atr(eval_candles, 14) if eval_candles and len(eval_candles) > 14 else None
+    eval_as_of = [c for c in (eval_candles or ()) if c.time + timeframe <= as_of]
+    h4_raw = h4_candles if h4_candles is not None else (eval_candles if timeframe == 14400 else ())
+    h4 = [c for c in (h4_raw or ()) if c.time + 14400 <= as_of]
+    atr_val = atr(eval_as_of, 14) if eval_as_of and len(eval_as_of) > 14 else None
     if atr_val is not None and math.isfinite(atr_val) and atr_val > 0:
         features["atr"] = {"value": atr_val, "as_of": as_of, "source": f"{venue}_candles_{timeframe}"}
 
@@ -166,13 +320,13 @@ def compute_brain_features(
     if er is not None:
         features["er_h4"] = {"value": er, "as_of": as_of, "source": f"{venue}_h4"}
 
-    bw = bollinger_bandwidth(eval_candles, 20, 2.0)
+    bw = bollinger_bandwidth(eval_as_of, 20, 2.0)
     if bw is not None:
         features["bandwidth"] = {"value": bw, "as_of": as_of, "source": f"{venue}_candles_{timeframe}"}
 
     # Cost/R normalized by stop distance (stop_atr * ATR).
-    if atr_val and atr_val > 0 and eval_candles:
-        ref_price = eval_candles[-1].close
+    if atr_val and atr_val > 0 and eval_as_of:
+        ref_price = eval_as_of[-1].close
         if quote and quote.get("bid") and quote.get("ask") and quote.get("time") is not None:
             q_ts = int(quote["time"])
             if q_ts <= as_of and as_of - q_ts <= 300:
@@ -191,7 +345,11 @@ def compute_brain_features(
         features["funding"] = funding
 
     if venue == "exness" and fx_h4_by_symbol:
-        strength, s_ts = compute_currency_strength(symbol, fx_h4_by_symbol, period=20)
+        fx_h4_as_of = {
+            sym: [c for c in (rows or ()) if c.time + 14400 <= as_of]
+            for sym, rows in fx_h4_by_symbol.items()
+        }
+        strength, s_ts = compute_currency_strength(symbol, fx_h4_as_of, period=20)
         if strength is not None and s_ts is not None:
             features["currency_strength"] = {
                 "value": strength,
@@ -203,6 +361,27 @@ def compute_brain_features(
         corr = compute_btc_correlation(symbol, timeframe, as_of, beta_candles)
         if corr is not None:
             features["btc_correlation"] = {"value": corr, "as_of": as_of, "source": f"{venue}_beta_{timeframe}"}
+
+    # Observe-only Setup Quality Score Q sensors (never used in physical gates).
+    if atr_val is not None and math.isfinite(atr_val) and atr_val > 0 and eval_as_of:
+        cq = compute_candle_quality(eval_as_of, atr_val, side=side)
+        if cq is not None:
+            features["candle_quality"] = {"value": cq, "as_of": as_of, "source": f"{venue}_candles_{timeframe}"}
+        sq = compute_structure_quality(eval_as_of, atr_val, side=side)
+        if sq is not None:
+            features["structure_quality"] = {"value": sq, "as_of": as_of, "source": f"{venue}_candles_{timeframe}"}
+        cs_val = (features.get("currency_strength") or {}).get("value")
+        fq = compute_confluence_quality(eval_as_of, atr_val, side=side, currency_strength=cs_val)
+        if fq is not None:
+            features["confluence_quality"] = {"value": fq, "as_of": as_of, "source": f"{venue}_candles_{timeframe}"}
+        if cq is not None and sq is not None and fq is not None:
+            q_val = compute_setup_quality_q(
+                candle_quality=cq,
+                structure_quality=sq,
+                confluence_quality=fq,
+                features=features,
+            )
+            features["setup_quality_q"] = {"value": q_val, "as_of": as_of, "source": f"{venue}_setup_q"}
 
     return features
 

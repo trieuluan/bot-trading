@@ -18,6 +18,10 @@ FEATURES = (
     "utc_session",
     "btc_correlation",
     "macro_safe",
+    "candle_quality",
+    "structure_quality",
+    "confluence_quality",
+    "setup_quality_q",
 )
 STRING_FEATURES = ("utc_session", "atr_regime")
 
