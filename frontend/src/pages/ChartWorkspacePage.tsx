@@ -27,6 +27,17 @@ import {
   type ChartOverlayToggles,
   type ChartPositionOverlay,
 } from '../components/chart/WorkspaceChartCanvas';
+import {
+  CHART_LAYER_GROUPS,
+  DEFAULT_CHART_LAYERS,
+  INSPECT_AUTO_LAYERS,
+  StrategyPresetDropdown,
+  buildPresetLayers,
+  type ChartLayerGroupId,
+  type ChartLayerKey,
+  type ChartLayerToggles,
+} from '../components/chart/ChartLayerPanel';
+import type { SignalInspectTarget } from '../components/chart/SignalInspectPopover';
 import { PairSwitcherPopover } from '../components/chart/PairSwitcherPopover';
 import { ManualOrderDrawer } from '../components/chart/ManualOrderDrawer';
 import { EmbeddedBotBrain } from '../components/brain/EmbeddedBotBrain';
@@ -163,6 +174,10 @@ export function ChartWorkspacePage({
     ema50200: true,
     botSignals: true,
   });
+  const [layers, setLayers] = useState<ChartLayerToggles>(DEFAULT_CHART_LAYERS);
+  const [autoLayers, setAutoLayers] = useState<Set<ChartLayerKey>>(() => new Set());
+  const [activePreset, setActivePreset] = useState<StrategyId | null>(null);
+  const [inspectOpen, setInspectOpen] = useState(false);
 
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [countdown, setCountdown] = useState(() => computeNextCandleClose(timeframe, 0));
@@ -191,11 +206,88 @@ export function ChartWorkspacePage({
   const [selectedStrategyId, setSelectedStrategyId] = useState<StrategyId>(
     overview.primaryStrategyId,
   );
+  const prevStrategyIdRef = useRef<StrategyId>(selectedStrategyId);
+
+  const handleSelectPreset = useCallback((strategyId: StrategyId) => {
+    const next = buildPresetLayers(strategyId);
+    const nextAuto = new Set<ChartLayerKey>(
+      (Object.keys(next) as ChartLayerKey[]).filter((k) => next[k]),
+    );
+    setLayers(next);
+    setAutoLayers(nextAuto);
+    setActivePreset(strategyId);
+    setInspectOpen(false);
+  }, []);
+
+  const handleClearPreset = useCallback(() => {
+    setActivePreset(null);
+  }, []);
+
+  const handleToggleLayer = useCallback((key: ChartLayerKey) => {
+    setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
+    setActivePreset(null);
+  }, []);
+
+  const handleToggleGroup = useCallback((groupId: ChartLayerGroupId) => {
+    const group = CHART_LAYER_GROUPS.find((g) => g.id === groupId);
+    if (!group) return;
+    setLayers((prev) => {
+      const allOn = group.layers.every((l) => prev[l.key]);
+      const next = { ...prev };
+      for (const l of group.layers) {
+        next[l.key] = !allOn;
+      }
+      return next;
+    });
+    setActivePreset(null);
+  }, []);
+
+  const handleResetLayers = useCallback(() => {
+    setLayers(DEFAULT_CHART_LAYERS);
+    setAutoLayers(new Set());
+    setActivePreset(null);
+    setInspectOpen(false);
+  }, []);
+
+  const handleInspectSignal = useCallback(() => {
+    setInspectOpen((prevOpen) => {
+      if (prevOpen) return false;
+      setLayers((prev) => {
+        const next = { ...prev };
+        for (const k of INSPECT_AUTO_LAYERS) {
+          next[k] = true;
+        }
+        return next;
+      });
+      setAutoLayers((prev) => {
+        const next = new Set(prev);
+        for (const k of INSPECT_AUTO_LAYERS) {
+          next.add(k);
+        }
+        return next;
+      });
+      return true;
+    });
+  }, []);
+
+  const handleCloseInspect = useCallback(() => {
+    // Keep enabled layers ON when closing popover
+    setInspectOpen(false);
+  }, []);
+
+  // Auto-switch preset layers when active strategy changes
+  useEffect(() => {
+    if (prevStrategyIdRef.current !== selectedStrategyId) {
+      prevStrategyIdRef.current = selectedStrategyId;
+      handleSelectPreset(selectedStrategyId);
+    }
+  }, [handleSelectPreset, selectedStrategyId]);
 
   // Sync primary strategy & reset inspection when switching pair
   useEffect(() => {
     inspectSeqRef.current += 1;
     setInspectedFocus(null);
+    setInspectOpen(false);
     setPairOrders([]);
     setPairOrdersTotal(0);
   }, [pair.symbol]);
@@ -1245,6 +1337,11 @@ export function ChartWorkspacePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <StrategyPresetDropdown
+              activePreset={activePreset}
+              onSelectPreset={handleSelectPreset}
+              onClearPreset={handleClearPreset}
+            />
             {(
               [
                 { key: 'entryZone', label: 'Vùng vào lệnh' },
@@ -1373,6 +1470,28 @@ export function ChartWorkspacePage({
               candles={candles}
               evaluation={activeEvaluation}
               overlays={overlays}
+              layers={layers}
+              autoLayers={autoLayers}
+              activePreset={activePreset}
+              inspectTarget={
+                inspectOpen
+                  ? ({
+                      badgeLabel: inspectedFocus?.order
+                        ? `${(inspectedFocus.order.environment ?? 'SIGNAL').toUpperCase()} #${inspectedFocus.order.ticket ?? ''}`
+                        : activeEvaluation.strategyId,
+                      side: activePositionOverlay?.side ?? activeEvaluation.side,
+                      entryPrice:
+                        (activePositionOverlay?.entry ?? activeEvaluation.entry) !== null
+                          ? formatPairPrice(
+                              (activePositionOverlay?.entry ?? activeEvaluation.entry) as number,
+                              pair.decimals,
+                            )
+                          : null,
+                      features: activeEvaluation.features,
+                      autoEnabledLayers: INSPECT_AUTO_LAYERS,
+                    } satisfies SignalInspectTarget)
+                  : null
+              }
               ghostLines={ghostLines}
               activePositionOverlay={activePositionOverlay}
               openPositions={pairActiveOrders}
@@ -1398,6 +1517,13 @@ export function ChartWorkspacePage({
                 if (found) void inspectOrder(found, true);
               }}
               onSelectPosition={(ord) => void inspectOrder(ord, true)}
+              onInspectSignal={handleInspectSignal}
+              onCloseInspect={handleCloseInspect}
+              onToggleLayer={handleToggleLayer}
+              onToggleGroup={handleToggleGroup}
+              onSelectPreset={handleSelectPreset}
+              onClearPreset={handleClearPreset}
+              onResetLayers={handleResetLayers}
             />
             <OrderQuickSwitcherBar
               pair={pair}

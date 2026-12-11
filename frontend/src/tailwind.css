@@ -167,6 +167,11 @@
     --info-border: #16496e;
     --info-text:   var(--p-sky-300);
 
+    --violet:        var(--p-violet-400);
+    --violet-bg:     rgba(167, 139, 250, 0.14);
+    --violet-border: rgba(167, 139, 250, 0.42);
+    --violet-text:   var(--p-violet-300);
+
     --neutral-tone:        var(--p-slate-400);
     --neutral-tone-bg:     var(--p-slate-800);
     --neutral-tone-border: var(--p-slate-700);
@@ -249,6 +254,11 @@
     --info-bg:     #f0f9ff;
     --info-border: #7dd3fc;
     --info-text:   #075985;
+
+    --violet:        var(--p-violet-600);
+    --violet-bg:     #f5f3ff;
+    --violet-border: #c4b5fd;
+    --violet-text:   #5b21b6;
 
     --neutral-tone:        var(--p-ink-600);
     --neutral-tone-bg:     var(--p-paper-s2);

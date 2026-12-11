@@ -23,15 +23,33 @@ import type {
   ChartTimeframe,
   GhostOrderLine,
   StrategyEvaluation,
+  StrategyId,
   UnifiedOrderRow,
 } from '../../types/brain';
 import { formatAccountMoney, type LiveChartTick, type LiveFormingCandle } from '../../lib/c7-api';
 import { formatPairPrice } from '../../lib/brain-data';
 import { clusterEntryTags } from '../../lib/chart-tags';
 import {
+  computeAtrBand,
+  computeBbSqueezeSpans,
+  computeConfluenceZone,
+  computeFibZone,
+  computeKeyPivotLevels,
+  computeSwingPivots,
+} from '../../lib/chart-overlays';
+import { extractSetupQuality } from '../../lib/setup-quality';
+import {
+  ChartLayerPanel,
+  DEFAULT_CHART_LAYERS,
+  type ChartLayerGroupId,
+  type ChartLayerKey,
+  type ChartLayerToggles,
+} from './ChartLayerPanel';
+import {
   ChartPositionClusterTag,
   computeLiveOrderMetrics,
 } from './ChartPositionClusterTag';
+import { SignalInspectPopover, type SignalInspectTarget } from './SignalInspectPopover';
 
 export interface ChartPositionOverlay {
   env: 'paper' | 'demo' | 'live' | 'shadow';
@@ -61,6 +79,10 @@ interface WorkspaceChartCanvasProps {
   candles: Candle[];
   evaluation: StrategyEvaluation;
   overlays: ChartOverlayToggles;
+  layers?: ChartLayerToggles;
+  autoLayers?: Set<ChartLayerKey>;
+  activePreset?: StrategyId | null;
+  inspectTarget?: SignalInspectTarget | null;
   ghostLines?: GhostOrderLine[];
   activePositionOverlay?: ChartPositionOverlay | null;
   openPositions?: UnifiedOrderRow[];
@@ -76,6 +98,13 @@ interface WorkspaceChartCanvasProps {
   onLoadMore?: () => void;
   onSelectGhostOrder?: (orderId: string) => void;
   onSelectPosition?: (order: UnifiedOrderRow) => void;
+  onInspectSignal?: () => void;
+  onCloseInspect?: () => void;
+  onToggleLayer?: (key: ChartLayerKey) => void;
+  onToggleGroup?: (groupId: ChartLayerGroupId) => void;
+  onSelectPreset?: (strategyId: StrategyId) => void;
+  onClearPreset?: () => void;
+  onResetLayers?: () => void;
 }
 
 function computeEma(candles: Candle[], period: number): { time: UTCTimestamp; value: number }[] {
@@ -127,6 +156,10 @@ export function WorkspaceChartCanvas({
   candles,
   evaluation,
   overlays,
+  layers = DEFAULT_CHART_LAYERS,
+  autoLayers,
+  activePreset = null,
+  inspectTarget = null,
   ghostLines = [],
   activePositionOverlay = null,
   openPositions = [],
@@ -142,6 +175,13 @@ export function WorkspaceChartCanvas({
   onLoadMore,
   onSelectGhostOrder,
   onSelectPosition,
+  onInspectSignal,
+  onCloseInspect,
+  onToggleLayer,
+  onToggleGroup,
+  onSelectPreset,
+  onClearPreset,
+  onResetLayers,
 }: WorkspaceChartCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -153,6 +193,8 @@ export function WorkspaceChartCanvas({
   const [coordTick, setCoordTick] = useState(0);
   const onLoadMoreRef = useRef(onLoadMore);
   const onLiveBarUpdateRef = useRef(onLiveBarUpdate);
+  const onInspectSignalRef = useRef(onInspectSignal);
+  const signalAnchorTimeRef = useRef<number | null>(null);
   const hasMoreRef = useRef(hasMore);
   const loadingMoreRef = useRef(loadingMore);
   const scrolledBackRef = useRef(false);
@@ -175,6 +217,7 @@ export function WorkspaceChartCanvas({
 
   onLoadMoreRef.current = onLoadMore;
   onLiveBarUpdateRef.current = onLiveBarUpdate;
+  onInspectSignalRef.current = onInspectSignal;
   hasMoreRef.current = hasMore;
   loadingMoreRef.current = loadingMore;
 
@@ -282,6 +325,16 @@ export function WorkspaceChartCanvas({
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleLogicalRange);
 
+    const handleChartClick = (param: { time?: Time }) => {
+      if (!param.time || !onInspectSignalRef.current) return;
+      const clickedTs = typeof param.time === 'number' ? param.time : null;
+      const anchorTs = signalAnchorTimeRef.current;
+      if (clickedTs !== null && anchorTs !== null && Math.abs(clickedTs - anchorTs) <= 14400) {
+        onInspectSignalRef.current();
+      }
+    };
+    chart.subscribeClick(handleChartClick);
+
     const resizeObs = new ResizeObserver(() => {
       setCoordTick((t) => t + 1);
     });
@@ -289,6 +342,7 @@ export function WorkspaceChartCanvas({
 
     return () => {
       resizeObs.disconnect();
+      chart.unsubscribeClick(handleChartClick);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleLogicalRange);
       chart.remove();
       chartRef.current = null;
@@ -821,6 +875,327 @@ export function WorkspaceChartCanvas({
     return clusterEntryTags(rawTags, height, 42);
   }, [coordTick, liveTick, openPositions, overlays.entryZone, pair]);
 
+  const fibZoneData = useMemo(
+    () => (layers.fibZone || layers.confluenceZone ? computeFibZone(candles, evaluation.side) : null),
+    [candles, evaluation.side, layers.confluenceZone, layers.fibZone],
+  );
+
+  const keyPivotLevels = useMemo(
+    () =>
+      layers.keyLevel
+        ? computeKeyPivotLevels(candles, evaluation.execution?.nearest_obstacle, pair.decimals)
+        : [],
+    [candles, evaluation.execution?.nearest_obstacle, layers.keyLevel, pair.decimals],
+  );
+
+  const swingPivots = useMemo(
+    () => (layers.swingMarkers ? computeSwingPivots(candles, 3, 3, 10) : []),
+    [candles, layers.swingMarkers],
+  );
+
+  const confluenceZoneData = useMemo(
+    () => (layers.confluenceZone ? computeConfluenceZone(candles, fibZoneData, ema50Data) : null),
+    [candles, ema50Data, fibZoneData, layers.confluenceZone],
+  );
+
+  const atrBandData = useMemo(
+    () => (layers.atrBand ? computeAtrBand(candles, 14, 20, 1.5) : []),
+    [candles, layers.atrBand],
+  );
+
+  const bbSqueezeSpans = useMemo(
+    () => (layers.bbSqueeze ? computeBbSqueezeSpans(candles, 20, 2.0) : []),
+    [candles, layers.bbSqueeze],
+  );
+
+  const setupQuality = useMemo(
+    () => extractSetupQuality(evaluation.features),
+    [evaluation.features],
+  );
+
+  const signalAnchor = useMemo(() => {
+    if (candles.length === 0) return null;
+    const stepSec =
+      timeframe === 'D1' ? 86400 : timeframe === 'H4' ? 14400 : timeframe === 'H1' ? 3600 : 900;
+    const firstTime = candles[0].time;
+    const snapTs = (ts: number | null | undefined): number | null => {
+      if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null;
+      if (ts < firstTime - stepSec) return null;
+      for (let i = candles.length - 1; i >= 0; i -= 1) {
+        if (candles[i].time <= ts) return candles[i].time;
+      }
+      return candles[0].time;
+    };
+    const snapped = snapTs(focusTimestamp);
+    if (snapped !== null) {
+      const c = candles.find((bar) => bar.time === snapped) ?? candles[candles.length - 1];
+      return {
+        time: snapped,
+        price: activePositionOverlay?.entry ?? evaluation.entry ?? c.low,
+        low: c.low,
+        high: c.high,
+        label: focusMarkerLabel ?? (evaluation.side ? evaluation.side.toUpperCase() : 'SIGNAL'),
+      };
+    }
+    if (evaluation.state === 'ready' && evaluation.side) {
+      const last = candles[candles.length - 1];
+      return {
+        time: last.time,
+        price: activePositionOverlay?.entry ?? evaluation.entry ?? last.low,
+        low: last.low,
+        high: last.high,
+        label: evaluation.side === 'long' ? 'LONG' : 'SHORT',
+      };
+    }
+    return null;
+  }, [activePositionOverlay?.entry, candles, evaluation.entry, evaluation.side, evaluation.state, focusMarkerLabel, focusTimestamp, timeframe]);
+
+  signalAnchorTimeRef.current = signalAnchor?.time ?? null;
+
+  const projectedOverlays = useMemo(() => {
+    void coordTick;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const el = containerRef.current;
+    if (!chart || !series || !el) return null;
+    const width = el.clientWidth;
+    const height = el.clientHeight;
+    if (width <= 80 || height <= 40) return null;
+
+    const plotRight = Math.max(80, width - 72);
+    const ts = chart.timeScale();
+    const toX = (t: number) => {
+      const x = ts.timeToCoordinate(t as UTCTimestamp);
+      return x !== null && Number.isFinite(x) ? Number(x) : null;
+    };
+    const toY = (p: number) => {
+      const y = series.priceToCoordinate(p);
+      return y !== null && Number.isFinite(y) ? Number(y) : null;
+    };
+
+    // 1. ATR Band
+    let atrUpperPts = '';
+    let atrLowerPts = '';
+    let atrPolyPts = '';
+    if (layers.atrBand && atrBandData.length > 1) {
+      const ups: string[] = [];
+      const lows: string[] = [];
+      const lowsRev: string[] = [];
+      for (const pt of atrBandData) {
+        const x = toX(pt.time);
+        const yu = toY(pt.upper);
+        const yl = toY(pt.lower);
+        if (x === null || yu === null || yl === null) continue;
+        const xs = x.toFixed(1);
+        ups.push(`${xs},${yu.toFixed(1)}`);
+        lows.push(`${xs},${yl.toFixed(1)}`);
+        lowsRev.unshift(`${xs},${yl.toFixed(1)}`);
+      }
+      if (ups.length > 1) {
+        atrUpperPts = ups.join(' ');
+        atrLowerPts = lows.join(' ');
+        atrPolyPts = [...ups, ...lowsRev].join(' ');
+      }
+    }
+
+    // 2. BB Squeeze bands
+    const bbRects = layers.bbSqueeze
+      ? bbSqueezeSpans
+          .map((span) => {
+            const x0 = toX(span.startTime);
+            const x1 = toX(span.endTime);
+            if (x0 === null && x1 === null) return null;
+            const left = Math.max(0, (x0 ?? 0) - 6);
+            const right = Math.min(plotRight, (x1 ?? plotRight) + 6);
+            if (right <= left) return null;
+            return {
+              x: left,
+              w: right - left,
+              label: `BB Squeeze · ${span.barCount}n (${(span.minBandwidth * 100).toFixed(2)}%)`,
+            };
+          })
+          .filter((r): r is NonNullable<typeof r> => r !== null)
+      : [];
+
+    // 3. Fib Zone
+    let fibRect: { x: number; y: number; w: number; h: number; y50: number; y618: number; label: string } | null = null;
+    if (layers.fibZone && fibZoneData) {
+      const y50 = toY(fibZoneData.fib50);
+      const y618 = toY(fibZoneData.fib618);
+      if (y50 !== null && y618 !== null) {
+        const xStart = Math.max(0, toX(fibZoneData.startTime) ?? 20);
+        const top = Math.min(y50, y618);
+        const h = Math.max(4, Math.abs(y618 - y50));
+        if (xStart < plotRight) {
+          fibRect = {
+            x: xStart,
+            y: top,
+            w: plotRight - xStart,
+            h,
+            y50,
+            y618,
+            label: `Fib 0.50–0.618 (${formatPairPrice(Math.min(fibZoneData.fib50, fibZoneData.fib618), pair.decimals)}–${formatPairPrice(Math.max(fibZoneData.fib50, fibZoneData.fib618), pair.decimals)})`,
+          };
+        }
+      }
+    }
+
+    // 4. Key Levels
+    const keyLines = layers.keyLevel
+      ? keyPivotLevels
+          .map((lvl) => {
+            const y = toY(lvl.price);
+            if (y === null || y < 8 || y > height - 26) return null;
+            return { y, label: lvl.label, kind: lvl.kind };
+          })
+          .filter((l): l is NonNullable<typeof l> => l !== null)
+      : [];
+
+    // 5. Confluence Zone
+    let confRect: { x: number; y: number; w: number; h: number; label: string } | null = null;
+    if (layers.confluenceZone && confluenceZoneData) {
+      const yTop = toY(confluenceZoneData.topPrice);
+      const yBot = toY(confluenceZoneData.bottomPrice);
+      const x0 = toX(confluenceZoneData.startTime);
+      const x1 = toX(confluenceZoneData.endTime);
+      if (yTop !== null && yBot !== null && (x0 !== null || x1 !== null)) {
+        const left = Math.max(0, (x0 ?? 20) - 8);
+        const right = Math.min(plotRight, (x1 ?? plotRight) + 8);
+        if (right > left + 6) {
+          confRect = {
+            x: left,
+            y: Math.min(yTop, yBot),
+            w: right - left,
+            h: Math.max(10, Math.abs(yBot - yTop)),
+            label: confluenceZoneData.label,
+          };
+        }
+      }
+    }
+
+    // 6. Trail Activate Level
+    const exec = evaluation.execution;
+    const activeEntryPx = activePositionOverlay?.entry ?? evaluation.entry;
+    const activeStopPx = activePositionOverlay?.stop ?? evaluation.stop;
+    const posSign =
+      (activePositionOverlay?.side ?? evaluation.side) === 'long'
+        ? 1
+        : (activePositionOverlay?.side ?? evaluation.side) === 'short'
+          ? -1
+          : 0;
+    const riskDist =
+      activeEntryPx !== null && activeStopPx !== null
+        ? Math.abs(activeEntryPx - activeStopPx)
+        : (exec?.risk_dist ?? 0);
+    let trailLine: { xStart: number; y: number; label: string } | null = null;
+    if (layers.trailActivate && activeEntryPx !== null && riskDist > 0 && posSign !== 0) {
+      const trailR = exec?.trail_activate_r ?? 1.5;
+      const trailPrice = activeEntryPx + posSign * trailR * riskDist;
+      const yTrail = toY(trailPrice);
+      if (yTrail !== null && yTrail > 8 && yTrail < height - 26) {
+        const xStart = Math.max(0, Math.min(plotRight - 80, (signalAnchor ? toX(signalAnchor.time) : null) ?? plotRight * 0.45));
+        trailLine = {
+          xStart,
+          y: yTrail,
+          label: `Trail Activate +${trailR.toFixed(1)}R · ${formatPairPrice(trailPrice, pair.decimals)}`,
+        };
+      }
+    }
+
+    // 7. Room-to-Run Zone
+    let rtrCorridor: { x: number; w: number; yEntry: number; yObs: number; label: string } | null = null;
+    if (layers.roomToRun && activeEntryPx !== null) {
+      const obstaclePx = exec?.nearest_obstacle ?? evaluation.target;
+      if (obstaclePx !== null && Number.isFinite(obstaclePx)) {
+        const yEntry = toY(activeEntryPx);
+        const yObs = toY(obstaclePx);
+        if (yEntry !== null && yObs !== null && Math.abs(yEntry - yObs) > 8) {
+          const corridorW = Math.min(64, Math.max(36, plotRight * 0.08));
+          const x = Math.max(12, plotRight - corridorW - 8);
+          const rVal =
+            exec?.room_to_run_r ??
+            (riskDist > 0 ? Math.abs(obstaclePx - activeEntryPx) / riskDist : null);
+          rtrCorridor = {
+            x,
+            w: corridorW,
+            yEntry,
+            yObs,
+            label:
+              rVal !== null
+                ? `Room-to-Run: ${rVal.toFixed(2)}R`
+                : `Room-to-Run → ${formatPairPrice(obstaclePx, pair.decimals)}`,
+          };
+        }
+      }
+    }
+
+    // 8. Swing High/Low markers
+    const swingDots = layers.swingMarkers
+      ? swingPivots
+          .map((p) => {
+            const x = toX(p.time);
+            const y = toY(p.price);
+            if (x === null || y === null || x < 10 || x > plotRight - 10) return null;
+            return {
+              x,
+              y,
+              type: p.type,
+              label: `${p.type === 'high' ? 'SH' : 'SL'} ${formatPairPrice(p.price, pair.decimals)}`,
+            };
+          })
+          .filter((d): d is NonNullable<typeof d> => d !== null)
+      : [];
+
+    // 9. Signal marker & Q Score annotation coordinates
+    let markerCoord: { x: number; y: number } | null = null;
+    if (signalAnchor) {
+      const mx = toX(signalAnchor.time);
+      const my = toY(evaluation.side === 'short' ? signalAnchor.high : signalAnchor.low);
+      if (mx !== null && my !== null && mx >= 12 && mx <= plotRight - 12) {
+        markerCoord = {
+          x: mx,
+          y: evaluation.side === 'short' ? Math.max(24, my - 28) : Math.min(height - 46, my + 24),
+        };
+      }
+    }
+
+    return {
+      width,
+      height,
+      plotRight,
+      atrUpperPts,
+      atrLowerPts,
+      atrPolyPts,
+      bbRects,
+      fibRect,
+      keyLines,
+      confRect,
+      trailLine,
+      rtrCorridor,
+      swingDots,
+      markerCoord,
+    };
+  }, [
+    activePositionOverlay?.entry,
+    activePositionOverlay?.side,
+    activePositionOverlay?.stop,
+    atrBandData,
+    bbSqueezeSpans,
+    confluenceZoneData,
+    coordTick,
+    evaluation.entry,
+    evaluation.execution,
+    evaluation.side,
+    evaluation.stop,
+    evaluation.target,
+    fibZoneData,
+    keyPivotLevels,
+    layers,
+    pair.decimals,
+    signalAnchor,
+    swingPivots,
+  ]);
+
   return (
     <div className="relative w-full">
       <div
@@ -828,6 +1203,401 @@ export function WorkspaceChartCanvas({
         className={`w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas transition-[height] duration-200 ${resolvedHeight}`}
         aria-label={`Biểu đồ nến ${pair.display}`}
       />
+      {projectedOverlays && (
+        <svg
+          className="pointer-events-none absolute inset-0 z-[5] h-full w-full overflow-hidden"
+          viewBox={`0 0 ${projectedOverlays.width} ${projectedOverlays.height}`}
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id="rtrBearToBullGrad" x1="0" y1="1" x2="0" y2="0">
+              <stop offset="0%" stopColor="rgba(251, 113, 133, 0.18)" />
+              <stop offset="100%" stopColor="rgba(52, 211, 153, 0.24)" />
+            </linearGradient>
+          </defs>
+
+          {/* 1. BB Squeeze vertical bands */}
+          {projectedOverlays.bbRects.map((b, idx) => (
+            <g key={`bb-${idx}`}>
+              <rect
+                x={b.x}
+                y={8}
+                width={b.w}
+                height={Math.max(20, projectedOverlays.height - 34)}
+                rx={4}
+                fill="rgba(167, 139, 250, 0.14)"
+                stroke="#a78bfa"
+                strokeWidth={1}
+                strokeDasharray="4 3"
+              />
+              <rect
+                x={b.x + 4}
+                y={14}
+                width={Math.min(200, b.label.length * 6.2 + 14)}
+                height={18}
+                rx={4}
+                fill="#1e1338"
+                stroke="#a78bfa"
+                strokeWidth={1}
+                opacity={0.94}
+              />
+              <text
+                x={b.x + 11}
+                y={26}
+                fill="#ddd6fe"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={10}
+                fontWeight={700}
+              >
+                {b.label}
+              </text>
+            </g>
+          ))}
+
+          {/* 2. ATR Band (±1.5 ATR around EMA20) */}
+          {projectedOverlays.atrPolyPts && (
+            <g>
+              <polygon points={projectedOverlays.atrPolyPts} fill="rgba(56, 189, 248, 0.08)" />
+              <polyline
+                points={projectedOverlays.atrUpperPts}
+                fill="none"
+                stroke="#38bdf8"
+                strokeWidth={1.2}
+                strokeDasharray="4 3"
+                opacity={0.68}
+              />
+              <polyline
+                points={projectedOverlays.atrLowerPts}
+                fill="none"
+                stroke="#38bdf8"
+                strokeWidth={1.2}
+                strokeDasharray="4 3"
+                opacity={0.68}
+              />
+            </g>
+          )}
+
+          {/* 3. Fib Zone (0.50–0.618, info/20%) */}
+          {projectedOverlays.fibRect && (
+            <g>
+              <rect
+                x={projectedOverlays.fibRect.x}
+                y={projectedOverlays.fibRect.y}
+                width={projectedOverlays.fibRect.w}
+                height={projectedOverlays.fibRect.h}
+                fill="rgba(56, 189, 248, 0.20)"
+              />
+              <line
+                x1={projectedOverlays.fibRect.x}
+                y1={projectedOverlays.fibRect.y50}
+                x2={projectedOverlays.plotRight}
+                y2={projectedOverlays.fibRect.y50}
+                stroke="#38bdf8"
+                strokeWidth={1.2}
+                strokeDasharray="5 3"
+                opacity={0.85}
+              />
+              <line
+                x1={projectedOverlays.fibRect.x}
+                y1={projectedOverlays.fibRect.y618}
+                x2={projectedOverlays.plotRight}
+                y2={projectedOverlays.fibRect.y618}
+                stroke="#38bdf8"
+                strokeWidth={1.2}
+                strokeDasharray="5 3"
+                opacity={0.85}
+              />
+              <rect
+                x={projectedOverlays.fibRect.x + 8}
+                y={projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 - 9}
+                width={Math.min(260, projectedOverlays.fibRect.label.length * 6.2 + 14)}
+                height={18}
+                rx={4}
+                fill="#082f49"
+                stroke="#16496e"
+                strokeWidth={1}
+                opacity={0.95}
+              />
+              <text
+                x={projectedOverlays.fibRect.x + 15}
+                y={projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 + 3.5}
+                fill="#7dd3fc"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={10}
+                fontWeight={700}
+              >
+                {projectedOverlays.fibRect.label}
+              </text>
+            </g>
+          )}
+
+          {/* 4. Confluence Zone (violet/15%) */}
+          {projectedOverlays.confRect && (
+            <g>
+              <rect
+                x={projectedOverlays.confRect.x}
+                y={projectedOverlays.confRect.y}
+                width={projectedOverlays.confRect.w}
+                height={projectedOverlays.confRect.h}
+                rx={5}
+                fill="rgba(167, 139, 250, 0.15)"
+                stroke="#a78bfa"
+                strokeWidth={1.4}
+                strokeDasharray="4 2"
+              />
+              <rect
+                x={projectedOverlays.confRect.x + 6}
+                y={Math.max(8, projectedOverlays.confRect.y - 22)}
+                width={Math.min(240, projectedOverlays.confRect.label.length * 6.1 + 14)}
+                height={18}
+                rx={4}
+                fill="#1e1338"
+                stroke="#a78bfa"
+                strokeWidth={1}
+                opacity={0.96}
+              />
+              <text
+                x={projectedOverlays.confRect.x + 13}
+                y={Math.max(8, projectedOverlays.confRect.y - 22) + 12.5}
+                fill="#ede9fe"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={10}
+                fontWeight={700}
+              >
+                {projectedOverlays.confRect.label}
+              </text>
+            </g>
+          )}
+
+          {/* 5. Key Level / Structure Pivot (warn dashed) */}
+          {projectedOverlays.keyLines.map((lvl, idx) => (
+            <g key={`key-${idx}`}>
+              <line
+                x1={8}
+                y1={lvl.y}
+                x2={projectedOverlays.plotRight}
+                y2={lvl.y}
+                stroke="#fbbf24"
+                strokeWidth={1.3}
+                strokeDasharray="7 4"
+                opacity={0.9}
+              />
+              <rect
+                x={12}
+                y={lvl.y - 9}
+                width={Math.min(230, lvl.label.length * 6.2 + 14)}
+                height={18}
+                rx={4}
+                fill="#451a03"
+                stroke="#5a3c0c"
+                strokeWidth={1}
+                opacity={0.95}
+              />
+              <text
+                x={19}
+                y={lvl.y + 3.5}
+                fill="#fde68a"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={10}
+                fontWeight={700}
+              >
+                {lvl.label}
+              </text>
+            </g>
+          ))}
+
+          {/* 6. Room-to-Run Zone (gradient bear -> bull) */}
+          {projectedOverlays.rtrCorridor && (
+            <g>
+              <rect
+                x={projectedOverlays.rtrCorridor.x}
+                y={Math.min(projectedOverlays.rtrCorridor.yEntry, projectedOverlays.rtrCorridor.yObs)}
+                width={projectedOverlays.rtrCorridor.w}
+                height={Math.abs(projectedOverlays.rtrCorridor.yEntry - projectedOverlays.rtrCorridor.yObs)}
+                rx={4}
+                fill="url(#rtrBearToBullGrad)"
+                stroke="#10b981"
+                strokeWidth={1.1}
+                strokeDasharray="3 3"
+              />
+              <line
+                x1={projectedOverlays.rtrCorridor.x + projectedOverlays.rtrCorridor.w / 2}
+                y1={Math.min(projectedOverlays.rtrCorridor.yEntry, projectedOverlays.rtrCorridor.yObs) + 6}
+                x2={projectedOverlays.rtrCorridor.x + projectedOverlays.rtrCorridor.w / 2}
+                y2={Math.max(projectedOverlays.rtrCorridor.yEntry, projectedOverlays.rtrCorridor.yObs) - 6}
+                stroke="#34d399"
+                strokeWidth={1.6}
+              />
+              <rect
+                x={Math.max(8, projectedOverlays.rtrCorridor.x - 142)}
+                y={(projectedOverlays.rtrCorridor.yEntry + projectedOverlays.rtrCorridor.yObs) / 2 - 9}
+                width={136}
+                height={18}
+                rx={4}
+                fill="#022c22"
+                stroke="#17523b"
+                strokeWidth={1}
+                opacity={0.96}
+              />
+              <text
+                x={Math.max(8, projectedOverlays.rtrCorridor.x - 142) + 68}
+                y={(projectedOverlays.rtrCorridor.yEntry + projectedOverlays.rtrCorridor.yObs) / 2 + 3.5}
+                textAnchor="middle"
+                fill="#6ee7b7"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={10}
+                fontWeight={700}
+              >
+                {projectedOverlays.rtrCorridor.label}
+              </text>
+            </g>
+          )}
+
+          {/* 7. Trail Activate Level (info dashed) */}
+          {projectedOverlays.trailLine && (
+            <g>
+              <line
+                x1={projectedOverlays.trailLine.xStart}
+                y1={projectedOverlays.trailLine.y}
+                x2={projectedOverlays.plotRight}
+                y2={projectedOverlays.trailLine.y}
+                stroke="#38bdf8"
+                strokeWidth={1.5}
+                strokeDasharray="6 3"
+              />
+              <circle
+                cx={projectedOverlays.trailLine.xStart}
+                cy={projectedOverlays.trailLine.y}
+                r={3.5}
+                fill="#38bdf8"
+              />
+              <rect
+                x={Math.max(8, projectedOverlays.trailLine.xStart - 178)}
+                y={projectedOverlays.trailLine.y - 9}
+                width={172}
+                height={18}
+                rx={4}
+                fill="#082f49"
+                stroke="#16496e"
+                strokeWidth={1}
+                opacity={0.96}
+              />
+              <text
+                x={Math.max(8, projectedOverlays.trailLine.xStart - 178) + 86}
+                y={projectedOverlays.trailLine.y + 3.5}
+                textAnchor="middle"
+                fill="#7dd3fc"
+                fontFamily="JetBrains Mono, monospace"
+                fontSize={10}
+                fontWeight={700}
+              >
+                {projectedOverlays.trailLine.label}
+              </text>
+            </g>
+          )}
+
+          {/* 8. Swing High / Low Triangle Markers */}
+          {projectedOverlays.swingDots.map((sw, idx) =>
+            sw.type === 'high' ? (
+              <g key={`sw-${idx}`}>
+                <polygon
+                  points={`${sw.x},${sw.y - 4} ${sw.x - 4.5},${sw.y - 12} ${sw.x + 4.5},${sw.y - 12}`}
+                  fill="#fb7185"
+                />
+                <text
+                  x={sw.x}
+                  y={sw.y - 15}
+                  textAnchor="middle"
+                  fill="#fda4af"
+                  fontFamily="JetBrains Mono, monospace"
+                  fontSize={9}
+                  fontWeight={700}
+                >
+                  {sw.label}
+                </text>
+              </g>
+            ) : (
+              <g key={`sw-${idx}`}>
+                <polygon
+                  points={`${sw.x},${sw.y + 4} ${sw.x - 4.5},${sw.y + 12} ${sw.x + 4.5},${sw.y + 12}`}
+                  fill="#34d399"
+                />
+                <text
+                  x={sw.x}
+                  y={sw.y + 22}
+                  textAnchor="middle"
+                  fill="#6ee7b7"
+                  fontFamily="JetBrains Mono, monospace"
+                  fontSize={9}
+                  fontWeight={700}
+                >
+                  {sw.label}
+                </text>
+              </g>
+            ),
+          )}
+        </svg>
+      )}
+
+      {/* 9. Q Score Annotation + Interactive Click-to-Inspect Trigger on Entry Candle */}
+      {projectedOverlays?.markerCoord && signalAnchor && (layers.qScore || onInspectSignal) && (
+        <button
+          type="button"
+          data-signal-inspect-trigger
+          onClick={() => onInspectSignal?.()}
+          title="Bấm để xem chi tiết Q Score 4 trụ và tự bật layers liên quan"
+          style={{
+            left: `${Math.max(12, Math.min(projectedOverlays.plotRight - 148, projectedOverlays.markerCoord.x - 68))}px`,
+            top: `${projectedOverlays.markerCoord.y}px`,
+          }}
+          className={`absolute z-20 flex flex-col items-center gap-1 rounded-md border px-2 py-1 font-mono text-[10px] font-bold shadow-lg transition-colors ${
+            inspectTarget
+              ? 'border-[var(--bull)] bg-[var(--bull-bg)] text-[var(--bull-text)]'
+              : layers.qScore
+                ? 'border-[var(--warn-border)] bg-[var(--bg-surface-1)]/95 text-[var(--text-primary)] hover:border-[var(--bull)]'
+                : 'border-[var(--border-base)] bg-[var(--bg-surface-1)]/90 text-[var(--text-secondary)] hover:border-[var(--info-border)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <span>
+            {signalAnchor.label}
+            {setupQuality.q !== null
+              ? ` · Q ${setupQuality.q.toFixed(2)} ${setupQuality.style.compactGradeLabel}`
+              : ' · Inspect'}
+          </span>
+          {layers.qScore && (
+            <span className="flex items-center gap-1" aria-hidden="true">
+              {setupQuality.pillars.map((p) => (
+                <span
+                  key={p.id}
+                  className="h-[3.5px] w-4 rounded-full"
+                  style={{ backgroundColor: p.style.barColor }}
+                  title={`${p.label}: ${p.score !== null ? p.score.toFixed(2) : '—'}`}
+                />
+              ))}
+            </span>
+          )}
+        </button>
+      )}
+
+      {/* Floating Chart Layer Panel */}
+      {onToggleLayer && onToggleGroup && onSelectPreset && onResetLayers && (
+        <ChartLayerPanel
+          layers={layers}
+          autoLayers={autoLayers}
+          activePreset={activePreset}
+          inspectedLabel={inspectTarget?.badgeLabel ?? null}
+          onToggleLayer={onToggleLayer}
+          onToggleGroup={onToggleGroup}
+          onSelectPreset={onSelectPreset}
+          onClearPreset={onClearPreset}
+          onReset={onResetLayers}
+        />
+      )}
+
+      {/* Click-to-Inspect Q Score Popover */}
+      {inspectTarget && onCloseInspect && (
+        <SignalInspectPopover target={inspectTarget} onClose={onCloseInspect} />
+      )}
       {loadingMore && (
         <div
           role="status"

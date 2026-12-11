@@ -61,6 +61,7 @@ export interface ExecutionPlanView {
   initial_stop?: number | null;
   current_stop?: number | null;
   risk_dist?: number | null;
+  atr_htf?: number | null;
   tp1?: number | null;
   tp2?: number | null;
   tp_source?: string | null;
@@ -69,6 +70,7 @@ export interface ExecutionPlanView {
   split_legs?: boolean;
   single_leg_fallback?: boolean;
   trail_enabled?: boolean;
+  trail_activate_r?: number | null;
   trail_activated?: boolean;
   nearest_obstacle?: number | null;
   room_to_run_r?: number | null;
