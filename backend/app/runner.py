@@ -30,6 +30,12 @@ from .db import (
 )
 from .evaluation_trace import label_closed_order, persist_evaluation
 from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry
+from .notifications import (
+    notify_runner_close,
+    notify_runner_open,
+    notify_runner_partial,
+    notify_runner_stop_update,
+)
 from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit
 from .risk_halt import require_entries_allowed
 
@@ -424,7 +430,12 @@ def _submit(ev, broker, now):
             plan["single_leg_fallback"] = bool(found["single_leg_fallback"])
         values["execution_plan"] = plan
     with _locked(pos["account"]) as conn:
-        conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(**values))
+        res = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(**values))
+        if res.rowcount == 1:
+            with OrmSession(bind=conn) as s:
+                entry_px = float(values.get("entry") or pos["entry"])
+                notify_runner_open(s, pos, entry_px, float(pos["stop"]), pos["target"], now)
+                s.flush()
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
 
@@ -454,13 +465,15 @@ def _finalize(pos, net_pnl, source, now, reason):
     with _locked(pos["account"]) as conn:
         cur = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("open", "closing")))
                            .values(status="closed", closed_at=now, net_pnl=net_pnl))
-        if cur.rowcount == 1 and net_pnl is not None and pos["trace_id"]:
+        if cur.rowcount == 1:
             with OrmSession(bind=conn) as s:
-                trace = s.get(EvaluationTrace, pos["trace_id"])
-                if trace is not None:
-                    label_closed_order(trace, order_id=pos["order_id"], status="closed", closed_at=now,
-                                       net_pnl=net_pnl, initial_risk=pos["risk"], source=source)
-                    s.flush()
+                if net_pnl is not None and pos["trace_id"]:
+                    trace = s.get(EvaluationTrace, pos["trace_id"])
+                    if trace is not None:
+                        label_closed_order(trace, order_id=pos["order_id"], status="closed", closed_at=now,
+                                           net_pnl=net_pnl, initial_risk=pos["risk"], source=source)
+                notify_runner_close(s, pos, net_pnl, reason, now)
+                s.flush()
     return {"status": "closed", "reason": reason}
 
 def on_quote(*, account, symbol, bid, ask, quote_at, broker, now=None, max_age=30):
@@ -522,11 +535,15 @@ def _apply_trailing_stop(pos, new_stop, broker):
         plan = dict(cur.get("execution_plan") or {})
         plan["current_stop"] = next_stop
         plan["trail_activated"] = True
-        conn.execute(
+        upd = conn.execute(
             update(POS)
             .where(POS.c.id == pos["id"], POS.c.status == "open")
             .values(stop=next_stop, execution_plan=plan)
         )
+        if upd.rowcount == 1:
+            with OrmSession(bind=conn) as s:
+                notify_runner_stop_update(s, cur, float(cur["stop"]), next_stop, _now())
+                s.flush()
     return True
 
 
@@ -615,11 +632,15 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                         plan["tp1_done"] = True
                         plan["partial_realized_net"] = p_res.get("realized_net")
                         with _locked(account) as conn:
-                            conn.execute(
+                            upd = conn.execute(
                                 update(POS)
                                 .where(POS.c.id == pos["id"], POS.c.status == "open")
                                 .values(size=float(p_res["remaining_size"]), execution_plan=plan)
                             )
+                            if upd.rowcount == 1:
+                                with OrmSession(bind=conn) as s:
+                                    notify_runner_partial(s, pos, p_res, be_stop, now)
+                                    s.flush()
                         pos_copy = {**pos, "execution_plan": plan}
                         _apply_trailing_stop(pos_copy, be_stop, broker)
                         out.append({"status": "partial_closed", "position_id": pos["id"], "realized_net": p_res.get("realized_net")})

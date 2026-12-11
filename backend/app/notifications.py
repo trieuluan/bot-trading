@@ -273,6 +273,103 @@ def notify_blocked(session, symbol, candle_time, setup, kind, detail, strategy=N
         f"🕒 Nến {when(candle_time + 900)}",
     ]))
 
+
+def _runner_env_tag(venue: str, account: str) -> str:
+    if venue == "mexc":
+        return "PAPER · MEXC"
+    from .exness_mode import live_account_id
+    live_id = live_account_id()
+    if live_id and account == live_id:
+        return "LIVE · EXNESS"
+    return "DEMO · EXNESS"
+
+
+def _runner_strategy_label(strategy: str) -> str:
+    return {
+        "donchian_ts_momentum": "Donchian TS Momentum",
+        "ema_pullback": "EMA 50/200 Pullback",
+        "bb_squeeze_breakout": "Bollinger Squeeze Breakout",
+        "rsi2_mean_reversion": "RSI-2 Mean Reversion",
+    }.get(strategy, strategy)
+
+
+def _runner_qty_text(venue: str, symbol: str, size: float) -> str:
+    if venue == "exness":
+        contract = 100.0 if symbol == "XAUUSD" else 100_000.0
+        return f"{size / contract:.2f} lot"
+    base = symbol.split("_")[0]
+    return f"{price(size)} {base}"
+
+
+def notify_runner_open(session, pos, entry_px: float, stop_px: float, target_px: float | None, now: int):
+    env_tag = _runner_env_tag(pos["venue"], pos["account"])
+    side = str(pos["side"]).upper()
+    icon = "🟢 📈" if side == "LONG" else "🔴 📉"
+    strat = _runner_strategy_label(str(pos.get("strategy") or ""))
+    qty_txt = _runner_qty_text(pos["venue"], pos["symbol"], float(pos["size"]))
+    tp_txt = price(target_px) if target_px is not None else "Theo chiến thuật"
+    ccy = "USDT" if pos["venue"] == "mexc" else "USD"
+    risk_txt = f"{float(pos.get('risk') or 0.0):.2f} {ccy}"
+    key = f"runner:{str(pos['id'])[:36]}:open"[:100]
+    queue(session, key, "\n".join([
+        f"{icon} <b>MỞ LỆNH {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+        f"🧠 {esc(strat)}",
+        f"🎯 Entry <code>{price(entry_px)}</code> · 🛑 SL <code>{price(stop_px)}</code> · 🏁 TP <code>{tp_txt}</code>",
+        f"📦 Khối lượng <code>{qty_txt}</code> · ⚠️ Rủi ro <code>{risk_txt}</code>",
+        f"🕒 {when(now)}",
+    ]))
+
+
+def notify_runner_partial(session, pos, partial_res: dict, be_stop: float, now: int):
+    env_tag = _runner_env_tag(pos["venue"], pos["account"])
+    side = str(pos["side"]).upper()
+    ccy = "USDT" if pos["venue"] == "mexc" else "USD"
+    pnl = partial_res.get("realized_net")
+    pnl_txt = f"{float(pnl):+.2f} {ccy}" if isinstance(pnl, (int, float)) else "—"
+    exit_px = partial_res.get("exit_price")
+    px_txt = price(float(exit_px)) if isinstance(exit_px, (int, float)) else "—"
+    key = f"runner:{str(pos['id'])[:36]}:tp1"[:100]
+    queue(session, key, "\n".join([
+        f"💰 <b>CHỐT TP1 (50%) {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+        f"💵 Chốt tại <code>{px_txt}</code> · PnL phần chốt <code>{pnl_txt}</code>",
+        f"🛡 Dời SL bảo vệ về <code>{price(be_stop)}</code>",
+        f"🕒 {when(now)}",
+    ]))
+
+
+def notify_runner_stop_update(session, pos, old_stop: float, new_stop: float, now: int):
+    env_tag = _runner_env_tag(pos["venue"], pos["account"])
+    side = str(pos["side"]).upper()
+    key = f"runner:{str(pos['id'])[:36]}:sl:{round(float(new_stop), 6)}"[:100]
+    queue(session, key, "\n".join([
+        f"🛡 <b>DỜI SL {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+        f"🛑 SL <code>{price(old_stop)}</code> → <code>{price(new_stop)}</code>",
+        f"🕒 {when(now)}",
+    ]))
+
+
+def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
+    env_tag = _runner_env_tag(pos["venue"], pos["account"])
+    side = str(pos["side"]).upper()
+    ccy = "USDT" if pos["venue"] == "mexc" else "USD"
+    risk = float(pos.get("risk") or 0.0)
+    if isinstance(net_pnl, (int, float)):
+        win = net_pnl > 0
+        icon = "✅" if win else "❌"
+        tag = "LÃI" if win else "LỖ"
+        r_str = f" ({net_pnl / risk:+.2f}R)" if risk > 0 else ""
+        pnl_txt = f"{net_pnl:+.2f} {ccy}{r_str}"
+    else:
+        icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
+    key = f"runner:{str(pos['id'])[:36]}:close"[:100]
+    queue(session, key, "\n".join([
+        f"{icon} <b>ĐÓNG LỆNH {side} · {tag}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+        f"📌 Lý do: <code>{esc(reason)}</code>",
+        f"💵 Net PnL <code>{pnl_txt}</code>",
+        f"🕒 {when(now)}",
+    ]))
+
+
 def deliver(now=None):
     """Lock only outbox rows, never wallet rows, while sending."""
     if not enabled():

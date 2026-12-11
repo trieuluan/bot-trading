@@ -180,6 +180,14 @@ export function strategyTooltip(id: StrategyId, timeframe: string): TooltipSpec 
   }
 }
 
+export function formatShortOrderId(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined) return 'null';
+  const s = String(raw).trim();
+  if (!s) return 'null';
+  const clean = s.startsWith('pending:') ? s.slice('pending:'.length) : s;
+  return clean.length > 12 ? `#${clean.slice(0, 8)}…` : `#${clean}`;
+}
+
 export function buildPipelineStepsVi(
   overview: PairBrainOverview,
   evaluation: StrategyEvaluation,
@@ -361,7 +369,7 @@ export function buildPipelineStepsVi(
   if (pair.env !== 'shadow') {
     if (hasOpenPos) {
       step6Tone = 'ok';
-      step6Badge = overview.pendingOrderId ? `#${overview.pendingOrderId}` : 'Đang mở';
+      step6Badge = overview.pendingOrderId ? formatShortOrderId(overview.pendingOrderId) : 'Đang mở';
     } else if (hasStagingPos) {
       step6Tone = 'info';
       step6Badge = 'Đã giữ chỗ';

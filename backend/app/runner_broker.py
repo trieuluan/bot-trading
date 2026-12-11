@@ -131,7 +131,7 @@ class MexcPaperBroker:
 
     def update_stop(self, key, symbol, side, new_stop):
         """Strictly tighten protective SL on the open MEXC paper trade."""
-        from . import notifications, paper
+        from . import paper
         from .futures_symbols import symbol_scope
 
         with symbol_scope(symbol), Session.begin() as s:
@@ -154,7 +154,6 @@ class MexcPaperBroker:
                 if (side == "long" and next_stop >= mkt) or (side == "short" and next_stop <= mkt):
                     return {"updated": False, "reason": "crosses_market", "stop": old_stop}
             trade.stop = next_stop
-            notifications.notify_stop_update(s, trade, old_stop, next_stop, int(self.now or time.time()))
             return {"updated": True, "stop": next_stop}
 
     def close(self, key, symbol, side, size):

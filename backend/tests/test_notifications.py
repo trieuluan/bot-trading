@@ -226,3 +226,49 @@ def test_entry_policy_shown_in_strategy_line_and_open_message():
     assert entry_line(audit) == "🎯 Vào: Chờ 38% thân nến @ <code>3.81032</code>"
     assert strategy_line({**audit, "entry_policy": "market"}) == "Cây tự sinh #3a1709 · G1"
     assert entry_line({"entry_policy": "market"}) == "🎯 Vào: Market"
+
+
+def test_runner_notifications_for_futures_and_forex(monkeypatch):
+    from backend.app.notifications import (
+        notify_runner_close,
+        notify_runner_open,
+        notify_runner_partial,
+        notify_runner_stop_update,
+    )
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "28000110257")
+    fx_pos = {
+        "id": "17e84341-ebe7-4835-9b60-64024d493c01",
+        "venue": "exness",
+        "account": "30000149831",
+        "symbol": "EURUSD",
+        "strategy": "donchian_ts_momentum",
+        "side": "short",
+        "size": 9000.0,
+        "risk": 50.0,
+    }
+    mexc_pos = {
+        "id": "f104d4c7-33af-4246-883e-a7ee72618b3d",
+        "venue": "mexc",
+        "account": "mexc_paper",
+        "symbol": "SUI_USDT",
+        "strategy": "ema_pullback",
+        "side": "long",
+        "size": 100.0,
+        "risk": 25.0,
+    }
+    with Session.begin() as session:
+        notify_runner_open(session, fx_pos, 1.07942, 1.08454, None, 1796920222)
+        notify_runner_partial(session, fx_pos, {"realized_net": 37.5, "exit_price": 1.07174}, 1.07878, 1796925000)
+        notify_runner_stop_update(session, fx_pos, 1.08454, 1.07878, 1796925005)
+        notify_runner_close(session, fx_pos, 75.0, "channel_exit", 1796930000)
+        notify_runner_open(session, mexc_pos, 0.577, 0.54, 0.65, 1796951757)
+        session.flush()
+        rows = session.scalars(select(PaperNotification).where(PaperNotification.id.like("runner:%"))).all()
+        assert len(rows) == 5
+        msgs = {r.id: r.message for r in rows}
+        assert "DEMO · EXNESS" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:open"]
+        assert "0.09 lot" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:open"]
+        assert "CHỐT TP1 (50%)" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:tp1"]
+        assert "DỜI SL" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:sl:1.07878"]
+        assert "+1.50R" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:close"]
+        assert "PAPER · MEXC" in msgs["runner:f104d4c7-33af-4246-883e-a7ee72618b3d:open"]

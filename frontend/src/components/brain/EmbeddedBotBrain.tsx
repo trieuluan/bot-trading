@@ -30,6 +30,7 @@ import {
   formatChecklistBlockVi,
   formatEvalStateVi,
   formatOrderSizeVi,
+  formatShortOrderId,
   stepToneClasses,
   strategyTooltip,
 } from '../../lib/brain-explain';
@@ -243,14 +244,19 @@ export function EmbeddedBotBrain({
           {/* 6-step dynamic execution pipeline with tooltips */}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
             {pipelineSteps.map((step) => (
-              <InfoTooltip key={step.id} spec={step.tooltip} className="h-full">
+              <InfoTooltip key={step.id} spec={step.tooltip} className="h-full min-w-0">
                 <div
                   tabIndex={0}
-                  className={`h-full cursor-help rounded-lg border p-2.5 transition-colors hover:border-border-active focus:outline-none ${stepToneClasses(step.tone)}`}
+                  className={`h-full min-w-0 overflow-hidden cursor-help rounded-lg border p-2.5 transition-colors hover:border-border-active focus:outline-none ${stepToneClasses(step.tone)}`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                    <span>{step.title}</span>
-                    <span className="shrink-0 font-mono text-xs">{step.badge}</span>
+                  <div className="flex min-w-0 items-center justify-between gap-2 text-xs font-semibold text-text-primary">
+                    <span className="shrink-0">{step.title}</span>
+                    <span
+                      className="min-w-0 truncate font-mono text-xs"
+                      title={step.badge}
+                    >
+                      {step.badge}
+                    </span>
                   </div>
                   <div className="mt-1 truncate font-mono text-xs text-text-muted" title={step.sub}>
                     {step.sub}
@@ -520,8 +526,11 @@ export function EmbeddedBotBrain({
                                 </InfoTooltip>
                               )}
                             </td>
-                            <td className="px-3 py-2 text-right font-mono text-xs font-semibold text-text-primary tabular-nums">
-                              {tr.order_id !== null ? `#${tr.order_id}` : 'null'}
+                            <td
+                              className="max-w-[120px] truncate px-3 py-2 text-right font-mono text-xs font-semibold text-text-primary tabular-nums"
+                              title={tr.order_id !== null ? `#${tr.order_id}` : undefined}
+                            >
+                              {tr.order_id !== null ? formatShortOrderId(tr.order_id) : 'null'}
                             </td>
                           </tr>
                         );
