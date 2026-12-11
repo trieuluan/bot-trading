@@ -144,6 +144,8 @@ export function ChartWorkspacePage({
   const [loading, setLoading] = useState(false);
   const [hasMoreCandles, setHasMoreCandles] = useState(false);
   const [loadingMoreCandles, setLoadingMoreCandles] = useState(false);
+  const [olderError, setOlderError] = useState(false);
+  const blockedCursorRef = useRef<number | null>(null);
   const [chartExpanded, setChartExpanded] = useState<boolean>(() => {
     try {
       return localStorage.getItem('sd_chart_expanded') === 'true';
@@ -364,6 +366,8 @@ export function ChartWorkspacePage({
   const loadData = useCallback(async () => {
     const seq = ++requestSeqRef.current;
     loadingMoreRef.current = false;
+    blockedCursorRef.current = null;
+    setOlderError(false);
     setLoadingMoreCandles(false);
     setLoading(true);
     setApiError(null);
@@ -423,9 +427,9 @@ export function ChartWorkspacePage({
     }
   }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
 
-  const loadOlderCandles = useCallback(async () => {
+  const loadOlderCandles = useCallback(async (manual = false) => {
     const cursor = nextBeforeRef.current ?? rawCandlesRef.current[0]?.time ?? null;
-    if (loadingMoreRef.current || loading || cursor === null) return;
+    if (loadingMoreRef.current || loading || cursor === null || !hasMoreCandles || (!manual && blockedCursorRef.current === cursor)) return;
     const seq = requestSeqRef.current;
     loadingMoreRef.current = true;
     setLoadingMoreCandles(true);
@@ -449,15 +453,19 @@ export function ChartWorkspacePage({
       const canContinue = olderRes.hasMore || olderRes.backfillAvailable;
       nextBeforeRef.current = canContinue ? nextCursor : null;
       setHasMoreCandles(canContinue);
+      blockedCursorRef.current = canContinue && nextCursor === cursor ? cursor : null;
+      setOlderError(canContinue && nextCursor === cursor);
     } catch {
-      // keep existing candles intact if an older page fetch fails transiently
+      if (seq !== requestSeqRef.current) return;
+      blockedCursorRef.current = cursor;
+      setOlderError(true);
     } finally {
       if (seq === requestSeqRef.current) {
         loadingMoreRef.current = false;
         setLoadingMoreCandles(false);
       }
     }
-  }, [loading, pair, timeframe]);
+  }, [hasMoreCandles, loading, pair, timeframe]);
 
   useEffect(() => {
     loadData();
@@ -1480,8 +1488,8 @@ export function ChartWorkspacePage({
             {candles.length > 0 && (
               <button
                 type="button"
-                disabled={loadingMoreCandles}
-                onClick={() => void loadOlderCandles()}
+                disabled={loadingMoreCandles || !hasMoreCandles}
+                onClick={() => void loadOlderCandles(true)}
                 title="Tải thêm dữ liệu nến cũ hơn (hoặc kéo biểu đồ sang trái)"
                 className="inline-flex items-center gap-1 rounded border border-border-base bg-surface-2 px-2 py-0.5 font-sans text-[11px] font-semibold text-text-primary transition-colors hover:border-border-active hover:bg-surface-3 disabled:opacity-60"
               >
@@ -1490,7 +1498,7 @@ export function ChartWorkspacePage({
                 ) : (
                   <History size={11} aria-hidden="true" />
                 )}
-                <span>{loadingMoreCandles ? 'Đang tải…' : '← Tải thêm'}</span>
+                <span>{loadingMoreCandles ? 'Đang tải…' : !hasMoreCandles ? 'Không có thêm dữ liệu' : olderError ? 'Thử tải lại' : '← Tải thêm'}</span>
               </button>
             )}
           </div>

@@ -147,7 +147,8 @@ def test_mexc_candles_backfill_older_page_into_db(monkeypatch):
     class Fake:
         def server_time(self): return now
         def close(self): pass
-        def history(self, start, end, server_time):
+        def history(self, start, end, server_time, *, chart_suffix=False):
+            assert chart_suffix
             calls.append((start, end))
             return [Candle(t, 1, 2, 0.5, 1.5, 1) for t in range(start, end, 900)]
 
@@ -166,6 +167,46 @@ def test_mexc_candles_backfill_older_page_into_db(monkeypatch):
         assert len(calls) == 1  # enough stored history: no second MEXC call
 
 
+def test_mexc_chart_backfills_contiguous_suffix_without_claiming_end_of_history(monkeypatch):
+    import httpx
+    import backend.app.main as main
+    from backend.app.mexc import MexcFuturesAdapter, SOURCE
+    from backend.tests.test_mexc import response_data
+    from backend.app.market import Candle
+
+    start, end, step = 1763162100, 1768347000, 900
+    first = start + 2964 * step
+    bars = [Candle(t, 1, 2, 0.5, 1.5, 1) for t in range(first, end, step)]
+    counts = []
+
+    def handler(request):
+        response = response_data(request, bars)
+        counts.append(len(response.json()["data"]["time"]))
+        return response
+
+    class Fake(MexcFuturesAdapter):
+        def __init__(self):
+            super().__init__(httpx.Client(base_url="https://api.mexc.com", transport=httpx.MockTransport(handler)), sleep=lambda _: None)
+
+        def server_time(self):
+            return end
+
+    monkeypatch.setattr(main, "MexcFuturesAdapter", Fake)
+    monkeypatch.setattr(main, "BACKFILL_BARS", (end - start) // step)
+    with Session.begin() as session:
+        session.query(MarketCandle).delete()
+        session.add(MarketCandle(source=SOURCE, symbol=main.market_symbol(), timeframe="15m",
+                                 time=end, open=1, high=2, low=0.5, close=1.5, volume=1))
+    with TestClient(app) as client:
+        page = client.get(f"/api/workspaces/mexc_futures/candles?limit=5000&before={end}")
+        assert page.status_code == 200
+        data = page.json()
+        assert counts == [0, 1036, 1761]
+        assert [bar["time"] for bar in data["candles"]] == list(range(first, end, step))
+        assert data["has_more"] and data["backfill_available"]
+        assert data["next_before"] == first
+
+
 def test_mexc_candles_has_more_and_4h_backfills_m15(monkeypatch):
     import backend.app.main as main
     from backend.app.market import Candle
@@ -176,7 +217,8 @@ def test_mexc_candles_has_more_and_4h_backfills_m15(monkeypatch):
     class Fake:
         def server_time(self): return now
         def close(self): pass
-        def history(self, start, end, server_time):
+        def history(self, start, end, server_time, *, chart_suffix=False):
+            assert chart_suffix
             calls.append((start, end))
             return [Candle(t, 1, 2, 0.5, 1.5, 1) for t in range(start, end, 900)]
 
@@ -287,6 +329,18 @@ def test_exness_candles_backfill_older_page_on_scroll_when_data_enabled(monkeypa
         assert empty_page["has_more"] is True
         assert empty_page["backfill_available"] is True
         assert empty_page["next_before"] == oldest - 20 * step
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("temporary failure")
+
+        monkeypatch.setattr(exness_feed, "connect_exness", unavailable)
+        retry_page = client.get(
+            f"/api/workspaces/exness_forex/candles?timeframe=4h&price_type=bid&limit=2&symbol=GBPUSD&before={oldest - 20 * step}"
+        )
+        assert retry_page.status_code == 200
+        assert retry_page.json()["candles"] == []
+        assert retry_page.json()["has_more"] is True
+        assert retry_page.json()["next_before"] == oldest - 20 * step
 
 
 def test_mexc_quotes_stream_emits_live_quote_and_forming_candles():
