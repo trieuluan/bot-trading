@@ -1293,7 +1293,7 @@ export function ChartWorkspacePage({
             <div
               role="dialog"
               aria-label="Chi tiết các lệnh đang mở"
-              className="absolute right-0 top-[calc(100%+6px)] z-50 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border border-border-strong bg-surface-1 p-2.5 shadow-2xl"
+              className="absolute left-0 top-[calc(100%+6px)] z-50 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border border-border-strong bg-surface-1 p-2.5 shadow-2xl before:absolute before:inset-x-0 before:-top-2 before:h-2 before:content-[''] sm:left-auto sm:right-0"
             >
               <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5">
                 <span className="shrink-0 whitespace-nowrap font-sans text-xs font-bold text-text-primary">
