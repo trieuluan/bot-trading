@@ -12,10 +12,7 @@ type EnvKey = 'live' | 'demo' | 'paper' | 'shadow';
 
 const ENV_PRIORITY: EnvKey[] = ['live', 'demo', 'paper', 'shadow'];
 
-const ENV_META: Record<
-  EnvKey,
-  { label: string; dot: string; chipCls: string }
-> = {
+const ENV_META: Record<EnvKey, { label: string; dot: string; chipCls: string }> = {
   live: {
     label: 'LIVE',
     dot: '●',
@@ -63,7 +60,10 @@ interface EnvGroupSummary {
   orders: UnifiedOrderRow[];
 }
 
-function groupOrdersByEnv(orders: UnifiedOrderRow[], market: 'futures' | 'forex'): EnvGroupSummary[] {
+function groupOrdersByEnv(
+  orders: UnifiedOrderRow[],
+  market: 'futures' | 'forex',
+): EnvGroupSummary[] {
   const currency = market === 'futures' ? 'USDT' : 'USD';
   const groups: EnvGroupSummary[] = [];
   for (const env of ENV_PRIORITY) {
@@ -81,12 +81,9 @@ function groupOrdersByEnv(orders: UnifiedOrderRow[], market: 'futures' | 'forex'
             .map((o) => o.floating_pnl)
             .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const totalMoney =
-      env !== 'shadow' && moneyVals.length > 0
-        ? moneyVals.reduce((a, b) => a + b, 0)
-        : null;
+      env !== 'shadow' && moneyVals.length > 0 ? moneyVals.reduce((a, b) => a + b, 0) : null;
 
-    const positive =
-      totalMoney !== null ? totalMoney >= 0 : totalR !== null ? totalR >= 0 : true;
+    const positive = totalMoney !== null ? totalMoney >= 0 : totalR !== null ? totalR >= 0 : true;
     let pnlText: string | null = null;
     if (env === 'shadow') {
       pnlText = totalR !== null ? fmtSignedR(totalR) : null;
@@ -167,7 +164,9 @@ export function PairSwitcherPopover({
   }, [openOrders]);
 
   const counts = useMemo(() => {
-    const withOrders = pairs.filter((p) => (ordersBySymbol.get(p.pair.symbol)?.length ?? 0) > 0).length;
+    const withOrders = pairs.filter(
+      (p) => (ordersBySymbol.get(p.pair.symbol)?.length ?? 0) > 0,
+    ).length;
     const ready = pairs.filter((p) => p.evalState === 'ready').length;
     const futures = pairs.filter((p) => p.pair.market === 'futures').length;
     const forex = pairs.filter((p) => p.pair.market === 'forex').length;
@@ -270,7 +269,11 @@ export function PairSwitcherPopover({
           })}
         </div>
 
-        <div className="flex flex-col gap-1.5 overflow-y-auto p-2" role="listbox" aria-label="Danh sách 21 cặp">
+        <div
+          className="flex flex-col gap-1.5 overflow-y-auto p-2"
+          role="listbox"
+          aria-label="Danh sách 21 cặp"
+        >
           {filtered.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-text-muted">
               Không có cặp phù hợp bộ lọc hiện tại.
@@ -287,7 +290,10 @@ export function PairSwitcherPopover({
               const renderGroupChip = (g: EnvGroupSummary) => {
                 const meta = ENV_META[g.env];
                 return (
-                  <span key={g.env} className="inline-flex items-center gap-1.5">
+                  <span
+                    key={g.env}
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+                  >
                     <span
                       className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs font-semibold ${meta.chipCls}`}
                     >
@@ -309,6 +315,31 @@ export function PairSwitcherPopover({
                 );
               };
 
+              const togglePlus = () => {
+                setOpenPlusSymbol((cur) => (cur === item.pair.symbol ? null : item.pair.symbol));
+              };
+
+              const renderPlusChip = (hiddenCount: number) => (
+                <span
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePlus();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      togglePlus();
+                    }
+                  }}
+                  className="shrink-0 rounded border border-border-base bg-surface-1 px-1.5 py-0.5 font-mono text-xs font-semibold text-text-primary hover:border-border-active whitespace-nowrap"
+                >
+                  {plusOpen ? 'Thu gọn' : `+${hiddenCount}`}
+                </span>
+              );
+
               return (
                 <div
                   key={item.pair.symbol}
@@ -319,98 +350,87 @@ export function PairSwitcherPopover({
                   }`}
                 >
                   {/* Tier 1: Pair Row */}
-                  <div className="flex items-start justify-between gap-2 px-2.5 py-2">
-                    <div className="flex min-w-0 flex-1 items-start gap-1.5">
-                      {hasOrders ? (
-                        <button
-                          type="button"
-                          aria-label={isExpanded ? `Thu gọn lệnh ${item.pair.display}` : `Xem từng lệnh ${item.pair.display}`}
-                          aria-expanded={isExpanded}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setExpandedSymbols((prev) => ({
-                              ...prev,
-                              [item.pair.symbol]: !prev[item.pair.symbol],
-                            }));
-                          }}
-                          className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-text-muted hover:bg-surface-3 hover:text-text-primary"
-                        >
-                          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        </button>
-                      ) : (
-                        <span className="w-5 shrink-0" />
-                      )}
-
+                  <div className="flex items-start gap-1.5 px-2.5 py-2">
+                    {hasOrders ? (
                       <button
                         type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        onClick={() => {
-                          onSelectPair(item.pair);
-                          onClose();
+                        aria-label={
+                          isExpanded
+                            ? `Thu gọn lệnh ${item.pair.display}`
+                            : `Xem từng lệnh ${item.pair.display}`
+                        }
+                        aria-expanded={isExpanded}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExpandedSymbols((prev) => ({
+                            ...prev,
+                            [item.pair.symbol]: !prev[item.pair.symbol],
+                          }));
                         }}
-                        className="min-w-0 flex-1 text-left"
+                        className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-text-muted hover:bg-surface-3 hover:text-text-primary"
                       >
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono text-xs font-bold text-text-primary">
+                        {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      </button>
+                    ) : (
+                      <span className="w-5 shrink-0" />
+                    )}
+
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onClick={() => {
+                        onSelectPair(item.pair);
+                        onClose();
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      {/* Row 1: Fixed single line (Pair + Signal badge + Price) */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                          <span className="shrink-0 font-mono text-xs font-bold text-text-primary whitespace-nowrap">
                             {item.pair.display}
                           </span>
-                          {hasOrders ? (
-                            <>
-                              {/* Wide screens: show all env badges */}
-                              <span className="hidden sm:inline-flex flex-wrap items-center gap-2">
-                                {groups.map((g) => renderGroupChip(g))}
-                              </span>
-                              {/* Narrow screens: primary env + (+N) toggle */}
-                              <span className="inline-flex sm:hidden flex-wrap items-center gap-1.5">
-                                {renderGroupChip(groups[0])}
-                                {groups.length > 1 && (
-                                  <span
-                                    role="button"
-                                    tabIndex={0}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setOpenPlusSymbol((cur) =>
-                                        cur === item.pair.symbol ? null : item.pair.symbol,
-                                      );
-                                    }}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter' || e.key === ' ') {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        setOpenPlusSymbol((cur) =>
-                                          cur === item.pair.symbol ? null : item.pair.symbol,
-                                        );
-                                      }
-                                    }}
-                                    className="rounded border border-border-base bg-surface-1 px-1.5 py-0.5 font-mono text-xs font-semibold text-text-primary"
-                                  >
-                                    +{groups.length - 1}
-                                  </span>
-                                )}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <EnvironmentBadge env={item.pair.env} label={item.pair.envLabel} />
-                              <EvalStateBadge state={item.evalState} label={item.signalLabel} />
-                            </>
+                          {!hasOrders && (
+                            <EnvironmentBadge env={item.pair.env} label={item.pair.envLabel} />
                           )}
+                          <EvalStateBadge state={item.evalState} label={item.signalLabel} />
                         </div>
-                        {plusOpen && groups.length > 1 && (
-                          <div className="mt-1.5 flex flex-col gap-1 rounded border border-border-base bg-surface-1 p-2 sm:hidden">
-                            {groups.slice(1).map((g) => renderGroupChip(g))}
-                          </div>
-                        )}
-                        <p className="mt-1 truncate text-xs text-text-muted">
-                          {item.summaryText}
-                        </p>
-                      </button>
-                    </div>
+                        <span className="shrink-0 font-mono text-xs font-semibold text-text-primary tabular-nums whitespace-nowrap">
+                          {formatPairPrice(item.price, item.pair.decimals)}
+                        </span>
+                      </div>
 
-                    <div className="shrink-0 pt-0.5 text-right font-mono text-xs font-semibold text-text-primary tabular-nums">
-                      {formatPairPrice(item.price, item.pair.decimals)}
-                    </div>
+                      {/* Row 2: Active order env groups (only when pair has active orders) */}
+                      {hasOrders && (
+                        <>
+                          {/* Wide screens (>= sm): up to 2 env chips + (+N) overflow toggle */}
+                          <div className="mt-1 hidden flex-wrap items-center gap-x-2.5 gap-y-1 sm:flex">
+                            {groups.slice(0, 2).map((g) => renderGroupChip(g))}
+                            {groups.length > 2 && renderPlusChip(groups.length - 2)}
+                          </div>
+                          {plusOpen && groups.length > 2 && (
+                            <div className="mt-1 hidden flex-wrap items-center gap-x-2.5 gap-y-1 rounded border border-border-base bg-surface-1 px-2 py-1 sm:flex">
+                              {groups.slice(2).map((g) => renderGroupChip(g))}
+                            </div>
+                          )}
+
+                          {/* Narrow screens (< sm): primary env + (+N) overflow toggle */}
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:hidden">
+                            {renderGroupChip(groups[0])}
+                            {groups.length > 1 && renderPlusChip(groups.length - 1)}
+                          </div>
+                          {plusOpen && groups.length > 1 && (
+                            <div className="mt-1 flex flex-col gap-1 rounded border border-border-base bg-surface-1 p-2 sm:hidden">
+                              {groups.slice(1).map((g) => renderGroupChip(g))}
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {/* Row 3: Candle/evaluation summary */}
+                      <p className="mt-1 truncate text-xs text-text-muted">{item.summaryText}</p>
+                    </button>
                   </div>
 
                   {/* Tier 2: Expandable Per-Position Breakdown */}
@@ -420,17 +440,22 @@ export function PairSwitcherPopover({
                         const env = (ord.environment ?? 'paper').toLowerCase() as EnvKey;
                         const meta = ENV_META[env] ?? ENV_META.paper;
                         const isShadow = env === 'shadow';
-                        const rVal = typeof ord.floating_r === 'number' && Number.isFinite(ord.floating_r) ? ord.floating_r : null;
-                        const pnlVal = !isShadow && typeof ord.floating_pnl === 'number' && Number.isFinite(ord.floating_pnl) ? ord.floating_pnl : null;
+                        const rVal =
+                          typeof ord.floating_r === 'number' && Number.isFinite(ord.floating_r)
+                            ? ord.floating_r
+                            : null;
+                        const pnlVal =
+                          !isShadow &&
+                          typeof ord.floating_pnl === 'number' &&
+                          Number.isFinite(ord.floating_pnl)
+                            ? ord.floating_pnl
+                            : null;
                         const posTone =
-                          pnlVal !== null
-                            ? pnlVal >= 0
-                            : rVal !== null
-                              ? rVal >= 0
-                              : true;
+                          pnlVal !== null ? pnlVal >= 0 : rVal !== null ? rVal >= 0 : true;
                         const ccy = item.pair.market === 'futures' ? 'USDT' : 'USD';
                         const curPx =
-                          typeof ord.current_price === 'number' && Number.isFinite(ord.current_price)
+                          typeof ord.current_price === 'number' &&
+                          Number.isFinite(ord.current_price)
                             ? ord.current_price
                             : item.price;
 
@@ -446,7 +471,9 @@ export function PairSwitcherPopover({
                             className="flex flex-wrap items-center justify-between gap-2 rounded border border-border-subtle bg-surface-2/60 px-2.5 py-1.5 text-left transition-colors hover:border-border-active hover:bg-surface-3"
                           >
                             <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                              <span className={`rounded border px-1.5 py-0.5 font-mono text-xs font-semibold ${meta.chipCls}`}>
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-mono text-xs font-semibold ${meta.chipCls}`}
+                              >
                                 {meta.label}
                               </span>
                               <span className="font-semibold text-text-primary">
@@ -485,7 +512,8 @@ export function PairSwitcherPopover({
         </div>
 
         <div className="border-t border-border-subtle bg-surface-2 px-3 py-1.5 text-xs text-text-muted">
-          Tối đa 4 lệnh / cặp / tài khoản (1 lệnh mỗi chiến thuật) · Shadow chỉ tính R, không cộng vào tiền thật
+          Tối đa 4 lệnh / cặp / tài khoản (1 lệnh mỗi chiến thuật) · Shadow chỉ tính R, không cộng
+          vào tiền thật
         </div>
       </div>
     </div>
