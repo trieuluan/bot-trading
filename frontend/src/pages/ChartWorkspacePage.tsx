@@ -21,6 +21,7 @@ import {
   shortStrategyName,
   type PinnedExternalChip,
 } from '../components/chart/OrderQuickSwitcherBar';
+import { computeLiveOrderMetrics, fmtR } from '../components/chart/ChartPositionClusterTag';
 import {
   WorkspaceChartCanvas,
   type ChartOverlayToggles,
@@ -54,10 +55,7 @@ import {
   mapBrainOverviewResponse,
   mapSingleStrategyEvaluation,
 } from '../lib/brain-data';
-import {
-  formatFillReasonVi,
-  formatTpSourceVi,
-} from '../lib/brain-explain';
+import { formatFillReasonVi, formatTpSourceVi } from '../lib/brain-explain';
 import { normalizeOrderStatusGroup } from '../lib/f4-data';
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
@@ -127,9 +125,7 @@ export function ChartWorkspacePage({
   const [forcedState, setForcedState] = useState<DiagnosticUiState>(() => {
     const params = new URLSearchParams(window.location.search);
     const s = params.get('state') as DiagnosticUiState | null;
-    return s && ['loading', 'empty', 'error', 'unavailable', 'stale'].includes(s)
-      ? s
-      : 'normal';
+    return s && ['loading', 'empty', 'error', 'unavailable', 'stale'].includes(s) ? s : 'normal';
   });
 
   const [candles, setCandles] = useState<Candle[]>([]);
@@ -153,11 +149,7 @@ export function ChartWorkspacePage({
     : activeForexEnv === 'forex_live'
       ? 'forex_live'
       : 'forex_demo';
-  const portfolioQueryEnv = isFutures
-    ? 'paper'
-    : walletEnvKey === 'forex_live'
-      ? 'live'
-      : 'demo';
+  const portfolioQueryEnv = isFutures ? 'paper' : walletEnvKey === 'forex_live' ? 'live' : 'demo';
 
   const rawCandlesRef = useRef<Candle[]>([]);
   const nextBeforeRef = useRef<number | null>(null);
@@ -173,9 +165,7 @@ export function ChartWorkspacePage({
   });
 
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
-  const [countdown, setCountdown] = useState(() =>
-    computeNextCandleClose(timeframe, 0),
-  );
+  const [countdown, setCountdown] = useState(() => computeNextCandleClose(timeframe, 0));
   const [livePairs, setLivePairs] = useState<PairBrainOverview[] | null>(null);
   const [liveTick, setLiveTick] = useState<LiveChartTick | null>(null);
   const [liveBar, setLiveBar] = useState<LiveFormingCandle | null>(null);
@@ -215,11 +205,7 @@ export function ChartWorkspacePage({
       setSelectedStrategyId(inspectedFocus.strategyId);
       return;
     }
-    if (
-      focusedOrder &&
-      focusedOrder.symbol === pair.symbol &&
-      focusedOrder.strategy
-    ) {
+    if (focusedOrder && focusedOrder.symbol === pair.symbol && focusedOrder.strategy) {
       const baseStrat = focusedOrder.strategy.split(' ')[0];
       if (STRATEGY_ID_SET.has(baseStrat)) {
         setSelectedStrategyId(baseStrat as StrategyId);
@@ -315,9 +301,7 @@ export function ChartWorkspacePage({
       setCandles([]);
       setIsStale(false);
       setFetchedAccount(null);
-      setApiError(
-        err instanceof Error ? err.message : 'Không tải được dữ liệu nến C7.',
-      );
+      setApiError(err instanceof Error ? err.message : 'Không tải được dữ liệu nến C7.');
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);
@@ -342,9 +326,7 @@ export function ChartWorkspacePage({
         setCandles(timeframe === 'D1' ? aggregateH4ToD1(mergedRaw) : mergedRaw);
       }
       const nextCursor =
-        olderRes.nextBefore !== null && olderRes.nextBefore < cursor
-          ? olderRes.nextBefore
-          : null;
+        olderRes.nextBefore !== null && olderRes.nextBefore < cursor ? olderRes.nextBefore : null;
       const canContinue = grew && olderRes.hasMore && nextCursor !== null;
       nextBeforeRef.current = canContinue ? nextCursor : null;
       setHasMoreCandles(canContinue);
@@ -452,8 +434,7 @@ export function ChartWorkspacePage({
         ? (baseStrat as StrategyId)
         : overview.primaryStrategyId;
       const isClosed =
-        order.closed_at !== null ||
-        normalizeOrderStatusGroup(order.status, order) === 'closed';
+        order.closed_at !== null || normalizeOrderStatusGroup(order.status, order) === 'closed';
       const fallbackEval = buildFallbackOrderEvaluation(
         pair,
         order,
@@ -461,14 +442,10 @@ export function ChartWorkspacePage({
       );
       const timeTxt = formatShortUtcTime(order.opened_at);
       const envTag =
-        order.environment === 'shadow'
-          ? 'Shadow'
-          : (order.environment ?? 'ORDER').toUpperCase();
+        order.environment === 'shadow' ? 'Shadow' : (order.environment ?? 'ORDER').toUpperCase();
       const label = `${isClosed ? 'Lệnh đã đóng' : envTag} #${order.ticket ?? order.id.slice(0, 6)} (${timeTxt})`;
 
-      const cacheKey = order.trace_id
-        ? `tid:${order.trace_id}`
-        : `oid:${order.id}`;
+      const cacheKey = order.trace_id ? `tid:${order.trace_id}` : `oid:${order.id}`;
       const cached = traceDetailCacheRef.current.get(cacheKey);
       if (cached) {
         const mapped =
@@ -652,14 +629,7 @@ export function ChartWorkspacePage({
         );
       }
     },
-    [
-      inspectOrder,
-      onClearFocusedOrder,
-      overview.evaluations,
-      pair,
-      pairOrders,
-      selectedStrategyId,
-    ],
+    [inspectOrder, onClearFocusedOrder, overview.evaluations, pair, pairOrders, selectedStrategyId],
   );
 
   const resetInspection = useCallback(() => {
@@ -683,8 +653,7 @@ export function ChartWorkspacePage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedOrder, pair.symbol]);
 
-  const activeEvaluation =
-    inspectedFocus?.resolvedEval ?? overview.evaluations[selectedStrategyId];
+  const activeEvaluation = inspectedFocus?.resolvedEval ?? overview.evaluations[selectedStrategyId];
 
   const activeSelectionKey = inspectedFocus?.selectionKey ?? null;
 
@@ -695,10 +664,8 @@ export function ChartWorkspacePage({
       const inActiveStrip = pairActiveOrders.some((a) => a.id === o.id);
       if (inActiveStrip) return null; // Active orders appear directly in Row 1 or overflow
       const { value } = resolveOrderLiveR(o);
-      const rTxt =
-        value !== null ? ` (${value > 0 ? '+' : ''}${value.toFixed(2)}R)` : '';
-      const isClosed =
-        pairClosedOrders.some((c) => c.id === o.id) || inspectedFocus.isClosed;
+      const rTxt = value !== null ? ` (${value > 0 ? '+' : ''}${value.toFixed(2)}R)` : '';
+      const isClosed = pairClosedOrders.some((c) => c.id === o.id) || inspectedFocus.isClosed;
       const prefix = isClosed
         ? 'Đã đóng'
         : o.environment === 'shadow'
@@ -707,8 +674,7 @@ export function ChartWorkspacePage({
       return {
         key: o.id,
         label: `${prefix} #${o.ticket ?? o.id.slice(0, 6)} · ${shortStrategyName(o.strategy)}${rTxt}`,
-        tone:
-          value === null ? 'info' : value >= 0 ? 'ok' : 'err',
+        tone: value === null ? 'info' : value >= 0 ? 'ok' : 'err',
       };
     }
     return {
@@ -720,7 +686,9 @@ export function ChartWorkspacePage({
 
   const activeTraceHighlight = useMemo(() => {
     if (inspectedFocus?.traceId) return inspectedFocus.traceId;
-    return activeEvaluation.traces?.[0]?.trace_id ?? activeEvaluation.traces?.[0]?.evaluation_id ?? null;
+    return (
+      activeEvaluation.traces?.[0]?.trace_id ?? activeEvaluation.traces?.[0]?.evaluation_id ?? null
+    );
   }, [activeEvaluation.traces, inspectedFocus?.traceId]);
 
   const ghostLines = useMemo<GhostOrderLine[]>(() => {
@@ -777,11 +745,7 @@ export function ChartWorkspacePage({
     return 'normal';
   }, [forcedState, loading, apiError, candles.length, isStale]);
   const shellCap = accountCapitals?.[walletEnvKey];
-  const expectedApiEnv = isFutures
-    ? 'paper'
-    : walletEnvKey === 'forex_live'
-      ? 'live'
-      : 'demo';
+  const expectedApiEnv = isFutures ? 'paper' : walletEnvKey === 'forex_live' ? 'live' : 'demo';
   const matchedFetchedAccount =
     fetchedAccount && fetchedAccount.environment === expectedApiEnv ? fetchedAccount : null;
   const activeCurrency =
@@ -823,23 +787,53 @@ export function ChartWorkspacePage({
       ? (activeUnrealizedPnl / activeBalance) * 100
       : null;
 
+  const pairPnlSummary = useMemo(() => {
+    const metrics = pairActiveOrders.map((o) => computeLiveOrderMetrics(o, pair, activeTick));
+    const realOrders = metrics.filter((m) => !m.isShadow);
+    const shadowOrders = metrics.filter((m) => m.isShadow);
+
+    const realMoneyValues = realOrders
+      .map((m) => m.pnlMoney)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const realPnlMoney =
+      realMoneyValues.length > 0 ? realMoneyValues.reduce((acc, v) => acc + v, 0) : null;
+
+    const realRValues = realOrders
+      .map((m) => m.pnlR)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const realPnlR = realRValues.length > 0 ? realRValues.reduce((acc, v) => acc + v, 0) : null;
+
+    const shadowRValues = shadowOrders
+      .map((m) => m.pnlR)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const shadowPnlR =
+      shadowRValues.length > 0 ? shadowRValues.reduce((acc, v) => acc + v, 0) : null;
+
+    return {
+      realCount: realOrders.length,
+      shadowCount: shadowOrders.length,
+      realPnlMoney,
+      realPnlR,
+      shadowPnlR,
+      primaryOrder: realOrders[0]?.order ?? shadowOrders[0]?.order ?? null,
+    };
+  }, [activeTick, pair, pairActiveOrders]);
+
   const activePositionOverlay = useMemo<ChartPositionOverlay | null>(() => {
     const inspectedOrder =
       inspectedFocus?.kind === 'order' && inspectedFocus.order ? inspectedFocus.order : null;
     const isInspectedClosed = Boolean(
       inspectedFocus?.isClosed ||
-        (inspectedOrder &&
-          (inspectedOrder.closed_at !== null ||
-            normalizeOrderStatusGroup(inspectedOrder.status, inspectedOrder) === 'closed')),
+      (inspectedOrder &&
+        (inspectedOrder.closed_at !== null ||
+          normalizeOrderStatusGroup(inspectedOrder.status, inspectedOrder) === 'closed')),
     );
     if (inspectedOrder && isInspectedClosed) return null;
 
     const matchedOpen =
       inspectedOrder ??
       pairActiveOrders.find(
-        (o) =>
-          (o.strategy ?? '').split(' ')[0] === selectedStrategyId &&
-          !inspectedFocus,
+        (o) => (o.strategy ?? '').split(' ')[0] === selectedStrategyId && !inspectedFocus,
       ) ??
       (!inspectedFocus && pairActiveOrders.length > 0 ? pairActiveOrders[0] : null);
 
@@ -878,7 +872,9 @@ export function ChartWorkspacePage({
     }
 
     const riskAmount =
-      !isShadow && typeof matchedOpen.risk_amount === 'number' && Number.isFinite(matchedOpen.risk_amount)
+      !isShadow &&
+      typeof matchedOpen.risk_amount === 'number' &&
+      Number.isFinite(matchedOpen.risk_amount)
         ? matchedOpen.risk_amount
         : !isShadow && activeRiskBudget !== null
           ? activeRiskBudget
@@ -913,20 +909,43 @@ export function ChartWorkspacePage({
     selectedStrategyId,
   ]);
 
+  const pairPnlText =
+    pairPnlSummary.realCount > 0
+      ? [
+          pairPnlSummary.realPnlMoney !== null
+            ? formatAccountMoney(pairPnlSummary.realPnlMoney, activeCurrency, { signed: true })
+            : null,
+          pairPnlSummary.realPnlR !== null ? `(${fmtR(pairPnlSummary.realPnlR)})` : null,
+        ]
+          .filter(Boolean)
+          .join(' ') || `${pairPnlSummary.realCount} lệnh mở`
+      : pairPnlSummary.shadowCount > 0
+        ? `Shadow ${pairPnlSummary.shadowPnlR !== null ? fmtR(pairPnlSummary.shadowPnlR) : `${pairPnlSummary.shadowCount} lệnh`}`
+        : null;
+
+  const pairPnlIsPositive =
+    pairPnlSummary.realCount > 0
+      ? pairPnlSummary.realPnlMoney !== null
+        ? pairPnlSummary.realPnlMoney >= 0
+        : pairPnlSummary.realPnlR !== null
+          ? pairPnlSummary.realPnlR >= 0
+          : true
+      : pairPnlSummary.shadowPnlR !== null
+        ? pairPnlSummary.shadowPnlR >= 0
+        : true;
+
   return (
-    <div className="flex flex-col gap-3.5">
-      {/* Top Workspace Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-col gap-3">
+      {/* Top Workspace Control Bar — Row 1: Pair & Timeframe Actions (always compact single line on desktop) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setSwitcherOpen(true)}
             aria-label="Mở bộ chọn 21 cặp"
-            className="inline-flex min-h-[40px] flex-wrap items-center gap-2 rounded-lg border border-border-base bg-surface-1 px-3 py-1.5 text-left transition-colors hover:border-border-active hover:bg-surface-2"
+            className="inline-flex min-h-[38px] flex-wrap items-center gap-2 rounded-lg border border-border-base bg-surface-1 px-3 py-1.5 text-left transition-colors hover:border-border-active hover:bg-surface-2"
           >
-            <span className="font-display text-sm font-bold text-text-primary">
-              {pair.display}
-            </span>
+            <span className="font-display text-sm font-bold text-text-primary">{pair.display}</span>
             <span className="font-mono text-xs font-semibold text-text-primary tabular-nums">
               {formatPairPrice(displayPrice, pair.decimals)}
             </span>
@@ -934,101 +953,39 @@ export function ChartWorkspacePage({
               env={overview.pair.envLabel === 'LIVE' ? 'live' : pair.env}
               label={overview.pair.envLabel}
             />
-            <EvalStateBadge
-              state={overview.evalState}
-              label={overview.signalLabel}
-            />
+            <EvalStateBadge state={overview.evalState} label={overview.signalLabel} />
             <span className="hidden rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-text-muted sm:inline">
               ⌘K
             </span>
             <ChevronDown size={14} className="text-text-muted" aria-hidden="true" />
           </button>
 
-          <div
-            title={`Ví áp dụng: ${walletTag} · Equity ${formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}`}
-            className="inline-flex min-h-[36px] flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border-base bg-surface-1 px-2.5 py-1 font-mono text-xs tabular-nums"
-          >
-            <span className="font-sans text-xs font-semibold text-text-muted">
-              Vốn {walletTag}:
-            </span>
-            <strong className="font-semibold text-text-primary">
-              {formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}
-            </strong>
-            {activeUnrealizedPnl !== null && (
-              <>
-                <span className="text-text-muted">·</span>
-                <span className="text-xs text-text-secondary">
-                  PnL{' '}
-                  <strong
-                    className={`font-semibold ${
-                      activeUnrealizedPnl > 0
-                        ? 'text-bull'
-                        : activeUnrealizedPnl < 0
-                          ? 'text-[var(--bear-text)]'
-                          : 'text-text-primary'
-                    }`}
-                  >
-                    {formatAccountMoney(activeUnrealizedPnl, activeCurrency, { signed: true })}
-                    {activeUnrealizedPct !== null
-                      ? ` (${activeUnrealizedPct > 0 ? '+' : ''}${activeUnrealizedPct.toFixed(2)}%)`
-                      : ''}
-                  </strong>
-                </span>
-              </>
-            )}
-            {activeBalance !== null && (
-              <span className="hidden items-center gap-1.5 text-xs text-text-secondary md:inline-flex">
-                <span className="text-text-muted">·</span>
-                <span>
-                  Số dư{' '}
-                  <strong className="font-semibold text-text-primary">
-                    {formatAccountMoney(activeBalance, activeCurrency)}
-                  </strong>
-                </span>
+          {pairPnlText && (
+            <button
+              type="button"
+              onClick={() => {
+                if (pairPnlSummary.primaryOrder) {
+                  void inspectOrder(pairPnlSummary.primaryOrder, true);
+                }
+              }}
+              title={`Tổng PnL tạm tính của riêng ${pair.display} (${pairPnlSummary.realCount} lệnh thật, ${pairPnlSummary.shadowCount} shadow) — khác với PnL toàn ví ở dải Vốn bên dưới`}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs tabular-nums transition-colors ${
+                pairPnlSummary.realCount === 0
+                  ? 'border-dashed border-border-base bg-surface-1 text-text-secondary hover:border-border-active hover:bg-surface-2'
+                  : pairPnlIsPositive
+                    ? 'border-bull-border bg-bull-bg/60 text-bull hover:bg-bull-bg'
+                    : 'border-bear-border bg-bear-bg/60 text-[var(--bear-text)] hover:bg-bear-bg'
+              }`}
+            >
+              <span className="font-sans text-xs font-semibold text-text-secondary">
+                Lệnh {pair.display}:
               </span>
-            )}
-            {activeUsedMargin !== null && (
-              <span className="hidden items-center gap-1.5 text-xs text-text-secondary xl:inline-flex">
-                <span className="text-text-muted">·</span>
-                <span>
-                  Ký quỹ{' '}
-                  <strong className="font-semibold text-text-primary">
-                    {formatAccountMoney(activeUsedMargin, activeCurrency)}
-                  </strong>
-                </span>
-              </span>
-            )}
-            {activeFreeMargin !== null && (
-              <span className="hidden items-center gap-1.5 text-xs text-text-secondary xl:inline-flex">
-                <span className="text-text-muted">·</span>
-                <span>
-                  Khả dụng{' '}
-                  <strong className="font-semibold text-text-primary">
-                    {formatAccountMoney(activeFreeMargin, activeCurrency)}
-                  </strong>
-                </span>
-              </span>
-            )}
-            {activeRiskBudget !== null && (
-              <span className="hidden items-center gap-1.5 text-xs text-text-secondary sm:inline-flex">
-                <span className="text-text-muted">·</span>
-                <span>
-                  {activeRiskPct.toFixed(1)}% Risk:{' '}
-                  <strong className="font-semibold text-text-primary">
-                    {formatAccountMoney(activeRiskBudget, activeCurrency)}
-                  </strong>
-                </span>
-              </span>
-            )}
-            {activeOpenCount !== null && (
-              <span className="hidden rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-xs text-text-secondary sm:inline">
-                {activeOpenCount} lệnh mở
-              </span>
-            )}
-          </div>
+              <strong className="font-bold">{pairPnlText}</strong>
+            </button>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           {/* M15 / H1 / H4 / D1 Timeframe Switcher */}
           <div
             role="group"
@@ -1042,7 +999,7 @@ export function ChartWorkspacePage({
                   key={tf}
                   type="button"
                   onClick={() => setTimeframe(tf)}
-                  className={`min-h-[32px] rounded-md px-3 font-mono text-xs font-bold transition-colors ${
+                  className={`min-h-[32px] rounded-md px-2.5 font-mono text-xs font-bold transition-colors ${
                     active
                       ? 'bg-surface-3 text-text-primary'
                       : 'text-text-muted hover:text-text-primary'
@@ -1080,6 +1037,119 @@ export function ChartWorkspacePage({
         </div>
       </div>
 
+      {/* Top Workspace Bar — Row 2: Dedicated Full-Width Capital Strip & Per-Pair PnL Contrast */}
+      <div
+        title={`Ví áp dụng: ${walletTag} · Equity ${formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}`}
+        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-lg border border-border-base bg-surface-1 px-3 py-1.5 font-mono text-xs tabular-nums"
+      >
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="font-sans text-xs font-semibold text-text-muted">
+              Vốn {walletTag}:
+            </span>
+            <strong className="font-semibold text-text-primary">
+              {formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}
+            </strong>
+          </span>
+
+          {activeUnrealizedPnl !== null && (
+            <>
+              <span className="text-text-muted">·</span>
+              <span className="text-xs text-text-secondary">
+                PnL toàn ví{' '}
+                <strong
+                  className={`font-semibold ${
+                    activeUnrealizedPnl > 0
+                      ? 'text-bull'
+                      : activeUnrealizedPnl < 0
+                        ? 'text-[var(--bear-text)]'
+                        : 'text-text-primary'
+                  }`}
+                >
+                  {formatAccountMoney(activeUnrealizedPnl, activeCurrency, { signed: true })}
+                  {activeUnrealizedPct !== null
+                    ? ` (${activeUnrealizedPct > 0 ? '+' : ''}${activeUnrealizedPct.toFixed(2)}%)`
+                    : ''}
+                </strong>
+              </span>
+            </>
+          )}
+
+          {activeBalance !== null && (
+            <span className="hidden items-center gap-1.5 text-xs text-text-secondary sm:inline-flex">
+              <span className="text-text-muted">·</span>
+              <span>
+                Số dư{' '}
+                <strong className="font-semibold text-text-primary">
+                  {formatAccountMoney(activeBalance, activeCurrency)}
+                </strong>
+              </span>
+            </span>
+          )}
+
+          {activeUsedMargin !== null && (
+            <span className="hidden items-center gap-1.5 text-xs text-text-secondary lg:inline-flex">
+              <span className="text-text-muted">·</span>
+              <span>
+                Ký quỹ{' '}
+                <strong className="font-semibold text-text-primary">
+                  {formatAccountMoney(activeUsedMargin, activeCurrency)}
+                </strong>
+              </span>
+            </span>
+          )}
+
+          {activeFreeMargin !== null && (
+            <span className="hidden items-center gap-1.5 text-xs text-text-secondary lg:inline-flex">
+              <span className="text-text-muted">·</span>
+              <span>
+                Khả dụng{' '}
+                <strong className="font-semibold text-text-primary">
+                  {formatAccountMoney(activeFreeMargin, activeCurrency)}
+                </strong>
+              </span>
+            </span>
+          )}
+
+          {activeRiskBudget !== null && (
+            <span className="hidden items-center gap-1.5 text-xs text-text-secondary md:inline-flex">
+              <span className="text-text-muted">·</span>
+              <span>
+                {activeRiskPct.toFixed(1)}% Risk:{' '}
+                <strong className="font-semibold text-text-primary">
+                  {formatAccountMoney(activeRiskBudget, activeCurrency)}
+                </strong>
+              </span>
+            </span>
+          )}
+
+          {activeOpenCount !== null && (
+            <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-xs text-text-secondary">
+              {activeOpenCount} lệnh mở
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5 border-border-subtle pl-0 sm:border-l sm:pl-3">
+          <span className="font-sans text-xs text-text-muted">Riêng {pair.display}:</span>
+          {pairPnlText ? (
+            <strong
+              className={`font-semibold ${
+                pairPnlSummary.realCount === 0
+                  ? 'text-text-secondary'
+                  : pairPnlIsPositive
+                    ? 'text-bull'
+                    : 'text-[var(--bear-text)]'
+              }`}
+            >
+              {pairPnlText}
+            </strong>
+          ) : (
+            <span className="font-sans text-xs text-text-muted">Chưa có lệnh mở</span>
+          )}
+        </div>
+      </div>
+
       {/* Main Chart Card */}
       <section
         aria-label={`Biểu đồ ${pair.display} ${timeframe}`}
@@ -1114,20 +1184,27 @@ export function ChartWorkspacePage({
             {activeOhlc ? (
               <>
                 <span className="text-text-muted">
-                  O <strong className="text-text-primary">{formatPairPrice(activeOhlc.open, pair.decimals)}</strong>
+                  O{' '}
+                  <strong className="text-text-primary">
+                    {formatPairPrice(activeOhlc.open, pair.decimals)}
+                  </strong>
                 </span>
                 <span className="text-text-muted">
-                  H <strong className="text-text-primary">{formatPairPrice(activeOhlc.high, pair.decimals)}</strong>
+                  H{' '}
+                  <strong className="text-text-primary">
+                    {formatPairPrice(activeOhlc.high, pair.decimals)}
+                  </strong>
                 </span>
                 <span className="text-text-muted">
-                  L <strong className="text-text-primary">{formatPairPrice(activeOhlc.low, pair.decimals)}</strong>
+                  L{' '}
+                  <strong className="text-text-primary">
+                    {formatPairPrice(activeOhlc.low, pair.decimals)}
+                  </strong>
                 </span>
                 <span className="text-text-muted">
                   C{' '}
                   <strong
-                    className={
-                      (changePct ?? 0) >= 0 ? 'text-bull' : 'text-[var(--bear-text)]'
-                    }
+                    className={(changePct ?? 0) >= 0 ? 'text-bull' : 'text-[var(--bear-text)]'}
                   >
                     {formatPairPrice(displayPrice ?? activeOhlc.close, pair.decimals)}
                     {changePct !== null &&
@@ -1139,10 +1216,7 @@ export function ChartWorkspacePage({
               <span className="text-text-muted">Chưa có dữ liệu OHLC</span>
             )}
             <span className="text-text-muted">
-              Spread{' '}
-              {liveSpread !== null
-                ? liveSpread.toFixed(pair.decimals)
-                : '—'}
+              Spread {liveSpread !== null ? liveSpread.toFixed(pair.decimals) : '—'}
               {pair.market === 'futures' && liveFunding !== null
                 ? ` · +${(liveFunding * 100).toFixed(4)}%`
                 : ''}
@@ -1186,9 +1260,7 @@ export function ChartWorkspacePage({
                   key={chip.key}
                   type="button"
                   aria-pressed={active}
-                  onClick={() =>
-                    setOverlays((prev) => ({ ...prev, [chip.key]: !prev[chip.key] }))
-                  }
+                  onClick={() => setOverlays((prev) => ({ ...prev, [chip.key]: !prev[chip.key] }))}
                   className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                     active
                       ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] text-[var(--env-demo-fg)]'
@@ -1208,7 +1280,8 @@ export function ChartWorkspacePage({
             <div className="flex items-center gap-2">
               <WifiOff size={15} className="shrink-0" aria-hidden="true" />
               <span>
-                <strong>Dữ liệu nến {timeframe} đang stale:</strong> Tạm dừng phát tín hiệu mới cho đến khi nhận nến đóng hợp lệ.
+                <strong>Dữ liệu nến {timeframe} đang stale:</strong> Tạm dừng phát tín hiệu mới cho
+                đến khi nhận nến đóng hợp lệ.
               </span>
             </div>
             <button
@@ -1251,7 +1324,8 @@ export function ChartWorkspacePage({
                 Không tải được dữ liệu nến từ API C7
               </h3>
               <p className="text-xs text-text-secondary">
-                {apiError ?? 'Lỗi kết nối máy chủ. Hệ thống fail-closed, không tự giả lập kết quả thành công.'}
+                {apiError ??
+                  'Lỗi kết nối máy chủ. Hệ thống fail-closed, không tự giả lập kết quả thành công.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1273,7 +1347,8 @@ export function ChartWorkspacePage({
                 Trạng thái UNAVAILABLE · Thiếu capability bắt buộc
               </h3>
               <p className="text-xs text-text-muted">
-                Thiếu chuỗi nến {timeframe} hoặc capability as-of (funding/swap). Không phát tín hiệu mới.
+                Thiếu chuỗi nến {timeframe} hoặc capability as-of (funding/swap). Không phát tín
+                hiệu mới.
               </p>
             </div>
           </div>
@@ -1285,7 +1360,8 @@ export function ChartWorkspacePage({
                 Chưa có nến {timeframe} cho {pair.display}
               </h3>
               <p className="text-xs text-text-muted">
-                Kho dữ liệu chưa có nến đóng cho cặp này. Chuyển sang cặp khác hoặc bật chế độ dữ liệu minh họa để xem cấu trúc.
+                Kho dữ liệu chưa có nến đóng cho cặp này. Chuyển sang cặp khác hoặc bật chế độ dữ
+                liệu minh họa để xem cấu trúc.
               </p>
             </div>
           </div>
@@ -1337,9 +1413,7 @@ export function ChartWorkspacePage({
               onSelectOrder={(order) => void inspectOrder(order, true)}
               onClearPinned={resetInspection}
               onOpenAllPairOrders={
-                onNavigateOrdersForSymbol
-                  ? () => onNavigateOrdersForSymbol(pair.symbol)
-                  : undefined
+                onNavigateOrdersForSymbol ? () => onNavigateOrdersForSymbol(pair.symbol) : undefined
               }
             />
             {activeEvaluation.execution && (
@@ -1359,7 +1433,9 @@ export function ChartWorkspacePage({
                   <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
                     {formatPairPrice(activeEvaluation.stop, pair.decimals)}{' '}
                     <span className="text-[11px] text-text-muted">
-                      {activeEvaluation.execution.trail_activated ? '(Đã dời Swing H4)' : '(Gốc 2 ATR)'}
+                      {activeEvaluation.execution.trail_activated
+                        ? '(Đã dời Swing H4)'
+                        : '(Gốc 2 ATR)'}
                     </span>
                   </div>
                 </div>

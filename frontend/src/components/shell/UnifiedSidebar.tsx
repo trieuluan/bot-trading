@@ -25,10 +25,7 @@ import {
   type RuntimeDisplayState,
   type RuntimeEnvId,
 } from '../../lib/c7-api';
-import {
-  SHELL_NAV_ENTRIES,
-  type ShellPageId,
-} from '../../lib/shell-config';
+import { SHELL_NAV_ENTRIES, type ShellPageId } from '../../lib/shell-config';
 
 const NAV_ICONS: Record<ShellPageId, typeof LayoutDashboard> = {
   overview: LayoutDashboard,
@@ -88,23 +85,44 @@ export function UnifiedSidebar({
   const demoCap = accountCapitals?.forex_demo;
   const liveCap = accountCapitals?.forex_live;
 
+  const formatCompactDelta = (val: number, ccy: string): string => {
+    const sign = val > 0 ? '+' : val < 0 ? '-' : '';
+    const abs = Math.abs(val).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return ccy.toUpperCase() === 'USD' ? `${sign}$${abs}` : `${sign}${abs}`;
+  };
+
   const formatPnlSubline = (
     cap: typeof paperCap,
     ccy: string,
-  ): { text: string; toneClass: string; details: string | null } => {
-    const pnl = typeof cap?.unrealized_pnl === 'number' && Number.isFinite(cap.unrealized_pnl) ? cap.unrealized_pnl : null;
-    const base = typeof cap?.balance === 'number' && cap.balance > 0 ? cap.balance : typeof cap?.equity === 'number' && cap.equity > 0 ? cap.equity : null;
+  ): { text: string; fullTitle: string; toneClass: string; details: string | null } => {
+    const pnl =
+      typeof cap?.unrealized_pnl === 'number' && Number.isFinite(cap.unrealized_pnl)
+        ? cap.unrealized_pnl
+        : null;
+    const base =
+      typeof cap?.balance === 'number' && cap.balance > 0
+        ? cap.balance
+        : typeof cap?.equity === 'number' && cap.equity > 0
+          ? cap.equity
+          : null;
     const pct = pnl !== null && base !== null ? (pnl / base) * 100 : null;
     const openCnt = cap?.open_positions ?? 0;
 
-    let text = `PnL ${formatAccountMoney(0, ccy)} · 0 lệnh`;
+    let text = `${ccy.toUpperCase() === 'USD' ? '$0.00' : '0.00'} · 0 lệnh`;
+    let fullTitle = `PnL toàn ví: ${formatAccountMoney(0, ccy)} · 0 lệnh mở`;
     let toneClass = 'text-text-muted';
     if (pnl !== null && (openCnt > 0 || Math.abs(pnl) >= 0.005)) {
-      const pctTxt = pct !== null ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)` : '';
-      text = `PnL ${formatAccountMoney(pnl, ccy, { signed: true })}${pctTxt}`;
+      const compactPct = pct !== null ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : '';
+      const fullPct = pct !== null ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)` : '';
+      text = `${formatCompactDelta(pnl, ccy)}${compactPct}`;
+      fullTitle = `PnL toàn ví: ${formatAccountMoney(pnl, ccy, { signed: true })}${fullPct}`;
       toneClass = pnl >= 0 ? 'text-bull' : 'text-[var(--bear-text)]';
     } else if (openCnt > 0) {
-      text = `${openCnt} lệnh đang mở`;
+      text = `${openCnt} lệnh mở`;
+      fullTitle = `${openCnt} lệnh đang mở`;
       toneClass = 'text-text-secondary';
     }
 
@@ -115,7 +133,7 @@ export function UnifiedSidebar({
       cap && (cap.balance !== null || cap.used_margin !== null || cap.free_margin !== null)
         ? `Số dư ${balTxt} · Ký quỹ ${marginTxt} · Khả dụng ${freeTxt}`
         : null;
-    return { text, toneClass, details };
+    return { text, fullTitle, toneClass, details };
   };
 
   const paperSub = formatPnlSubline(paperCap, paperCap?.currency ?? 'USDT');
@@ -252,50 +270,48 @@ export function UnifiedSidebar({
           {/* Environment Summary Footer — Live reflects real /api/controls state & capital */}
           <div className="border-t border-border-subtle pt-3 md:hidden lg:block lg:in-[[data-sidebar=collapsed]]:hidden">
             <div className="flex flex-col gap-1.5">
-              {(
-                [
-                  {
-                    id: 'futures_paper' as RuntimeEnvId,
-                    name: 'Futures Paper',
-                    state: paperState,
-                    label: paperLabel,
-                    equityText: paperEquityText,
-                    sub: paperSub,
-                    activeHighlight: false,
-                    liveBorder: false,
-                    title: 'Bấm để Bật / Dừng Futures Paper',
-                    dot: '● ',
-                  },
-                  {
-                    id: 'forex_demo' as RuntimeEnvId,
-                    name: 'Forex Demo',
-                    state: demoState,
-                    label: demoLabel,
-                    equityText: demoEquityText,
-                    sub: demoSub,
-                    activeHighlight: activeForexEnv === 'forex_demo',
-                    liveBorder: false,
-                    title: demoAccountTag
-                      ? `Forex Demo (#${demoAccountTag}) · Bấm để Bật / Dừng (tự động tắt Live)`
-                      : 'Bấm để Bật / Dừng Forex Demo (tự động tắt Live)',
-                    dot: demoState === 'running' ? '● ' : '○ ',
-                  },
-                  {
-                    id: 'forex_live' as RuntimeEnvId,
-                    name: 'Forex Live',
-                    state: liveState,
-                    label: liveLabel,
-                    equityText: liveEquityText,
-                    sub: liveSub,
-                    activeHighlight: activeForexEnv === 'forex_live',
-                    liveBorder: true,
-                    title: liveAccountTag
-                      ? `Forex Live (#${liveAccountTag}) · Bấm để Bật / Dừng (tự động tắt Demo)`
-                      : 'Bấm để Bật / Dừng Forex Live (tự động tắt Demo)',
-                    dot: '● ',
-                  },
-                ]
-              ).map((item) => {
+              {[
+                {
+                  id: 'futures_paper' as RuntimeEnvId,
+                  name: 'Futures Paper',
+                  state: paperState,
+                  label: paperLabel,
+                  equityText: paperEquityText,
+                  sub: paperSub,
+                  activeHighlight: false,
+                  liveBorder: false,
+                  title: 'Bấm để Bật / Dừng Futures Paper',
+                  dot: '● ',
+                },
+                {
+                  id: 'forex_demo' as RuntimeEnvId,
+                  name: 'Forex Demo',
+                  state: demoState,
+                  label: demoLabel,
+                  equityText: demoEquityText,
+                  sub: demoSub,
+                  activeHighlight: activeForexEnv === 'forex_demo',
+                  liveBorder: false,
+                  title: demoAccountTag
+                    ? `Forex Demo (#${demoAccountTag}) · Bấm để Bật / Dừng (tự động tắt Live)`
+                    : 'Bấm để Bật / Dừng Forex Demo (tự động tắt Live)',
+                  dot: demoState === 'running' ? '● ' : '○ ',
+                },
+                {
+                  id: 'forex_live' as RuntimeEnvId,
+                  name: 'Forex Live',
+                  state: liveState,
+                  label: liveLabel,
+                  equityText: liveEquityText,
+                  sub: liveSub,
+                  activeHighlight: activeForexEnv === 'forex_live',
+                  liveBorder: true,
+                  title: liveAccountTag
+                    ? `Forex Live (#${liveAccountTag}) · Bấm để Bật / Dừng (tự động tắt Demo)`
+                    : 'Bấm để Bật / Dừng Forex Live (tự động tắt Demo)',
+                  dot: '● ',
+                },
+              ].map((item) => {
                 const isDetailsOpen = expandedWallet === item.id;
                 const statusColor =
                   item.id === 'forex_live'
@@ -332,23 +348,27 @@ export function UnifiedSidebar({
                           onNavigate('risk');
                         }
                       }}
-                      title={item.title}
-                      className="flex w-full items-start justify-between gap-2 text-left text-xs"
+                      title={`${item.title} · ${item.sub.fullTitle}`}
+                      className="flex w-full flex-col gap-0.5 text-left text-xs"
                     >
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-text-primary">{item.name}</div>
-                        <div className={`truncate text-xs ${statusColor}`}>
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="whitespace-nowrap font-medium text-text-primary">
+                          {item.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-xs font-semibold text-text-primary tabular-nums">
+                          {item.equityText}
+                        </span>
+                      </div>
+                      <div className="flex w-full items-center justify-between gap-1.5">
+                        <span className={`truncate text-xs ${statusColor}`}>
                           {item.dot}
                           {item.label}
-                        </div>
-                      </div>
-                      <div className="shrink-0 text-right">
-                        <div className="font-mono text-xs font-semibold text-text-primary tabular-nums">
-                          {item.equityText}
-                        </div>
-                        <div className={`font-mono text-xs tabular-nums ${item.sub.toneClass}`}>
+                        </span>
+                        <span
+                          className={`shrink-0 font-mono text-xs tabular-nums ${item.sub.toneClass}`}
+                        >
                           {item.sub.text}
-                        </div>
+                        </span>
                       </div>
                     </button>
 
