@@ -17,6 +17,7 @@ import {
 import { useState } from 'react';
 import { EvalStateBadge } from '../chart/EvalStateBadge';
 import { InfoTooltip } from './InfoTooltip';
+import { SetupQualityChip } from './SetupQualityChip';
 import {
   STRATEGIES,
   STRATEGY_ORDER,
@@ -541,26 +542,25 @@ export function EmbeddedBotBrain({
               </div>
 
               {/* Brain Sensors & Physical Guard Nấc 1 + Baseline 2R comparison */}
-              {sensorChips.length > 0 && (
-                <div className="rounded-lg border border-border-base bg-surface-2/50 p-2.5">
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
-                    <span className="font-semibold text-text-primary">Cảm biến thị trường lúc đóng nến</span>
-                    <span className="text-text-muted">Rê/chạm để xem ngưỡng</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
-                    {sensorChips.map((chip) => (
-                      <InfoTooltip key={chip.id} spec={chip.tooltip}>
-                        <button
-                          type="button"
-                          className={`cursor-help rounded border px-2 py-0.5 text-xs font-medium text-text-primary transition-colors hover:border-border-active ${stepToneClasses(chip.tone)}`}
-                        >
-                          {chip.label}
-                        </button>
-                      </InfoTooltip>
-                    ))}
-                  </div>
+              <div className="rounded-lg border border-border-base bg-surface-2/50 p-2.5">
+                <div className="mb-1.5 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-text-primary">Cảm biến thị trường lúc đóng nến</span>
+                  <span className="text-text-muted">Rê/chạm để xem ngưỡng</span>
                 </div>
-              )}
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
+                  <SetupQualityChip features={evaluation.features} />
+                  {sensorChips.map((chip) => (
+                    <InfoTooltip key={chip.id} spec={chip.tooltip}>
+                      <button
+                        type="button"
+                        className={`cursor-help rounded border px-2 py-0.5 text-xs font-medium text-text-primary transition-colors hover:border-border-active ${stepToneClasses(chip.tone)}`}
+                      >
+                        {chip.label}
+                      </button>
+                    </InfoTooltip>
+                  ))}
+                </div>
+              </div>
 
               {/* LLM & ML "Sắp có" placeholders */}
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">

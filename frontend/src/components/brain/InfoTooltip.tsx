@@ -2,12 +2,22 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { TooltipSpec } from '../../lib/brain-explain';
 
 interface InfoTooltipProps {
-  spec: TooltipSpec | null | undefined;
+  spec?: TooltipSpec | null;
+  customContent?: ReactNode;
+  popoverWidth?: number;
+  popoverEstHeight?: number;
   children: ReactNode;
   className?: string;
 }
 
-export function InfoTooltip({ spec, children, className = '' }: InfoTooltipProps) {
+export function InfoTooltip({
+  spec,
+  customContent,
+  popoverWidth = 320,
+  popoverEstHeight = 148,
+  children,
+  className = '',
+}: InfoTooltipProps) {
   const triggerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -22,14 +32,13 @@ export function InfoTooltip({ spec, children, className = '' }: InfoTooltipProps
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const popWidth = 320;
-    const popEstHeight = 148;
+    const popWidth = Math.min(popoverWidth, window.innerWidth - 24);
     const left = Math.max(12, Math.min(window.innerWidth - popWidth - 12, rect.left));
     const spaceBelow = window.innerHeight - rect.bottom;
-    const placeAbove = spaceBelow < popEstHeight && rect.top > popEstHeight;
+    const placeAbove = spaceBelow < popoverEstHeight && rect.top > popoverEstHeight;
     const top = placeAbove ? Math.max(12, rect.top - 8) : Math.min(window.innerHeight - 12, rect.bottom + 8);
     setCoords({ top, left, placeAbove });
-  }, []);
+  }, [popoverWidth, popoverEstHeight]);
 
   useEffect(() => {
     if (!open) return;
@@ -64,7 +73,7 @@ export function InfoTooltip({ spec, children, className = '' }: InfoTooltipProps
     };
   }, [open, updatePosition]);
 
-  if (!spec) {
+  if (!spec && !customContent) {
     return <div className={className}>{children}</div>;
   }
 
@@ -106,20 +115,27 @@ export function InfoTooltip({ spec, children, className = '' }: InfoTooltipProps
           style={{
             top: coords.top,
             left: coords.left,
+            width: popoverWidth,
             transform: coords.placeAbove ? 'translateY(-100%)' : 'none',
           }}
-          className="pointer-events-none fixed z-50 w-[320px] max-w-[calc(100vw-24px)] rounded-xl border border-border-active bg-surface-1 p-3 text-left text-xs shadow-[0_12px_28px_rgba(0,0,0,0.42)]"
+          className="pointer-events-none fixed z-50 max-w-[calc(100vw-24px)] rounded-xl border border-border-active bg-surface-1 p-3 text-left text-xs shadow-[0_12px_28px_rgba(0,0,0,0.42)]"
         >
-          <div className="font-semibold text-text-primary">{spec.title}</div>
-          <p className="mt-1 leading-relaxed text-text-secondary">{spec.description}</p>
-          {spec.benchmark && (
-            <div className="mt-2 border-t border-border-subtle pt-1.5 font-mono text-xs text-text-primary">
-              {spec.benchmark}
-            </div>
-          )}
-          {spec.rawCode && (
-            <div className="mt-1 font-mono text-xs text-text-muted">Mã: {spec.rawCode}</div>
-          )}
+          {customContent ? (
+            customContent
+          ) : spec ? (
+            <>
+              <div className="font-semibold text-text-primary">{spec.title}</div>
+              <p className="mt-1 leading-relaxed text-text-secondary">{spec.description}</p>
+              {spec.benchmark && (
+                <div className="mt-2 border-t border-border-subtle pt-1.5 font-mono text-xs text-text-primary">
+                  {spec.benchmark}
+                </div>
+              )}
+              {spec.rawCode && (
+                <div className="mt-1 font-mono text-xs text-text-muted">Mã: {spec.rawCode}</div>
+              )}
+            </>
+          ) : null}
         </div>
       )}
     </div>

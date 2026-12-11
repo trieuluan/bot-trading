@@ -14,6 +14,7 @@ import {
   strategyVersionLabel,
   mapBrainOverviewResponse,
 } from '../lib/brain-data';
+import { extractSetupQuality } from '../lib/setup-quality';
 import { UNIFIED_PAIRS, type EnvFilter, type UnifiedPair } from '../lib/shell-config';
 import type { PairBrainOverview } from '../types/brain';
 
@@ -293,6 +294,7 @@ export function BotBrainPage({
               <th className="px-3 py-2.5">Môi trường</th>
               <th className="px-3 py-2.5">Trạng thái evaluate()</th>
               <th className="px-3 py-2.5">Chiến thuật chính (H4/D1)</th>
+              <th className="px-3 py-2.5">Chất lượng Q (Quan sát)</th>
               <th className="px-3 py-2.5">Kết quả Checklist / Risk Gate</th>
               <th className="px-4 py-2.5 text-right">Chuẩn bị vào</th>
             </tr>
@@ -300,13 +302,19 @@ export function BotBrainPage({
           <tbody className="divide-y divide-border-subtle">
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-xs text-text-muted">
+                <td colSpan={7} className="px-4 py-8 text-center text-xs text-text-muted">
                   Không có cặp nào khớp bộ lọc hiện tại.
                 </td>
               </tr>
             ) : (
               filtered.map((item) => {
-                const verLabel = strategyVersionLabel(item.evaluations[item.primaryStrategyId]);
+                const primaryEval = item.evaluations[item.primaryStrategyId];
+                const verLabel = strategyVersionLabel(primaryEval);
+                const qSummary = extractSetupQuality(primaryEval?.features);
+                const showQualityPill =
+                  item.evalState !== 'no_signal' &&
+                  item.evalState !== 'unavailable' &&
+                  qSummary.q !== null;
                 return (
                   <tr
                     key={item.pair.symbol}
@@ -338,6 +346,17 @@ export function BotBrainPage({
                     <td className="px-3 py-3 font-mono text-[11px] text-text-secondary">
                       {item.primaryStrategyId} {verLabel}
                     </td>
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      {showQualityPill && qSummary.q !== null ? (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${qSummary.style.badgeClass}`}
+                        >
+                          {qSummary.q.toFixed(2)} · {qSummary.style.compactGradeLabel}
+                        </span>
+                      ) : (
+                        <span className="font-mono text-xs text-text-muted">—</span>
+                      )}
+                    </td>
                     <td className="max-w-md px-3 py-3 text-xs leading-relaxed text-text-secondary">
                       {item.summaryText}
                     </td>
@@ -360,7 +379,13 @@ export function BotBrainPage({
           </div>
         ) : (
           filtered.map((item) => {
-            const verLabel = strategyVersionLabel(item.evaluations[item.primaryStrategyId]);
+            const primaryEval = item.evaluations[item.primaryStrategyId];
+            const verLabel = strategyVersionLabel(primaryEval);
+            const qSummary = extractSetupQuality(primaryEval?.features);
+            const showQualityPill =
+              item.evalState !== 'no_signal' &&
+              item.evalState !== 'unavailable' &&
+              qSummary.q !== null;
             return (
               <button
                 key={item.pair.symbol}
@@ -378,13 +403,22 @@ export function BotBrainPage({
                   />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <EvalStateBadge state={item.evalState} label={item.signalLabel} />
-                  {item.executionBadge ? (
-                    <span className="rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--env-demo-fg)]">
-                      {item.executionBadge}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <EvalStateBadge state={item.evalState} label={item.signalLabel} />
+                    {item.executionBadge && (
+                      <span className="rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--env-demo-fg)]">
+                        {item.executionBadge}
+                      </span>
+                    )}
+                  </div>
+                  {showQualityPill && qSummary.q !== null ? (
+                    <span
+                      className={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${qSummary.style.badgeClass}`}
+                    >
+                      Q: {qSummary.q.toFixed(2)} · {qSummary.style.compactGradeLabel}
                     </span>
                   ) : (
-                    <EvalStateBadge state={item.evalState} />
+                    <span className="font-mono text-[11px] text-text-muted">Q: —</span>
                   )}
                 </div>
                 <div className="font-mono text-[11px] text-text-muted">

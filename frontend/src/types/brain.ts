@@ -19,6 +19,10 @@ export interface BrainSensorSnapshot {
   utc_session?: string | null;
   btc_correlation?: number | null;
   macro_safe?: number | null;
+  candle_quality?: number | null;
+  structure_quality?: number | null;
+  confluence_quality?: number | null;
+  setup_quality_q?: number | null;
 }
 
 export type BrainTimeframe = 'H4' | 'D1';

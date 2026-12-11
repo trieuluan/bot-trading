@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { Drawer } from '../Drawer';
 import { EnvironmentBadge } from '../shell/EnvironmentBadge';
-import { fetchUnifiedOrderCandles, formatAccountMoney } from '../../lib/c7-api';
+import { fetchBrainTraceDetail, fetchUnifiedOrderCandles, formatAccountMoney } from '../../lib/c7-api';
+import { extractSetupQuality } from '../../lib/setup-quality';
 import {
   formatOrderTimestamp,
   formatPriceValue,
@@ -21,7 +22,7 @@ import {
   isReadOnlyLiveOrder,
   normalizeOrderStatusGroup,
 } from '../../lib/f4-data';
-import type { UnifiedOrderRow } from '../../types/brain';
+import type { Baseline2ROutcome, BrainSensorSnapshot, UnifiedOrderRow } from '../../types/brain';
 import type { Candle } from '../../types/trading';
 
 interface OrderReplayDrawerProps {
@@ -279,6 +280,9 @@ export function OrderReplayDrawer({
   const [sourceLabel, setSourceLabel] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(!demoMode);
   const [error, setError] = useState<string | null>(null);
+  const [traceFeatures, setTraceFeatures] = useState<BrainSensorSnapshot | null>(null);
+  const [baseline2r, setBaseline2r] = useState<Baseline2ROutcome | null>(null);
+  const [traceLoading, setTraceLoading] = useState<boolean>(false);
 
   useEffect(() => {
     if (demoMode) {
@@ -290,12 +294,45 @@ export function OrderReplayDrawer({
       );
       setLoading(false);
       setError(null);
+      setTraceFeatures(null);
+      setBaseline2r(null);
+      setTraceLoading(false);
       return;
     }
 
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setTraceLoading(true);
+    fetchBrainTraceDetail({
+      traceId: order.trace_id,
+      orderId: order.id,
+      symbol: order.symbol ?? undefined,
+      strategy: order.strategy,
+      asOf: order.opened_at,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setTraceFeatures(
+            (res.found && res.evaluation?.features
+              ? res.evaluation.features
+              : null) as BrainSensorSnapshot | null,
+          );
+          setBaseline2r(
+            res.found && res.evaluation?.baseline_2r_outcome
+              ? res.evaluation.baseline_2r_outcome
+              : null,
+          );
+          setTraceLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTraceFeatures(null);
+          setBaseline2r(null);
+          setTraceLoading(false);
+        }
+      });
     fetchUnifiedOrderCandles(order.id)
       .then((res) => {
         if (!cancelled) {
@@ -365,6 +402,7 @@ export function OrderReplayDrawer({
 
   const pnlPositive = typeof order.net_pnl === 'number' && order.net_pnl > 0;
   const pnlNegative = typeof order.net_pnl === 'number' && order.net_pnl < 0;
+  const qSummary = extractSetupQuality(traceFeatures);
 
   return (
     <Drawer
@@ -439,8 +477,8 @@ export function OrderReplayDrawer({
           </div>
         )}
 
-        {/* 3 KPI Strip */}
-        <div className="grid grid-cols-3 gap-2.5">
+        {/* 4 KPI Strip */}
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div className="rounded-lg border border-border-base bg-surface-2 p-3">
             <div className="text-[11px] text-text-muted">Net PnL</div>
             <div
@@ -480,6 +518,39 @@ export function OrderReplayDrawer({
           </div>
 
           <div className="rounded-lg border border-border-base bg-surface-2 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-text-muted">
+              <span className="whitespace-nowrap">Chất lượng Q</span>
+              <span className="shrink-0 whitespace-nowrap rounded bg-surface-3 px-1.5 py-0.5 text-[10px] font-semibold text-text-secondary">
+                Quan sát
+              </span>
+            </div>
+            <div
+              className={`mt-1 font-mono text-base font-bold tabular-nums ${
+                traceLoading ? 'text-text-muted' : qSummary.style.textClass
+              }`}
+            >
+              {traceLoading
+                ? '…'
+                : qSummary.q !== null
+                  ? qSummary.q.toFixed(2)
+                  : '—'}
+            </div>
+            <div className="mt-0.5 text-[11px] text-text-muted">
+              {traceLoading
+                ? 'Đang tải…'
+                : qSummary.q !== null
+                  ? `${qSummary.style.gradeLabel}${
+                      qSummary.penalty
+                        ? qSummary.penalty.isHalved
+                          ? ' (÷2 Phí/1R)'
+                          : ' (Giảm Phí/1R)'
+                        : ''
+                    }`
+                  : 'Lệnh cũ (chưa có Q)'}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-border-base bg-surface-2 p-3">
             <div className="text-[11px] text-text-muted">Trạng thái</div>
             <div className="mt-1.5 inline-flex items-center gap-1 rounded border border-border-base bg-surface-1 px-2 py-0.5 text-[11px] font-semibold text-text-primary">
               {isShadow && order.closed_at === null ? (
@@ -509,6 +580,66 @@ export function OrderReplayDrawer({
                 </>
               )}
             </div>
+          </div>
+        </div>
+
+        {/* Baseline 2R & 4-pillar summary */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-base bg-surface-2 px-3 py-2 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="text-text-muted">Đối chứng Baseline 2R:</span>
+            {baseline2r ? (
+              <span
+                className={`font-mono font-bold tabular-nums ${
+                  baseline2r.r_multiple > 0
+                    ? 'text-[var(--bull-text)]'
+                    : baseline2r.r_multiple < 0
+                      ? 'text-[var(--bear-text)]'
+                      : 'text-text-primary'
+                }`}
+              >
+                {baseline2r.r_multiple > 0 ? '+' : ''}
+                {baseline2r.r_multiple.toFixed(2)}R
+              </span>
+            ) : (
+              <span className="font-mono text-text-muted">—</span>
+            )}
+          </div>
+          <div className="font-mono text-[11px] text-text-secondary tabular-nums">
+            {qSummary.q !== null ? (
+              qSummary.penalty ? (
+                <span className="text-[var(--warn-text)]">
+                  4 trụ cột: Gốc{' '}
+                  {qSummary.penalty.prePenaltyQ !== null
+                    ? qSummary.penalty.prePenaltyQ.toFixed(2)
+                    : '—'}{' '}
+                  → {qSummary.penalty.isHalved ? '÷2' : `×${qSummary.penalty.factor.toFixed(2)}`}{' '}
+                  do Phí/1R {qSummary.penalty.costToRiskPct.toFixed(1)}% &gt; 8%
+                </span>
+              ) : (
+                <span>
+                  4 trụ cột: Pha{' '}
+                  {qSummary.pillars[0].score !== null
+                    ? qSummary.pillars[0].score.toFixed(2)
+                    : '—'}{' '}
+                  · Cấu trúc{' '}
+                  {qSummary.pillars[1].score !== null
+                    ? qSummary.pillars[1].score.toFixed(2)
+                    : '—'}{' '}
+                  · Nến{' '}
+                  {qSummary.pillars[2].score !== null
+                    ? qSummary.pillars[2].score.toFixed(2)
+                    : '—'}{' '}
+                  · Hợp lưu{' '}
+                  {qSummary.pillars[3].score !== null
+                    ? qSummary.pillars[3].score.toFixed(2)
+                    : '—'}
+                </span>
+              )
+            ) : (
+              <span className="text-text-muted">
+                Chưa có dữ liệu 4 trụ cột cho lệnh cũ
+              </span>
+            )}
           </div>
         </div>
 
