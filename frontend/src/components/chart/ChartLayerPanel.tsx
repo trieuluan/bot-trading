@@ -150,6 +150,7 @@ interface StrategyPresetDropdownProps {
   onSelectPreset: (strategyId: StrategyId) => void;
   onClearPreset?: () => void;
   compact?: boolean;
+  align?: 'left' | 'right';
 }
 
 export function StrategyPresetDropdown({
@@ -158,6 +159,7 @@ export function StrategyPresetDropdown({
   onSelectPreset,
   onClearPreset,
   compact = false,
+  align = 'right',
 }: StrategyPresetDropdownProps) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -211,7 +213,9 @@ export function StrategyPresetDropdown({
         <div
           role="menu"
           aria-label="Strategy Layer Presets"
-          className="absolute right-0 top-[calc(100%+6px)] z-50 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-1)] p-2.5 shadow-2xl"
+          className={`absolute ${
+            align === 'left' ? 'left-0' : 'right-0'
+          } top-[calc(100%+6px)] z-50 flex w-[300px] max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-1)] p-2.5 shadow-2xl`}
         >
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
             <div>
@@ -341,9 +345,9 @@ export function ChartLayerPanel({
     <div
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      className={`absolute right-[76px] top-2.5 z-30 rounded-lg border bg-[var(--bg-surface-1)]/95 backdrop-blur-sm transition-[width,border-color,box-shadow] duration-150 ${
+      className={`absolute right-[84px] top-2.5 z-30 rounded-lg border bg-[var(--bg-surface-1)]/95 backdrop-blur-sm transition-[width,border-color,box-shadow] duration-150 ${
         isExpanded
-          ? 'w-[284px] border-[var(--border-strong)] shadow-2xl'
+          ? 'w-[308px] border-[var(--border-strong)] shadow-2xl'
           : 'w-auto border-[var(--border-base)] shadow-lg'
       }`}
       aria-label="Bảng điều khiển lớp biểu đồ"
@@ -393,11 +397,11 @@ export function ChartLayerPanel({
         <div className="flex flex-col gap-1.5 p-2.5">
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
-              <Layers size={13} className="text-[var(--info)]" aria-hidden="true" />
+            <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs font-bold text-[var(--text-primary)]">
+              <Layers size={13} className="shrink-0 text-[var(--info)]" aria-hidden="true" />
               <span>Chart Layers</span>
               <span
-                className={`rounded-full border px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
+                className={`shrink-0 rounded-full border px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
                   activeCount > 0
                     ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
                     : 'border-[var(--border-base)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
@@ -406,27 +410,27 @@ export function ChartLayerPanel({
                 {activeCount}/9
               </span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => setPinned((p) => !p)}
                 aria-pressed={pinned}
-                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
                   pinned
                     ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
                     : 'border-[var(--border-base)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Pin size={10} aria-hidden="true" />
+                <Pin size={10} className="shrink-0" aria-hidden="true" />
                 <span>{pinned ? 'Đã ghim' : 'Ghim'}</span>
               </button>
               <button
                 type="button"
                 onClick={onReset}
                 title="Tắt toàn bộ 9 lớp"
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-base)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-3)] hover:text-[var(--text-primary)]"
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-base)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-3)] hover:text-[var(--text-primary)]"
               >
-                <RotateCcw size={10} aria-hidden="true" />
+                <RotateCcw size={10} className="shrink-0" aria-hidden="true" />
                 <span>Đặt lại</span>
               </button>
             </div>
@@ -453,7 +457,7 @@ export function ChartLayerPanel({
           )}
 
           {/* 4 Layer Groups */}
-          <div className="flex max-h-[340px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+          <div className="flex max-h-[260px] flex-col gap-1.5 overflow-y-auto pr-0.5">
             {CHART_LAYER_GROUPS.map((group) => {
               const groupActiveCount = group.layers.filter((l) => layers[l.key]).length;
               const allOn = groupActiveCount === group.layers.length;

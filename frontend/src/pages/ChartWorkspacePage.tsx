@@ -1,10 +1,12 @@
 import {
   AlertTriangle,
   ChevronDown,
+  ClipboardList,
   History,
   Inbox,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   WifiOff,
@@ -31,7 +33,6 @@ import {
   CHART_LAYER_GROUPS,
   DEFAULT_CHART_LAYERS,
   INSPECT_AUTO_LAYERS,
-  StrategyPresetDropdown,
   buildPresetLayers,
   type ChartLayerGroupId,
   type ChartLayerKey,
@@ -193,6 +194,25 @@ export function ChartWorkspacePage({
   const inspectSeqRef = useRef(0);
   const pendingJumpOrderRef = useRef<UnifiedOrderRow | null>(null);
   const traceDetailCacheRef = useRef<Map<string, BrainTraceDetailResponse>>(new Map());
+  const [openOrdersPopoverOpen, setOpenOrdersPopoverOpen] = useState(false);
+  const openOrdersWrapRef = useRef<HTMLDivElement>(null);
+  const [moreOverlaysOpen, setMoreOverlaysOpen] = useState(false);
+  const moreOverlaysWrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openOrdersPopoverOpen && !moreOverlaysOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (openOrdersWrapRef.current && !openOrdersWrapRef.current.contains(target)) {
+        setOpenOrdersPopoverOpen(false);
+      }
+      if (moreOverlaysWrapRef.current && !moreOverlaysWrapRef.current.contains(target)) {
+        setMoreOverlaysOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [moreOverlaysOpen, openOrdersPopoverOpen]);
 
   const overview: PairBrainOverview = useMemo(() => {
     const found = livePairs?.find((item) => item.pair.symbol === pair.symbol);
@@ -1129,13 +1149,13 @@ export function ChartWorkspacePage({
         </div>
       </div>
 
-      {/* Top Workspace Bar — Row 2: Dedicated Full-Width Capital Strip & Per-Pair PnL Contrast */}
+      {/* Top Workspace Bar — Row 2: Dedicated Full-Width Capital Strip & Compact Open Orders Chip */}
       <div
         title={`Ví áp dụng: ${walletTag} · Equity ${formatAccountMoney(activeEquity, activeCurrency, { fallback: 'Chưa đồng bộ' })}`}
-        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-lg border border-border-base bg-surface-1 px-3 py-1.5 font-mono text-xs tabular-nums"
+        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-lg border border-border-base bg-surface-1 px-3 py-1.5 font-mono text-xs tabular-nums xl:flex-nowrap"
       >
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <span className="inline-flex items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 xl:flex-nowrap">
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
             <span className="font-sans text-xs font-semibold text-text-muted">
               Vốn {walletTag}:
             </span>
@@ -1147,7 +1167,7 @@ export function ChartWorkspacePage({
           {activeUnrealizedPnl !== null && (
             <>
               <span className="text-text-muted">·</span>
-              <span className="text-xs text-text-secondary">
+              <span className="shrink-0 whitespace-nowrap text-xs text-text-secondary">
                 PnL toàn ví{' '}
                 <strong
                   className={`font-semibold ${
@@ -1168,7 +1188,7 @@ export function ChartWorkspacePage({
           )}
 
           {activeBalance !== null && (
-            <span className="hidden items-center gap-1.5 text-xs text-text-secondary sm:inline-flex">
+            <span className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-text-secondary sm:inline-flex">
               <span className="text-text-muted">·</span>
               <span>
                 Số dư{' '}
@@ -1180,7 +1200,7 @@ export function ChartWorkspacePage({
           )}
 
           {activeUsedMargin !== null && (
-            <span className="hidden items-center gap-1.5 text-xs text-text-secondary lg:inline-flex">
+            <span className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-text-secondary lg:inline-flex">
               <span className="text-text-muted">·</span>
               <span>
                 Ký quỹ{' '}
@@ -1192,7 +1212,7 @@ export function ChartWorkspacePage({
           )}
 
           {activeFreeMargin !== null && (
-            <span className="hidden items-center gap-1.5 text-xs text-text-secondary lg:inline-flex">
+            <span className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-text-secondary lg:inline-flex">
               <span className="text-text-muted">·</span>
               <span>
                 Khả dụng{' '}
@@ -1204,7 +1224,7 @@ export function ChartWorkspacePage({
           )}
 
           {activeRiskBudget !== null && (
-            <span className="hidden items-center gap-1.5 text-xs text-text-secondary md:inline-flex">
+            <span className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-text-secondary md:inline-flex">
               <span className="text-text-muted">·</span>
               <span>
                 {activeRiskPct.toFixed(1)}% Risk:{' '}
@@ -1214,30 +1234,136 @@ export function ChartWorkspacePage({
               </span>
             </span>
           )}
-
-          {activeOpenCount !== null && (
-            <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-xs text-text-secondary">
-              {activeOpenCount} lệnh mở
-            </span>
-          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 border-border-subtle pl-0 sm:border-l sm:pl-3">
-          <span className="font-sans text-xs text-text-muted">Riêng {pair.display}:</span>
-          {pairPnlText ? (
-            <strong
-              className={`font-semibold ${
-                pairPnlSummary.realCount === 0
-                  ? 'text-text-secondary'
-                  : pairPnlIsPositive
-                    ? 'text-bull'
-                    : 'text-[var(--bear-text)]'
-              }`}
+        <div
+          ref={openOrdersWrapRef}
+          onMouseEnter={() => setOpenOrdersPopoverOpen(true)}
+          onMouseLeave={() => setOpenOrdersPopoverOpen(false)}
+          className="relative shrink-0"
+        >
+          <button
+            type="button"
+            aria-expanded={openOrdersPopoverOpen}
+            aria-haspopup="dialog"
+            onClick={() => setOpenOrdersPopoverOpen(true)}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-border-base bg-surface-2 px-2 py-0.5 text-xs transition-colors hover:border-border-active hover:bg-surface-3"
+          >
+            <ClipboardList size={12} className="shrink-0 text-text-muted" aria-hidden="true" />
+            <span className="font-semibold text-text-primary">
+              {activeOpenCount ?? allOpenOrders.length} lệnh
+            </span>
+            {pairPnlText && (
+              <>
+                <span className="text-text-muted">·</span>
+                <strong
+                  className={`font-semibold ${
+                    pairPnlSummary.realCount === 0
+                      ? 'text-text-secondary'
+                      : pairPnlIsPositive
+                        ? 'text-bull'
+                        : 'text-[var(--bear-text)]'
+                  }`}
+                >
+                  {pairPnlText}
+                </strong>
+              </>
+            )}
+          </button>
+
+          {openOrdersPopoverOpen && (
+            <div
+              role="dialog"
+              aria-label="Chi tiết các lệnh đang mở"
+              className="absolute right-0 top-[calc(100%+6px)] z-50 flex w-[340px] max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border border-border-strong bg-surface-1 p-2.5 shadow-2xl"
             >
-              {pairPnlText}
-            </strong>
-          ) : (
-            <span className="font-sans text-xs text-text-muted">Chưa có lệnh mở</span>
+              <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5">
+                <span className="font-sans text-xs font-bold text-text-primary">
+                  Lệnh đang mở ({allOpenOrders.length > 0 ? allOpenOrders.length : (activeOpenCount ?? 0)})
+                </span>
+                <span className="text-[11px] text-text-muted">
+                  Riêng {pair.display}:{' '}
+                  <strong
+                    className={
+                      pairPnlText
+                        ? pairPnlIsPositive
+                          ? 'text-bull'
+                          : 'text-[var(--bear-text)]'
+                        : 'text-text-secondary'
+                    }
+                  >
+                    {pairPnlText ?? 'Chưa có lệnh'}
+                  </strong>
+                </span>
+              </div>
+
+              {allOpenOrders.length > 0 ? (
+                <div className="flex max-h-[220px] flex-col gap-1 overflow-y-auto">
+                  {allOpenOrders.map((order) => {
+                    const isCurrentPair = order.symbol === pair.symbol;
+                    const liveMetrics = isCurrentPair
+                      ? computeLiveOrderMetrics(order, pair, activeTick)
+                      : null;
+                    const liveR = liveMetrics?.pnlR ?? resolveOrderLiveR(order).value;
+                    const liveMoney =
+                      liveMetrics?.pnlMoney ??
+                      (typeof order.floating_pnl === 'number' && Number.isFinite(order.floating_pnl)
+                        ? order.floating_pnl
+                        : null);
+                    const isPositive =
+                      liveMoney !== null ? liveMoney >= 0 : liveR !== null ? liveR >= 0 : true;
+                    const rowCurrency =
+                      liveMetrics?.currency ??
+                      ((order.symbol ?? '').includes('USDT') ? 'USDT' : 'USD');
+
+                    return (
+                      <div
+                        key={order.id}
+                        className={`flex items-center justify-between gap-2 rounded border px-2 py-1 text-[11px] ${
+                          isCurrentPair
+                            ? 'border-[var(--info-border)] bg-[var(--info-bg)]/40'
+                            : 'border-border-subtle bg-surface-2/60'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="font-semibold text-text-primary">{order.symbol}</span>
+                          <span
+                            className={`rounded px-1 py-0 text-[9.5px] font-bold uppercase ${
+                              order.side === 'long'
+                                ? 'bg-bull-bg text-bull'
+                                : 'bg-bear-bg text-[var(--bear-text)]'
+                            }`}
+                          >
+                            {order.side}
+                          </span>
+                          <span className="truncate font-sans text-[10.5px] text-text-muted">
+                            {shortStrategyName(order.strategy)}
+                          </span>
+                        </div>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            isPositive ? 'text-bull' : 'text-[var(--bear-text)]'
+                          }`}
+                        >
+                          {liveMoney !== null
+                            ? formatAccountMoney(liveMoney, rowCurrency, { signed: true })
+                            : ''}
+                          {liveR !== null
+                            ? `${liveMoney !== null ? ' ' : ''}(${fmtR(liveR)})`
+                            : liveMoney === null
+                              ? '—'
+                              : ''}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="py-1 font-sans text-[11px] text-text-muted">
+                  Chưa có lệnh đang mở nào trong phiên này.
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -1248,8 +1374,8 @@ export function ChartWorkspacePage({
         className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-3.5"
       >
         {/* OHLCV + Overlay toggles */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border-subtle pb-2.5">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2.5 xl:flex-nowrap">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs tabular-nums xl:flex-nowrap">
             <span className="font-semibold text-text-primary">
               {pair.display} · {timeframe} UTC
             </span>
@@ -1336,19 +1462,12 @@ export function ChartWorkspacePage({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            <StrategyPresetDropdown
-              activePreset={activePreset}
-              onSelectPreset={handleSelectPreset}
-              onClearPreset={handleClearPreset}
-            />
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 xl:flex-nowrap">
             {(
               [
-                { key: 'entryZone', label: 'Vùng vào lệnh' },
-                { key: 'slTp', label: 'SL / TP1 / TP2' },
+                { key: 'entryZone', label: 'Vùng vào' },
+                { key: 'slTp', label: 'SL/TP' },
                 { key: 'structureLevel', label: 'Cản H4/D1' },
-                { key: 'ema50200', label: 'EMA50/200' },
-                { key: 'botSignals', label: 'Tín hiệu Bot' },
               ] as { key: keyof ChartOverlayToggles; label: string }[]
             ).map((chip) => {
               const active = overlays[chip.key];
@@ -1358,7 +1477,7 @@ export function ChartWorkspacePage({
                   type="button"
                   aria-pressed={active}
                   onClick={() => setOverlays((prev) => ({ ...prev, [chip.key]: !prev[chip.key] }))}
-                  className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                  className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
                     active
                       ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] text-[var(--env-demo-fg)]'
                       : 'border-border-base bg-surface-2 text-text-muted hover:text-text-primary'
@@ -1368,6 +1487,69 @@ export function ChartWorkspacePage({
                 </button>
               );
             })}
+
+            <div ref={moreOverlaysWrapRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={moreOverlaysOpen}
+                aria-haspopup="menu"
+                aria-label="Thêm lớp overlay (EMA50/200, Tín hiệu Bot)"
+                onClick={() => setMoreOverlaysOpen((prev) => !prev)}
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                  overlays.ema50200 || overlays.botSignals
+                    ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] text-[var(--env-demo-fg)]'
+                    : 'border-border-base bg-surface-2 text-text-muted hover:text-text-primary'
+                }`}
+              >
+                <MoreHorizontal size={13} aria-hidden="true" />
+                {(overlays.ema50200 || overlays.botSignals) && (
+                  <span className="font-mono text-[10px] font-bold">
+                    {Number(overlays.ema50200) + Number(overlays.botSignals)}
+                  </span>
+                )}
+              </button>
+
+              {moreOverlaysOpen && (
+                <div
+                  role="menu"
+                  aria-label="Overlay bổ sung"
+                  className="absolute right-0 top-[calc(100%+6px)] z-40 flex w-[180px] flex-col gap-1 rounded-lg border border-border-strong bg-surface-1 p-1.5 shadow-xl"
+                >
+                  {(
+                    [
+                      { key: 'ema50200', label: 'EMA50/200' },
+                      { key: 'botSignals', label: 'Tín hiệu Bot' },
+                    ] as { key: keyof ChartOverlayToggles; label: string }[]
+                  ).map((item) => {
+                    const active = overlays[item.key];
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={active}
+                        onClick={() =>
+                          setOverlays((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                        }
+                        className={`flex items-center justify-between rounded px-2 py-1.5 text-left text-[11.5px] font-medium transition-colors ${
+                          active
+                            ? 'bg-[var(--env-demo-bg)] text-[var(--env-demo-fg)]'
+                            : 'text-text-secondary hover:bg-surface-2 hover:text-text-primary'
+                        }`}
+                      >
+                        <span>{item.label}</span>
+                        <span
+                          className={`size-2 rounded-full ${
+                            active ? 'bg-bull' : 'bg-border-strong'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 

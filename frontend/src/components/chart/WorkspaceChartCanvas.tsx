@@ -1278,96 +1278,114 @@ export function WorkspaceChartCanvas({
           )}
 
           {/* 3. Fib Zone (0.50–0.618, info/20%) */}
-          {projectedOverlays.fibRect && (
-            <g>
-              <rect
-                x={projectedOverlays.fibRect.x}
-                y={projectedOverlays.fibRect.y}
-                width={projectedOverlays.fibRect.w}
-                height={projectedOverlays.fibRect.h}
-                fill="rgba(56, 189, 248, 0.20)"
-              />
-              <line
-                x1={projectedOverlays.fibRect.x}
-                y1={projectedOverlays.fibRect.y50}
-                x2={projectedOverlays.plotRight}
-                y2={projectedOverlays.fibRect.y50}
-                stroke="#38bdf8"
-                strokeWidth={1.2}
-                strokeDasharray="5 3"
-                opacity={0.85}
-              />
-              <line
-                x1={projectedOverlays.fibRect.x}
-                y1={projectedOverlays.fibRect.y618}
-                x2={projectedOverlays.plotRight}
-                y2={projectedOverlays.fibRect.y618}
-                stroke="#38bdf8"
-                strokeWidth={1.2}
-                strokeDasharray="5 3"
-                opacity={0.85}
-              />
-              <rect
-                x={projectedOverlays.fibRect.x + 8}
-                y={projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 - 9}
-                width={Math.min(260, projectedOverlays.fibRect.label.length * 6.2 + 14)}
-                height={18}
-                rx={4}
-                fill="#082f49"
-                stroke="#16496e"
-                strokeWidth={1}
-                opacity={0.95}
-              />
-              <text
-                x={projectedOverlays.fibRect.x + 15}
-                y={projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 + 3.5}
-                fill="#7dd3fc"
-                fontFamily="JetBrains Mono, monospace"
-                fontSize={10}
-                fontWeight={700}
-              >
-                {projectedOverlays.fibRect.label}
-              </text>
-            </g>
-          )}
+          {projectedOverlays.fibRect && (() => {
+            const fibPillW = Math.ceil(projectedOverlays.fibRect.label.length * 6.2 + 16);
+            const fibPillX = Math.max(
+              8,
+              Math.min(projectedOverlays.fibRect.x + 8, projectedOverlays.plotRight - fibPillW - 6),
+            );
+            const fibPillY = projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 - 9;
+            return (
+              <g>
+                <title>{projectedOverlays.fibRect.label}</title>
+                <rect
+                  x={projectedOverlays.fibRect.x}
+                  y={projectedOverlays.fibRect.y}
+                  width={projectedOverlays.fibRect.w}
+                  height={projectedOverlays.fibRect.h}
+                  fill="rgba(56, 189, 248, 0.20)"
+                />
+                <line
+                  x1={projectedOverlays.fibRect.x}
+                  y1={projectedOverlays.fibRect.y50}
+                  x2={projectedOverlays.plotRight}
+                  y2={projectedOverlays.fibRect.y50}
+                  stroke="#38bdf8"
+                  strokeWidth={1.2}
+                  strokeDasharray="5 3"
+                  opacity={0.85}
+                />
+                <line
+                  x1={projectedOverlays.fibRect.x}
+                  y1={projectedOverlays.fibRect.y618}
+                  x2={projectedOverlays.plotRight}
+                  y2={projectedOverlays.fibRect.y618}
+                  stroke="#38bdf8"
+                  strokeWidth={1.2}
+                  strokeDasharray="5 3"
+                  opacity={0.85}
+                />
+                <rect
+                  x={fibPillX}
+                  y={fibPillY}
+                  width={fibPillW}
+                  height={18}
+                  rx={4}
+                  fill="#082f49"
+                  stroke="#16496e"
+                  strokeWidth={1}
+                  opacity={0.95}
+                />
+                <text
+                  x={fibPillX + 7}
+                  y={fibPillY + 12.5}
+                  fill="#7dd3fc"
+                  fontFamily="JetBrains Mono, monospace"
+                  fontSize={10}
+                  fontWeight={700}
+                >
+                  {projectedOverlays.fibRect.label}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* 4. Confluence Zone (violet/15%) */}
-          {projectedOverlays.confRect && (
-            <g>
-              <rect
-                x={projectedOverlays.confRect.x}
-                y={projectedOverlays.confRect.y}
-                width={projectedOverlays.confRect.w}
-                height={projectedOverlays.confRect.h}
-                rx={5}
-                fill="rgba(167, 139, 250, 0.15)"
-                stroke="#a78bfa"
-                strokeWidth={1.4}
-                strokeDasharray="4 2"
-              />
-              <rect
-                x={projectedOverlays.confRect.x + 6}
-                y={Math.max(8, projectedOverlays.confRect.y - 22)}
-                width={Math.min(240, projectedOverlays.confRect.label.length * 6.1 + 14)}
-                height={18}
-                rx={4}
-                fill="#1e1338"
-                stroke="#a78bfa"
-                strokeWidth={1}
-                opacity={0.96}
-              />
-              <text
-                x={projectedOverlays.confRect.x + 13}
-                y={Math.max(8, projectedOverlays.confRect.y - 22) + 12.5}
-                fill="#ede9fe"
-                fontFamily="JetBrains Mono, monospace"
-                fontSize={10}
-                fontWeight={700}
-              >
-                {projectedOverlays.confRect.label}
-              </text>
-            </g>
-          )}
+          {projectedOverlays.confRect && (() => {
+            const confPillW = Math.ceil(projectedOverlays.confRect.label.length * 6.2 + 16);
+            const confPillX = Math.max(
+              8,
+              Math.min(projectedOverlays.confRect.x + 6, projectedOverlays.plotRight - confPillW - 6),
+            );
+            const confPillY = Math.max(8, projectedOverlays.confRect.y - 22);
+            return (
+              <g>
+                <title>{projectedOverlays.confRect.label}</title>
+                <rect
+                  x={projectedOverlays.confRect.x}
+                  y={projectedOverlays.confRect.y}
+                  width={projectedOverlays.confRect.w}
+                  height={projectedOverlays.confRect.h}
+                  rx={5}
+                  fill="rgba(167, 139, 250, 0.15)"
+                  stroke="#a78bfa"
+                  strokeWidth={1.4}
+                  strokeDasharray="4 2"
+                />
+                <rect
+                  x={confPillX}
+                  y={confPillY}
+                  width={confPillW}
+                  height={18}
+                  rx={4}
+                  fill="#1e1338"
+                  stroke="#a78bfa"
+                  strokeWidth={1}
+                  opacity={0.96}
+                />
+                <text
+                  x={confPillX + 7}
+                  y={confPillY + 12.5}
+                  fill="#ede9fe"
+                  fontFamily="JetBrains Mono, monospace"
+                  fontSize={10}
+                  fontWeight={700}
+                >
+                  {projectedOverlays.confRect.label}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* 5. Key Level / Structure Pivot (warn dashed) */}
           {projectedOverlays.keyLines.map((lvl, idx) => (
