@@ -19,6 +19,7 @@ export interface WorkspaceCandlesResult {
   source: string;
   priceType: 'last' | 'bid' | 'ask';
   hasMore: boolean;
+  backfillAvailable: boolean;
   nextBefore: number | null;
   isStale: boolean;
   lastCandleTime: number | null;
@@ -346,13 +347,19 @@ export async function fetchWorkspaceCandles(
   const stepSec = timeframeStepSeconds(timeframe);
   const nowSec = Math.floor(Date.now() / 1000);
   const isStale = lastCandleTime !== null && nowSec - lastCandleTime > Math.max(stepSec * 3, 3600);
-  const hasMore = Boolean(data.has_more) && rawCandles.length > 0;
+  const backfillAvailable =
+    typeof data.backfill_available === 'boolean'
+      ? data.backfill_available
+      : true;
+  const hasMore = Boolean(data.has_more) && (rawCandles.length > 0 || backfillAvailable);
   const rawNextBefore =
     typeof data.next_before === 'number'
       ? data.next_before
       : rawCandles.length > 0
         ? rawCandles[0].time
-        : null;
+        : typeof before === 'number' && Number.isFinite(before) && before > 0
+          ? Math.floor(before)
+          : null;
 
   return {
     candles,
@@ -361,6 +368,7 @@ export async function fetchWorkspaceCandles(
     source: workspaceId,
     priceType,
     hasMore,
+    backfillAvailable,
     nextBefore: hasMore ? rawNextBefore : null,
     isStale,
     lastCandleTime,

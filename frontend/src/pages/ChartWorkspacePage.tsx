@@ -389,8 +389,10 @@ export function ChartWorkspacePage({
         setLivePairs(mapBrainOverviewResponse(brainRes.pairs));
       }
       rawCandlesRef.current = candleRes.rawCandles;
-      nextBeforeRef.current = candleRes.nextBefore;
-      setHasMoreCandles(candleRes.hasMore);
+      nextBeforeRef.current = candleRes.nextBefore ?? candleRes.rawCandles[0]?.time ?? null;
+      setHasMoreCandles(
+        candleRes.rawCandles.length > 0 && (candleRes.hasMore || candleRes.backfillAvailable),
+      );
       setCandles(candleRes.candles);
       setIsStale(candleRes.isStale);
       if (portfolioRes && portfolioRes.accounts.length > 0) {
@@ -422,7 +424,7 @@ export function ChartWorkspacePage({
   }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
 
   const loadOlderCandles = useCallback(async () => {
-    const cursor = nextBeforeRef.current;
+    const cursor = nextBeforeRef.current ?? rawCandlesRef.current[0]?.time ?? null;
     if (loadingMoreRef.current || loading || cursor === null) return;
     const seq = requestSeqRef.current;
     loadingMoreRef.current = true;
@@ -437,9 +439,14 @@ export function ChartWorkspacePage({
       if (grew) {
         setCandles(timeframe === 'D1' ? aggregateH4ToD1(mergedRaw) : mergedRaw);
       }
+      const oldestMerged = mergedRaw[0]?.time ?? null;
       const nextCursor =
-        olderRes.nextBefore !== null && olderRes.nextBefore < cursor ? olderRes.nextBefore : null;
-      const canContinue = grew && olderRes.hasMore && nextCursor !== null;
+        olderRes.nextBefore !== null && olderRes.nextBefore < cursor
+          ? olderRes.nextBefore
+          : oldestMerged !== null && oldestMerged < cursor
+            ? oldestMerged
+            : cursor;
+      const canContinue = olderRes.hasMore || olderRes.backfillAvailable;
       nextBeforeRef.current = canContinue ? nextCursor : null;
       setHasMoreCandles(canContinue);
     } catch {
@@ -1470,7 +1477,7 @@ export function ChartWorkspacePage({
                 {candles.length.toLocaleString('en-US')} nến
               </span>
             )}
-            {hasMoreCandles && (
+            {candles.length > 0 && (
               <button
                 type="button"
                 disabled={loadingMoreCandles}
@@ -1715,7 +1722,7 @@ export function ChartWorkspacePage({
                   : null
               }
               expanded={chartExpanded}
-              hasMore={hasMoreCandles}
+              hasMore={candles.length > 0}
               loadingMore={loadingMoreCandles}
               liveTick={activeTick}
               onLiveBarUpdate={setLiveBar}

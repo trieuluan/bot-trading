@@ -349,9 +349,10 @@ def workspace_candles(
         mexc = workspace.venue == SOURCE
         if mexc and price_type not in (None, "last"):
             raise HTTPException(422, "MEXC candle history uses last price, not bid/ask")
-    if mexc and timeframe == TIMEFRAME and before is not None:
+    if mexc and timeframe in ("15m", "1h", "4h") and before is not None:
+        m15_mult = 4 if timeframe == "1h" else 16 if timeframe == "4h" else 1
         try:
-            backfill_older_candles(before, limit)
+            backfill_older_candles(before, min(9000, limit * m15_mult))
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
@@ -403,13 +404,23 @@ def workspace_candles(
             m15_candles = [Candle(r.time, r.open, r.high, r.low, r.close, r.volume) for r in reversed(m15_rows)]
             until_arg = (before - 900) if before is not None else (int(time.time()) // 900 * 900 - 900)
             agg = aggregate_m15(m15_candles, step, until=until_arg)
-            has_more = len(agg) > limit or len(m15_rows) >= need_m15
             sliced = agg[-limit:]
-            next_before = (sliced[0].time if sliced else m15_rows[-1].time) if has_more else None
+            oldest_ts = (
+                sliced[0].time
+                if sliced
+                else (m15_rows[-1].time if m15_rows else before)
+            )
+            has_more = (
+                len(agg) > limit
+                or len(m15_rows) >= need_m15
+                or (oldest_ts is not None and oldest_ts > 0)
+            )
+            next_before = oldest_ts if has_more else None
             return {
                 "workspace": workspace_values(workspace),
                 "timeframe": timeframe,
                 "has_more": has_more,
+                "backfill_available": True,
                 "next_before": next_before,
                 "price_type": price_type,
                 "candles": [
@@ -419,8 +430,11 @@ def workspace_candles(
             }
         has_more = len(rows) > limit
         rows = rows[:limit]
-        if mexc and timeframe == TIMEFRAME and rows and rows[-1].time > 0:
+        exness_backfill = not mexc and timeframe in ("15m", "1h", "4h") and data_enabled()
+        backfill_available = bool(mexc or exness_backfill)
+        if backfill_available and ((rows and rows[-1].time > 0) or (before is not None and before > 0)):
             has_more = True
+        next_before = (rows[-1].time if rows else before) if has_more else None
         return {
             "workspace": {
                 **workspace_values(workspace),
@@ -428,7 +442,8 @@ def workspace_candles(
             },
             "timeframe": timeframe,
             "has_more": has_more,
-            "next_before": rows[-1].time if has_more else None,
+            "backfill_available": backfill_available,
+            "next_before": next_before,
             "price_type": price_type,
             "candles": [
                 {

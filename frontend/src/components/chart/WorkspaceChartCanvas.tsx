@@ -197,6 +197,7 @@ export function WorkspaceChartCanvas({
   const signalAnchorTimeRef = useRef<number | null>(null);
   const hasMoreRef = useRef(hasMore);
   const loadingMoreRef = useRef(loadingMore);
+  const lastAutoLoadAtRef = useRef(0);
   const scrolledBackRef = useRef(false);
   const formingBarRef = useRef<{ key: string; bar: LiveFormingCandle } | null>(null);
   const emaPrefixRef = useRef<{
@@ -319,7 +320,11 @@ export function WorkspaceChartCanvas({
         setIsScrolledBack(nextBack);
       }
       if (range.from < 35 && hasMoreRef.current && !loadingMoreRef.current) {
-        onLoadMoreRef.current?.();
+        const now = Date.now();
+        if (now - lastAutoLoadAtRef.current >= 2000) {
+          lastAutoLoadAtRef.current = now;
+          onLoadMoreRef.current?.();
+        }
       }
       setCoordTick((t) => t + 1);
     };
