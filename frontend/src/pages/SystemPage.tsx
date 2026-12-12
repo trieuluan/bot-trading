@@ -9,6 +9,8 @@ import {
   Server,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { ScrollReveal } from '../components/sen/ScrollReveal';
+import { ShimmerText } from '../components/sen/ThinkingStatus';
 import { DemoHealthCard } from '../components/shell/DemoHealthCard';
 import {
   computeNextCandleClose,
@@ -54,7 +56,12 @@ function formatFieldValue(field: UnavailableField | undefined): {
   isUnavailable: boolean;
   reason: string;
 } {
-  if (!field || field.status === 'unavailable' || field.value === null || field.value === undefined) {
+  if (
+    !field ||
+    field.status === 'unavailable' ||
+    field.value === null ||
+    field.value === undefined
+  ) {
     return {
       text: 'unavailable',
       isUnavailable: true,
@@ -158,7 +165,8 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
             Runner H4/D1 &amp; Giám sát Hệ thống
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            Heartbeat, độ trễ xử lý nến đóng, stale quote, missing candle, hàng chờ idempotency và đồng hồ nến H4 kế
+            Heartbeat, độ trễ xử lý nến đóng, stale quote, missing candle, hàng chờ idempotency và
+            đồng hồ nến H4 kế
           </p>
         </div>
 
@@ -216,7 +224,10 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
       )}
 
       {/* 4 Telemetry Stat Cards */}
-      <section aria-label="Chỉ số Runner H4/D1" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section
+        aria-label="Chỉ số Runner H4/D1"
+        className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
+      >
         {[
           {
             label: 'Heartbeat & Nến đóng gần nhất',
@@ -254,74 +265,82 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
               {loading ? '—' : card.field.text}
             </div>
             <span className="text-[11px] text-text-muted">
-              {loading ? 'Đang kiểm tra...' : card.field.isUnavailable ? card.field.reason : card.fallbackSub}
+              {loading ? (
+                <ShimmerText active>Đang kiểm tra...</ShimmerText>
+              ) : card.field.isUnavailable ? (
+                card.field.reason
+              ) : (
+                card.fallbackSub
+              )}
             </span>
           </article>
         ))}
       </section>
 
       {/* Pipeline Latency & Idempotency */}
-      <section className="rounded-xl border border-border-base bg-surface-1 p-4">
-        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Độ Trễ Pipeline (H4/D1 Close → evaluation_trace → Dispatch)
-            </h2>
-            <p className="mt-0.5 text-[11px] text-text-muted">
-              Unique constraint:{' '}
-              <code className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
-                (venue, account, symbol, strategy_version, timeframe, candle_close)
-              </code>
-            </p>
-          </div>
-          <span
-            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-              candleLag.isUnavailable
-                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
-                : 'border-bull-border bg-bull-bg text-bull'
-            }`}
-          >
-            <Activity size={11} aria-hidden="true" />
-            <span>
-              {candleLag.isUnavailable ? 'Độ trễ: unavailable' : `Tổng trễ TB: ${candleLag.text}`}
-            </span>
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            {
-              step: '1. Sync Nến H4/D1',
-              desc: 'Khóa nến đóng UTC & capability timestamps.',
-            },
-            {
-              step: '2. Pure evaluate()',
-              desc: 'Chạy 3 plugin chiến thuật & xuất checklist khối.',
-            },
-            {
-              step: '3. Risk Gate ≤ 4%',
-              desc: 'Tính size từ SL (0.5%/lệnh) & kiểm trần danh mục.',
-            },
-            {
-              step: '4. Trace & Adapter',
-              desc: 'Lưu evaluation_trace & gửi Paper/Demo/Shadow.',
-            },
-          ].map((stage) => (
-            <div
-              key={stage.step}
-              className="flex flex-col gap-1 rounded-lg border border-border-subtle bg-surface-2 p-3"
-            >
-              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                <span>{stage.step}</span>
-                <span className="font-mono text-[11px] text-text-muted">
-                  {candleLag.isUnavailable ? '—' : 'OK'}
-                </span>
-              </div>
-              <p className="text-[11px] leading-relaxed text-text-muted">{stage.desc}</p>
+      <ScrollReveal>
+        <section className="rounded-xl border border-border-base bg-surface-1 p-4">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="font-display text-sm font-bold text-text-primary">
+                Độ Trễ Pipeline (H4/D1 Close → evaluation_trace → Dispatch)
+              </h2>
+              <p className="mt-0.5 text-[11px] text-text-muted">
+                Unique constraint:{' '}
+                <code className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
+                  (venue, account, symbol, strategy_version, timeframe, candle_close)
+                </code>
+              </p>
             </div>
-          ))}
-        </div>
-      </section>
+            <span
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                candleLag.isUnavailable
+                  ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                  : 'border-bull-border bg-bull-bg text-bull'
+              }`}
+            >
+              <Activity size={11} aria-hidden="true" />
+              <span>
+                {candleLag.isUnavailable ? 'Độ trễ: unavailable' : `Tổng trễ TB: ${candleLag.text}`}
+              </span>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {[
+              {
+                step: '1. Sync Nến H4/D1',
+                desc: 'Khóa nến đóng UTC & capability timestamps.',
+              },
+              {
+                step: '2. Pure evaluate()',
+                desc: 'Chạy 3 plugin chiến thuật & xuất checklist khối.',
+              },
+              {
+                step: '3. Risk Gate ≤ 4%',
+                desc: 'Tính size từ SL (0.5%/lệnh) & kiểm trần danh mục.',
+              },
+              {
+                step: '4. Trace & Adapter',
+                desc: 'Lưu evaluation_trace & gửi Paper/Demo/Shadow.',
+              },
+            ].map((stage) => (
+              <div
+                key={stage.step}
+                className="flex flex-col gap-1 rounded-lg border border-border-subtle bg-surface-2 p-3"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
+                  <span>{stage.step}</span>
+                  <span className="font-mono text-[11px] text-text-muted">
+                    {candleLag.isUnavailable ? '—' : 'OK'}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-text-muted">{stage.desc}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      </ScrollReveal>
 
       {/* Bottom Grid: Worker Heartbeat + Exness Demo Health & Trace Log */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -374,9 +393,7 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
                       {workerStatus.isUnavailable ? '—' : candleLag.text}
                     </td>
                     <td className="px-4 py-2.5 text-[11px] text-text-muted">
-                      {workerStatus.isUnavailable
-                        ? workerStatus.reason
-                        : 'Telemetry đồng bộ'}
+                      {workerStatus.isUnavailable ? workerStatus.reason : 'Telemetry đồng bộ'}
                     </td>
                   </tr>
                 ))}
@@ -404,7 +421,8 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
               <div>
                 <strong className="block text-text-primary">Chưa có sự kiện runner mới</strong>
                 <span className="mt-0.5 block text-[11px] text-text-muted">
-                  Khi worker H4/D1 chạy, mọi evaluation_trace (ready / no_signal / unavailable / invalid) và kiểm tra Risk Gate sẽ hiển thị tại đây.
+                  Khi worker H4/D1 chạy, mọi evaluation_trace (ready / no_signal / unavailable /
+                  invalid) và kiểm tra Risk Gate sẽ hiển thị tại đây.
                 </span>
               </div>
             </div>

@@ -1,5 +1,4 @@
 import {
-  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -15,6 +14,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
+import { IconOrbit } from '../sen/IconOrbit';
+import { StretchyTabs } from '../sen/StretchyTabs';
+import { ShimmerText } from '../sen/ThinkingStatus';
 import { useTimezone } from '../../lib/timezone-context';
 import { EvalStateBadge } from '../chart/EvalStateBadge';
 import { InfoTooltip } from './InfoTooltip';
@@ -123,13 +125,14 @@ export function EmbeddedBotBrain({
     evaluation.traces[0]?.as_of_ts ?? evaluation.traces[0]?.as_of ?? countdown.lastClosedUtcIso,
     { fallback: localizedLastClosed },
   );
-  const pipelineSteps = buildPipelineStepsVi(overview, evaluation, localizedLastClosed).map((step) =>
-    step.id === 'step-1' && evaluation.state !== 'unavailable'
-      ? {
-          ...step,
-          sub: `As-of ${localizedTraceAsOf}`,
-        }
-      : step,
+  const pipelineSteps = buildPipelineStepsVi(overview, evaluation, localizedLastClosed).map(
+    (step) =>
+      step.id === 'step-1' && evaluation.state !== 'unavailable'
+        ? {
+            ...step,
+            sub: `As-of ${localizedTraceAsOf}`,
+          }
+        : step,
   );
   const sensorChips = buildSensorChipsVi(pair.display, evaluation);
   const translatedBlocked = formatBlockedReasonVi(evaluation.blockedReason);
@@ -143,7 +146,7 @@ export function EmbeddedBotBrain({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <Brain size={17} className="shrink-0 text-text-secondary" aria-hidden="true" />
+          <IconOrbit active={Boolean(inspectionNotice?.loading)} compact />
           <h2 className="font-display text-sm font-bold text-text-primary">
             Bot Brain · {pair.display}
           </h2>
@@ -164,10 +167,7 @@ export function EmbeddedBotBrain({
               rawCode: `state=${evaluation.state} · ${meta.id} ${strategyVersionLabel(evaluation)}`,
             }}
           >
-            <EvalStateBadge
-              state={evaluation.state}
-              label={formatEvalStateVi(evaluation.state)}
-            />
+            <EvalStateBadge state={evaluation.state} label={formatEvalStateVi(evaluation.state)} />
           </InfoTooltip>
           {inspectionNotice && (
             <span
@@ -179,9 +179,11 @@ export function EmbeddedBotBrain({
             >
               <History size={12} aria-hidden="true" />
               <span>
-                {inspectionNotice.loading
-                  ? 'Đang tải bản ghi…'
-                  : inspectionNotice.label}
+                {inspectionNotice.loading ? (
+                  <ShimmerText active>Đang tải bản ghi…</ShimmerText>
+                ) : (
+                  inspectionNotice.label
+                )}
               </span>
             </span>
           )}
@@ -201,7 +203,8 @@ export function EmbeddedBotBrain({
           <span className="inline-flex items-center gap-1.5 font-mono text-xs text-text-secondary tabular-nums">
             <Clock size={13} className="text-text-muted" aria-hidden="true" />
             <span>
-              Đóng nến {timeframe} kế: <strong className="text-text-primary">{countdown.remainingText}</strong>
+              Đóng nến {timeframe} kế:{' '}
+              <strong className="text-text-primary">{countdown.remainingText}</strong>
             </span>
           </span>
           <button
@@ -242,12 +245,19 @@ export function EmbeddedBotBrain({
       {legendOpen && (
         <div className="mt-3 rounded-lg border border-border-base bg-surface-2/60 p-3">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-text-primary">Quy ước 5 màu từ Bước 1 đến Bước 6</span>
-            <span className="text-text-muted">Đọc từ trái sang phải · Rê hoặc chạm vào từng ô bên dưới để xem chi tiết</span>
+            <span className="font-semibold text-text-primary">
+              Quy ước 5 màu từ Bước 1 đến Bước 6
+            </span>
+            <span className="text-text-muted">
+              Đọc từ trái sang phải · Rê hoặc chạm vào từng ô bên dưới để xem chi tiết
+            </span>
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
             {LEGEND_ITEMS.map((item) => (
-              <div key={item.title} className={`rounded-lg border p-2.5 ${stepToneClasses(item.tone)}`}>
+              <div
+                key={item.title}
+                className={`rounded-lg border p-2.5 ${stepToneClasses(item.tone)}`}
+              >
                 <div className="text-xs font-semibold text-text-primary">{item.title}</div>
                 <p className="mt-1 text-xs leading-relaxed text-text-secondary">{item.desc}</p>
               </div>
@@ -268,10 +278,7 @@ export function EmbeddedBotBrain({
                 >
                   <div className="flex min-w-0 items-center justify-between gap-2 text-xs font-semibold text-text-primary">
                     <span className="shrink-0">{step.title}</span>
-                    <span
-                      className="min-w-0 truncate font-mono text-xs"
-                      title={step.badge}
-                    >
+                    <span className="min-w-0 truncate font-mono text-xs" title={step.badge}>
                       {step.badge}
                     </span>
                   </div>
@@ -284,36 +291,31 @@ export function EmbeddedBotBrain({
           </div>
 
           {/* 4-strategy selector tabs */}
-          <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Chọn chiến thuật đánh giá">
-            {STRATEGY_ORDER.map((id) => {
+          <StretchyTabs
+            ariaLabel="Chọn chiến thuật đánh giá"
+            value={selectedStrategyId}
+            onChange={onSelectStrategy}
+            items={STRATEGY_ORDER.map((id) => {
               const sMeta = STRATEGIES[id];
               const sEval =
                 id === selectedStrategyId && evaluationOverride
                   ? evaluationOverride
                   : overview.evaluations[id];
-              const active = id === selectedStrategyId;
-              return (
-                <InfoTooltip key={id} spec={strategyTooltip(id, sEval.timeframe)}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => onSelectStrategy(id)}
-                    className={`inline-flex min-h-[34px] items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                      active
-                        ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] text-text-primary'
-                        : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary'
-                    }`}
-                  >
-                    <span>
-                      {sMeta.name} ({sEval.timeframe})
+              return {
+                id,
+                label: (
+                  <InfoTooltip spec={strategyTooltip(id, sEval.timeframe)}>
+                    <span className="inline-flex items-center gap-2">
+                      <span>
+                        {sMeta.name} ({sEval.timeframe})
+                      </span>
+                      <EvalStateBadge state={sEval.state} label={formatEvalStateVi(sEval.state)} />
                     </span>
-                    <EvalStateBadge state={sEval.state} label={formatEvalStateVi(sEval.state)} />
-                  </button>
-                </InfoTooltip>
-              );
+                  </InfoTooltip>
+                ),
+              };
             })}
-          </div>
+          />
 
           {/* Strategy summary + link to 21-pair Brain overview */}
           <div
@@ -399,11 +401,18 @@ export function EmbeddedBotBrain({
                     evaluation.checklist.map((block) => {
                       const fmt = formatChecklistBlockVi(block, pair.decimals, hasActivePosition);
                       return (
-                        <tr key={block.id} className="align-top transition-colors hover:bg-surface-2/60">
+                        <tr
+                          key={block.id}
+                          className="align-top transition-colors hover:bg-surface-2/60"
+                        >
                           <td className="px-3 py-2.5">
                             <InfoTooltip spec={fmt.tooltip}>
-                              <div className="cursor-help font-semibold text-text-primary">{fmt.title}</div>
-                              <div className="mt-0.5 font-mono text-xs text-text-muted">{fmt.rawId}</div>
+                              <div className="cursor-help font-semibold text-text-primary">
+                                {fmt.title}
+                              </div>
+                              <div className="mt-0.5 font-mono text-xs text-text-muted">
+                                {fmt.rawId}
+                              </div>
                             </InfoTooltip>
                           </td>
                           <td className="px-3 py-2.5">
@@ -465,9 +474,7 @@ export function EmbeddedBotBrain({
                       <th className="px-3 py-2">
                         Lịch sử chấm (Trace)
                         {onSelectTrace && (
-                          <span className="ml-1 font-normal text-text-muted">
-                            · Bấm để soi nến
-                          </span>
+                          <span className="ml-1 font-normal text-text-muted">· Bấm để soi nến</span>
                         )}
                       </th>
                       <th className="px-3 py-2">Chiến thuật</th>
@@ -478,10 +485,7 @@ export function EmbeddedBotBrain({
                   <tbody className="divide-y divide-border-subtle">
                     {evaluation.traces.length === 0 ? (
                       <tr>
-                        <td
-                          colSpan={4}
-                          className="px-3 py-4 text-center text-xs text-text-muted"
-                        >
+                        <td colSpan={4} className="px-3 py-4 text-center text-xs text-text-muted">
                           Chưa có bản ghi evaluation_trace cho {pair.display}.
                         </td>
                       </tr>
@@ -489,9 +493,9 @@ export function EmbeddedBotBrain({
                       evaluation.traces.map((tr) => {
                         const isTraceActive = Boolean(
                           activeTraceId &&
-                            ((tr.trace_id && activeTraceId === tr.trace_id) ||
-                              activeTraceId === tr.evaluation_id ||
-                              activeTraceId.startsWith(tr.evaluation_id)),
+                          ((tr.trace_id && activeTraceId === tr.trace_id) ||
+                            activeTraceId === tr.evaluation_id ||
+                            activeTraceId.startsWith(tr.evaluation_id)),
                         );
                         const traceTimeLabel = fmtDateTime(tr.as_of_ts ?? tr.as_of, {
                           fallback: tr.as_of,
@@ -507,7 +511,11 @@ export function EmbeddedBotBrain({
                               }
                             }}
                             tabIndex={onSelectTrace ? 0 : undefined}
-                            title={onSelectTrace ? `Bấm để đưa nến ${traceTimeLabel} lên Chart và Bot Brain` : undefined}
+                            title={
+                              onSelectTrace
+                                ? `Bấm để đưa nến ${traceTimeLabel} lên Chart và Bot Brain`
+                                : undefined
+                            }
                             className={`align-top transition-colors ${
                               onSelectTrace ? 'cursor-pointer hover:bg-surface-2/80' : ''
                             } ${isTraceActive ? 'bg-[var(--env-demo-bg)]/55' : ''}`}
@@ -515,10 +523,7 @@ export function EmbeddedBotBrain({
                             <td className="px-3 py-2 font-mono text-xs">
                               <div className="flex items-center gap-1 font-semibold text-text-primary">
                                 {isTraceActive && (
-                                  <span
-                                    aria-hidden="true"
-                                    className="text-[var(--env-demo-fg)]"
-                                  >
+                                  <span aria-hidden="true" className="text-[var(--env-demo-fg)]">
                                     ▶
                                   </span>
                                 )}
@@ -533,7 +538,10 @@ export function EmbeddedBotBrain({
                               <div className="text-xs text-text-muted">{tr.config_hash}</div>
                             </td>
                             <td className="px-3 py-2">
-                              <EvalStateBadge state={tr.state} label={formatEvalStateVi(tr.state)} />
+                              <EvalStateBadge
+                                state={tr.state}
+                                label={formatEvalStateVi(tr.state)}
+                              />
                               {tr.blocked_reason && (
                                 <InfoTooltip
                                   spec={{
@@ -565,7 +573,9 @@ export function EmbeddedBotBrain({
               {/* Brain Sensors & Physical Guard Nấc 1 + Baseline 2R comparison */}
               <div className="rounded-lg border border-border-base bg-surface-2/50 p-2.5">
                 <div className="mb-1.5 flex items-center justify-between text-xs">
-                  <span className="font-semibold text-text-primary">Cảm biến thị trường lúc đóng nến</span>
+                  <span className="font-semibold text-text-primary">
+                    Cảm biến thị trường lúc đóng nến
+                  </span>
                   <span className="text-text-muted">Rê/chạm để xem ngưỡng</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs">
@@ -603,7 +613,11 @@ export function EmbeddedBotBrain({
                 <div className="rounded-lg border border-dashed border-border-base bg-surface-2/40 p-3">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-text-primary">
-                      <SlidersHorizontal size={13} className="shrink-0 text-text-muted" aria-hidden="true" />
+                      <SlidersHorizontal
+                        size={13}
+                        className="shrink-0 text-text-muted"
+                        aria-hidden="true"
+                      />
                       <span>Filter tín hiệu (ML)</span>
                     </div>
                     <span className="shrink-0 rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-semibold text-text-muted">
@@ -611,7 +625,8 @@ export function EmbeddedBotBrain({
                     </span>
                   </div>
                   <p className="mt-1.5 text-xs leading-relaxed text-text-muted">
-                    Slot feature as-of (ATR, funding, bandwidth, phiên UTC, tương quan BTC), chưa huấn luyện.
+                    Slot feature as-of (ATR, funding, bandwidth, phiên UTC, tương quan BTC), chưa
+                    huấn luyện.
                   </p>
                 </div>
               </div>

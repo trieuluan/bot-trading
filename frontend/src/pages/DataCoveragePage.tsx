@@ -10,6 +10,8 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ScrollReveal } from '../components/sen/ScrollReveal';
+import { ShimmerText } from '../components/sen/ThinkingStatus';
 import {
   fetchDataCoverage,
   type DataCoverageCandleItem,
@@ -66,8 +68,11 @@ function CapabilityBadge({ field }: { field: UnavailableField | undefined }) {
 }
 
 export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
-  const { activeOffsetLabel, formatDateOnly: fmtDateOnly, formatDateTime: fmtDateTime } =
-    useTimezone();
+  const {
+    activeOffsetLabel,
+    formatDateOnly: fmtDateOnly,
+    formatDateTime: fmtDateTime,
+  } = useTimezone();
   const [data, setData] = useState<DataCoverageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -163,7 +168,8 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
             Dữ liệu Lịch sử &amp; Độ phủ
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            Độ phủ nến theo cặp × timeframe (M15/H4/D1), gap, funding/spread/swap, backfill và trạng thái Holdout
+            Độ phủ nến theo cặp × timeframe (M15/H4/D1), gap, funding/spread/swap, backfill và trạng
+            thái Holdout
           </p>
         </div>
         <button
@@ -187,7 +193,8 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
             Dung lượng bảng/index thực tế: CHƯA ĐO (chờ chạy pg_total_relation_size khi được phép)
           </strong>
           <p className="opacity-90">
-            Bộ 340d/93d cũ đã từng sử dụng — không dùng làm holdout. Holdout 6 tháng mới cần chứng minh chưa từng xem.
+            Bộ 340d/93d cũ đã từng sử dụng — không dùng làm holdout. Holdout 6 tháng mới cần chứng
+            minh chưa từng xem.
           </p>
         </div>
       </div>
@@ -206,19 +213,28 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
       )}
 
       {/* 4 Stat Strip */}
-      <section aria-label="Tóm tắt độ phủ dữ liệu" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section
+        aria-label="Tóm tắt độ phủ dữ liệu"
+        className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
+      >
         <article className="flex flex-col gap-1 rounded-xl border border-border-base bg-surface-1 p-4">
           <span className="text-[11px] font-semibold text-text-muted">Độ phủ lịch sử đo được</span>
           <div className="font-mono text-xl font-bold text-text-primary tabular-nums">
             {loading ? '—' : coverageSummary.spanLabel}
           </div>
           <span className="text-[11px] text-text-muted">
-            {loading ? 'Đang truy vấn DB...' : coverageSummary.subLabel}
+            {loading ? (
+              <ShimmerText active>Đang truy vấn DB...</ShimmerText>
+            ) : (
+              coverageSummary.subLabel
+            )}
           </span>
         </article>
 
         <article className="flex flex-col gap-1 rounded-xl border border-border-base bg-surface-1 p-4">
-          <span className="text-[11px] font-semibold text-text-muted">Funding / Swap / Spread lịch sử</span>
+          <span className="text-[11px] font-semibold text-text-muted">
+            Funding / Swap / Spread lịch sử
+          </span>
           <div className="font-mono text-xl font-bold text-[var(--warn-text)]">
             {loading ? '—' : 'Thiếu chuỗi lịch sử'}
           </div>
@@ -239,36 +255,43 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
             <HardDrive size={14} className="text-text-muted" aria-hidden="true" />
           </div>
           <div className="font-mono text-xl font-bold text-text-primary">Chưa đo</div>
-          <span className="text-[11px] text-text-muted">Chạy pg_total_relation_size khi được phép</span>
+          <span className="text-[11px] text-text-muted">
+            Chạy pg_total_relation_size khi được phép
+          </span>
         </article>
       </section>
 
       {/* Capability Status Cards (Funding / Spread / Swap) */}
-      <section aria-label="Tình trạng chuỗi chi phí lịch sử" className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        {[
-          { title: 'Funding lịch sử (MEXC)', field: data?.funding },
-          { title: 'Tick Spread lịch sử', field: data?.spread },
-          { title: 'Swap lịch sử (Exness)', field: data?.swap },
-        ].map((cap) => (
-          <article
-            key={cap.title}
-            className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-3.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-text-primary">{cap.title}</span>
-              <CapabilityBadge field={cap.field} />
-            </div>
-            <p className="text-[11px] leading-relaxed text-text-muted">
-              {cap.field?.reason ?? 'Đang kiểm tra từ /api/data/coverage...'}
-            </p>
-            {cap.field?.source && (
-              <span className="mt-auto font-mono text-[10px] text-text-muted">
-                Nguồn: {cap.field.source}
-              </span>
-            )}
-          </article>
-        ))}
-      </section>
+      <ScrollReveal>
+        <section
+          aria-label="Tình trạng chuỗi chi phí lịch sử"
+          className="grid grid-cols-1 gap-3 md:grid-cols-3"
+        >
+          {[
+            { title: 'Funding lịch sử (MEXC)', field: data?.funding },
+            { title: 'Tick Spread lịch sử', field: data?.spread },
+            { title: 'Swap lịch sử (Exness)', field: data?.swap },
+          ].map((cap) => (
+            <article
+              key={cap.title}
+              className="flex flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-text-primary">{cap.title}</span>
+                <CapabilityBadge field={cap.field} />
+              </div>
+              <p className="text-[11px] leading-relaxed text-text-muted">
+                {cap.field?.reason ?? 'Đang kiểm tra từ /api/data/coverage...'}
+              </p>
+              {cap.field?.source && (
+                <span className="mt-auto font-mono text-[10px] text-text-muted">
+                  Nguồn: {cap.field.source}
+                </span>
+              )}
+            </article>
+          ))}
+        </section>
+      </ScrollReveal>
 
       {/* Filter Bar & Candle Coverage Table */}
       <section className="overflow-hidden rounded-xl border border-border-base bg-surface-1">
@@ -283,7 +306,11 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
           <div className="flex flex-wrap items-center gap-2">
             {/* Search */}
             <label className="relative flex items-center">
-              <Search size={13} className="pointer-events-none absolute left-2.5 text-text-muted" aria-hidden="true" />
+              <Search
+                size={13}
+                className="pointer-events-none absolute left-2.5 text-text-muted"
+                aria-hidden="true"
+              />
               <input
                 type="search"
                 value={search}
@@ -462,7 +489,8 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                         {fmtDateOnly(row.min_time)} → {fmtDateOnly(row.max_time)}
                       </span>
                       <span className="font-bold text-text-primary">
-                        {row.count.toLocaleString('en-US')} nến ({formatYearsSpan(row.min_time, row.max_time)})
+                        {row.count.toLocaleString('en-US')} nến (
+                        {formatYearsSpan(row.min_time, row.max_time)})
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-[11px] text-text-muted">

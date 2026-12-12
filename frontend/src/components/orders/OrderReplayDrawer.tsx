@@ -11,8 +11,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Drawer } from '../Drawer';
+import { ShimmerText } from '../sen/ThinkingStatus';
 import { EnvironmentBadge } from '../shell/EnvironmentBadge';
-import { fetchBrainTraceDetail, fetchUnifiedOrderCandles, formatAccountMoney } from '../../lib/c7-api';
+import {
+  fetchBrainTraceDetail,
+  fetchUnifiedOrderCandles,
+  formatAccountMoney,
+} from '../../lib/c7-api';
 import { extractSetupQuality } from '../../lib/setup-quality';
 import {
   formatOrderTimestamp,
@@ -237,14 +242,7 @@ function ReplayCandlestickSvg({
         return (
           <g key={c.time}>
             <line x1={x} y1={yHigh} x2={x} y2={yLow} stroke={color} strokeWidth={1.2} />
-            <rect
-              x={x - bodyW / 2}
-              y={yTop}
-              width={bodyW}
-              height={rectH}
-              fill={color}
-              rx={1}
-            />
+            <rect x={x - bodyW / 2} y={yTop} width={bodyW} height={rectH} fill={color} rx={1} />
           </g>
         );
       })}
@@ -373,10 +371,7 @@ export function OrderReplayDrawer({
 
   const isShadow = order.environment === 'shadow';
   const rowCurrency = order.market === 'futures' ? 'USDT' : 'USD';
-  const liveMark =
-    typeof order.current_price === 'number'
-      ? order.current_price
-      : apiCurrentPrice;
+  const liveMark = typeof order.current_price === 'number' ? order.current_price : apiCurrentPrice;
   const computedLiveFloatingR = (() => {
     if (!isShadow || order.closed_at !== null) return null;
     if (typeof order.floating_r === 'number') return order.floating_r;
@@ -398,9 +393,7 @@ export function OrderReplayDrawer({
   const readOnlyLive = isReadOnlyLiveOrder(order);
   const statusGroup = normalizeOrderStatusGroup(order.status, order);
   const envBadgeType =
-    order.environment === 'paper' ||
-    order.environment === 'demo' ||
-    order.environment === 'shadow'
+    order.environment === 'paper' || order.environment === 'demo' || order.environment === 'shadow'
       ? order.environment
       : 'stopped';
   const envBadgeLabel =
@@ -413,10 +406,7 @@ export function OrderReplayDrawer({
   const qSummary = extractSetupQuality(traceFeatures);
 
   return (
-    <Drawer
-      label={`Chi tiết lệnh và replay ${order.ticket ?? order.id}`}
-      onClose={onClose}
-    >
+    <Drawer label={`Chi tiết lệnh và replay ${order.ticket ?? order.id}`} onClose={onClose}>
       <div className="flex flex-col gap-4">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-border-base pb-3">
@@ -445,7 +435,9 @@ export function OrderReplayDrawer({
             </div>
             <p className="mt-1 font-mono text-xs text-text-muted">
               {formatOrderTimestamp(order.opened_at, tzMode, activeTimeZone)} →{' '}
-              {order.closed_at ? formatOrderTimestamp(order.closed_at, tzMode, activeTimeZone) : 'Chưa đóng'}
+              {order.closed_at
+                ? formatOrderTimestamp(order.closed_at, tzMode, activeTimeZone)
+                : 'Chưa đóng'}
             </p>
           </div>
           <button
@@ -462,7 +454,8 @@ export function OrderReplayDrawer({
           <div className="flex items-center gap-2 rounded-lg border border-bear-border bg-bear-bg px-3 py-2 text-xs text-[var(--bear-text)]">
             <Lock size={14} className="shrink-0" aria-hidden="true" />
             <span>
-              <strong>Lịch sử Exness Live (Chỉ đọc):</strong> Chỉ hiển thị để đối soát; mọi thao tác mở/đóng/sửa lệnh Live đều bị khóa.
+              <strong>Lịch sử Exness Live (Chỉ đọc):</strong> Chỉ hiển thị để đối soát; mọi thao tác
+              mở/đóng/sửa lệnh Live đều bị khóa.
             </span>
           </div>
         )}
@@ -478,7 +471,9 @@ export function OrderReplayDrawer({
                 </>
               ) : (
                 <>
-                  <strong>Lệnh Shadow đang chạy ngầm:</strong> Tín hiệu thật từng bị chặn ({order.reason ?? 'cổng bảo vệ'}), bot vẫn theo dõi nến đóng cho tới khi chạm SL, TP hoặc đủ 30 nến.
+                  <strong>Lệnh Shadow đang chạy ngầm:</strong> Tín hiệu thật từng bị chặn (
+                  {order.reason ?? 'cổng bảo vệ'}), bot vẫn theo dõi nến đóng cho tới khi chạm SL,
+                  TP hoặc đủ 30 nến.
                 </>
               )}
             </span>
@@ -499,9 +494,7 @@ export function OrderReplayDrawer({
               }`}
             >
               {isShadow ? (
-                <span className="font-sans text-xs font-medium text-text-muted">
-                  Không đặt vốn
-                </span>
+                <span className="font-sans text-xs font-medium text-text-muted">Không đặt vốn</span>
               ) : (
                 formatAccountMoney(order.net_pnl, rowCurrency, { signed: true })
               )}
@@ -537,24 +530,22 @@ export function OrderReplayDrawer({
                 traceLoading ? 'text-text-muted' : qSummary.style.textClass
               }`}
             >
-              {traceLoading
-                ? '…'
-                : qSummary.q !== null
-                  ? qSummary.q.toFixed(2)
-                  : '—'}
+              {traceLoading ? '…' : qSummary.q !== null ? qSummary.q.toFixed(2) : '—'}
             </div>
             <div className="mt-0.5 text-[11px] text-text-muted">
-              {traceLoading
-                ? 'Đang tải…'
-                : qSummary.q !== null
-                  ? `${qSummary.style.gradeLabel}${
-                      qSummary.penalty
-                        ? qSummary.penalty.isHalved
-                          ? ' (÷2 Phí/1R)'
-                          : ' (Giảm Phí/1R)'
-                        : ''
-                    }`
-                  : 'Lệnh cũ (chưa có Q)'}
+              {traceLoading ? (
+                <ShimmerText active>Đang tải…</ShimmerText>
+              ) : qSummary.q !== null ? (
+                `${qSummary.style.gradeLabel}${
+                  qSummary.penalty
+                    ? qSummary.penalty.isHalved
+                      ? ' (÷2 Phí/1R)'
+                      : ' (Giảm Phí/1R)'
+                    : ''
+                }`
+              ) : (
+                'Lệnh cũ (chưa có Q)'
+              )}
             </div>
           </div>
 
@@ -620,33 +611,23 @@ export function OrderReplayDrawer({
                   {qSummary.penalty.prePenaltyQ !== null
                     ? qSummary.penalty.prePenaltyQ.toFixed(2)
                     : '—'}{' '}
-                  → {qSummary.penalty.isHalved ? '÷2' : `×${qSummary.penalty.factor.toFixed(2)}`}{' '}
-                  do Phí/1R {qSummary.penalty.costToRiskPct.toFixed(1)}% &gt; 8%
+                  → {qSummary.penalty.isHalved ? '÷2' : `×${qSummary.penalty.factor.toFixed(2)}`} do
+                  Phí/1R {qSummary.penalty.costToRiskPct.toFixed(1)}% &gt; 8%
                 </span>
               ) : (
                 <span>
                   4 trụ cột: Pha{' '}
-                  {qSummary.pillars[0].score !== null
-                    ? qSummary.pillars[0].score.toFixed(2)
-                    : '—'}{' '}
+                  {qSummary.pillars[0].score !== null ? qSummary.pillars[0].score.toFixed(2) : '—'}{' '}
                   · Cấu trúc{' '}
-                  {qSummary.pillars[1].score !== null
-                    ? qSummary.pillars[1].score.toFixed(2)
-                    : '—'}{' '}
+                  {qSummary.pillars[1].score !== null ? qSummary.pillars[1].score.toFixed(2) : '—'}{' '}
                   · Nến{' '}
-                  {qSummary.pillars[2].score !== null
-                    ? qSummary.pillars[2].score.toFixed(2)
-                    : '—'}{' '}
+                  {qSummary.pillars[2].score !== null ? qSummary.pillars[2].score.toFixed(2) : '—'}{' '}
                   · Hợp lưu{' '}
-                  {qSummary.pillars[3].score !== null
-                    ? qSummary.pillars[3].score.toFixed(2)
-                    : '—'}
+                  {qSummary.pillars[3].score !== null ? qSummary.pillars[3].score.toFixed(2) : '—'}
                 </span>
               )
             ) : (
-              <span className="text-text-muted">
-                Chưa có dữ liệu 4 trụ cột cho lệnh cũ
-              </span>
+              <span className="text-text-muted">Chưa có dữ liệu 4 trụ cột cho lệnh cũ</span>
             )}
           </div>
         </div>

@@ -1,4 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
+import { toggleThemeWithCircleReveal } from '../../lib/theme-reveal';
 import type {
   AccountCapitalsMap,
   ForexAccountsMap,
@@ -169,12 +171,7 @@ export function AppShell({
 
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (
-        tag === 'INPUT' ||
-        tag === 'TEXTAREA' ||
-        tag === 'SELECT' ||
-        target?.isContentEditable
-      ) {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
         return;
       }
 
@@ -243,7 +240,13 @@ export function AppShell({
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenCmdk={() => setCmdkOpen(true)}
           onChangeEnvFilter={onChangeEnvFilter}
-          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          onToggleTheme={(triggerEl) =>
+            toggleThemeWithCircleReveal(triggerEl, () => {
+              flushSync(() => {
+                setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+              });
+            })
+          }
           onOpenHaltModal={() => setHaltOpen(true)}
           onOpenRiskPage={() => handleNavigate('risk')}
           onOpenControlModal={handleOpenControlModal}

@@ -1,12 +1,7 @@
-import {
-  CheckCircle2,
-  Clock,
-  Lock,
-  ShieldAlert,
-  TrendingUp,
-  XCircle,
-} from 'lucide-react';
+import { CheckCircle2, Clock, Lock, ShieldAlert, TrendingUp, XCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { ScrollReveal } from '../components/sen/ScrollReveal';
+import { ShimmerText } from '../components/sen/ThinkingStatus';
 import { STRATEGY_ORDER } from '../lib/brain-data';
 import { fetchBrainStrategies, type BrainStrategyApiItem } from '../lib/c7-api';
 import type { StrategyId } from '../types/brain';
@@ -43,7 +38,11 @@ function buildGateConditions(forwardDays: number | null): GateCondition[] {
     expected: `>= ${target} ngày liên tục`,
     status: forwardDays === null ? 'unavailable' : forwardDays >= target ? 'pass' : 'insufficient',
     statusLabel:
-      forwardDays === null ? 'unavailable' : forwardDays >= target ? 'Đạt' : `Chưa đủ ${target} ngày`,
+      forwardDays === null
+        ? 'unavailable'
+        : forwardDays >= target
+          ? 'Đạt'
+          : `Chưa đủ ${target} ngày`,
     progressPct: forwardDays === null ? undefined : Math.min(100, (forwardDays / target) * 100),
   });
   const na = (id: string, label: string, expected: string): GateCondition => ({
@@ -128,13 +127,7 @@ function loadToggles(): StrategyEnvToggles {
   }
 }
 
-function GateBadge({
-  status,
-  label,
-}: {
-  status: GateConditionStatus;
-  label: string;
-}) {
+function GateBadge({ status, label }: { status: GateConditionStatus; label: string }) {
   if (status === 'pass') {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 font-mono text-[11px] font-semibold text-bull whitespace-nowrap">
@@ -164,10 +157,7 @@ interface StrategyRegistryPageProps {
   onNavigate: (page: ShellPageId) => void;
 }
 
-export function StrategyRegistryPage({
-  haltedAll,
-  onNavigate,
-}: StrategyRegistryPageProps) {
+export function StrategyRegistryPage({ haltedAll, onNavigate }: StrategyRegistryPageProps) {
   const [toggles, setToggles] = useState<StrategyEnvToggles>(loadToggles);
   const [liveStats, setLiveStats] = useState<Record<string, BrainStrategyApiItem>>({});
   const [statsState, setStatsState] = useState<'loading' | 'ok' | 'empty' | 'error'>('loading');
@@ -224,7 +214,8 @@ export function StrategyRegistryPage({
             Strategy Registry &amp; Cổng Kiểm Chứng
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            Plugin chiến thuật lắp ghép · &le; 4 tham số/cấu hình · Bật/tắt chiến thuật theo PAPER / DEMO / SHADOW (Start/Stop Live tại Rủi ro &amp; Dừng)
+            Plugin chiến thuật lắp ghép · &le; 4 tham số/cấu hình · Bật/tắt chiến thuật theo PAPER /
+            DEMO / SHADOW (Start/Stop Live tại Rủi ro &amp; Dừng)
           </p>
         </div>
 
@@ -245,7 +236,8 @@ export function StrategyRegistryPage({
           <div className="flex items-center gap-2">
             <ShieldAlert size={16} className="shrink-0" aria-hidden="true" />
             <span>
-              <strong>HALT ALL đang bật:</strong> Quyền thực thi lệnh mới bị khóa trên mọi môi trường (tách biệt với kết quả validation).
+              <strong>HALT ALL đang bật:</strong> Quyền thực thi lệnh mới bị khóa trên mọi môi
+              trường (tách biệt với kết quả validation).
             </span>
           </div>
           <button
@@ -259,89 +251,93 @@ export function StrategyRegistryPage({
       )}
 
       {/* Pre-registered Validation Gate */}
-      <section
-        aria-label="Cổng kiểm chứng đặt trước"
-        className="overflow-hidden rounded-xl border border-border-base bg-surface-1"
-      >
-        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border-base px-4 py-3">
-          <div>
-            <h2 className="font-display text-sm font-bold text-text-primary">
-              Cổng Kiểm Chứng Đặt Trước (Khóa bằng version/hash)
-            </h2>
-            <p className="mt-0.5 text-xs text-text-muted">
-              Không nới ngưỡng sau khi xem kết quả · Đạt cổng vẫn không tự bật Live · Chỉ số chưa có API hiển thị unavailable
-            </p>
-          </div>
-        </div>
-
-        {/* Desktop / Tablet Table */}
-        <div className="hidden overflow-x-auto sm:block">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">
-                <th className="px-4 py-2.5">Điều kiện cổng</th>
-                <th className="px-4 py-2.5">Quan sát hiện tại</th>
-                <th className="px-4 py-2.5">Ngưỡng bắt buộc</th>
-                <th className="px-4 py-2.5 text-right">Trạng thái</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border-subtle">
-              {gateConditions.map((cond) => (
-                <tr key={cond.id} className="hover:bg-surface-2/60">
-                  <td className="px-4 py-3 font-medium text-text-primary">{cond.label}</td>
-                  <td className="px-4 py-3 font-mono text-text-secondary">
-                    <div>{cond.observed}</div>
-                    {typeof cond.progressPct === 'number' && (
-                      <div
-                        className="mt-1.5 h-1.5 w-44 overflow-hidden rounded-full bg-surface-3"
-                        aria-label={`Tiến độ ${cond.progressPct}%`}
-                      >
-                        <div
-                          className="h-full rounded-full bg-[var(--warn)]"
-                          style={{ width: `${Math.min(100, cond.progressPct)}%` }}
-                        />
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-text-secondary">{cond.expected}</td>
-                  <td className="px-4 py-3 text-right">
-                    <GateBadge status={cond.status} label={cond.statusLabel} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Mobile Cards */}
-        <div className="flex flex-col divide-y divide-border-subtle sm:hidden">
-          {gateConditions.map((cond) => (
-            <div key={cond.id} className="flex flex-col gap-1.5 p-3.5 text-xs">
-              <div className="flex items-start justify-between gap-2">
-                <strong className="font-medium text-text-primary">{cond.label}</strong>
-                <GateBadge status={cond.status} label={cond.statusLabel} />
-              </div>
-              <div className="font-mono text-[11px] text-text-secondary">
-                Quan sát: {cond.observed}
-              </div>
-              {typeof cond.progressPct === 'number' && (
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
-                  <div
-                    className="h-full rounded-full bg-[var(--warn)]"
-                    style={{ width: `${Math.min(100, cond.progressPct)}%` }}
-                  />
-                </div>
-              )}
-              <div className="font-mono text-[11px] text-text-muted">
-                Ngưỡng: {cond.expected}
-              </div>
+      <ScrollReveal>
+        <section
+          aria-label="Cổng kiểm chứng đặt trước"
+          className="overflow-hidden rounded-xl border border-border-base bg-surface-1"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border-base px-4 py-3">
+            <div>
+              <h2 className="font-display text-sm font-bold text-text-primary">
+                Cổng Kiểm Chứng Đặt Trước (Khóa bằng version/hash)
+              </h2>
+              <p className="mt-0.5 text-xs text-text-muted">
+                Không nới ngưỡng sau khi xem kết quả · Đạt cổng vẫn không tự bật Live · Chỉ số chưa
+                có API hiển thị unavailable
+              </p>
             </div>
-          ))}
-        </div>
-      </section>
+          </div>
+
+          {/* Desktop / Tablet Table */}
+          <div className="hidden overflow-x-auto sm:block">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">
+                  <th className="px-4 py-2.5">Điều kiện cổng</th>
+                  <th className="px-4 py-2.5">Quan sát hiện tại</th>
+                  <th className="px-4 py-2.5">Ngưỡng bắt buộc</th>
+                  <th className="px-4 py-2.5 text-right">Trạng thái</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle">
+                {gateConditions.map((cond) => (
+                  <tr key={cond.id} className="hover:bg-surface-2/60">
+                    <td className="px-4 py-3 font-medium text-text-primary">{cond.label}</td>
+                    <td className="px-4 py-3 font-mono text-text-secondary">
+                      <div>{cond.observed}</div>
+                      {typeof cond.progressPct === 'number' && (
+                        <div
+                          className="mt-1.5 h-1.5 w-44 overflow-hidden rounded-full bg-surface-3"
+                          aria-label={`Tiến độ ${cond.progressPct}%`}
+                        >
+                          <div
+                            className="h-full rounded-full bg-[var(--warn)]"
+                            style={{ width: `${Math.min(100, cond.progressPct)}%` }}
+                          />
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-text-secondary">{cond.expected}</td>
+                    <td className="px-4 py-3 text-right">
+                      <GateBadge status={cond.status} label={cond.statusLabel} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile Cards */}
+          <div className="flex flex-col divide-y divide-border-subtle sm:hidden">
+            {gateConditions.map((cond) => (
+              <div key={cond.id} className="flex flex-col gap-1.5 p-3.5 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <strong className="font-medium text-text-primary">{cond.label}</strong>
+                  <GateBadge status={cond.status} label={cond.statusLabel} />
+                </div>
+                <div className="font-mono text-[11px] text-text-secondary">
+                  Quan sát: {cond.observed}
+                </div>
+                {typeof cond.progressPct === 'number' && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
+                    <div
+                      className="h-full rounded-full bg-[var(--warn)]"
+                      style={{ width: `${Math.min(100, cond.progressPct)}%` }}
+                    />
+                  </div>
+                )}
+                <div className="font-mono text-[11px] text-text-muted">Ngưỡng: {cond.expected}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </ScrollReveal>
 
       {statsState === 'error' && (
-        <div role="alert" className="rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]">
+        <div
+          role="alert"
+          className="rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]"
+        >
           Lỗi API /api/brain/strategies: {statsError}
         </div>
       )}
@@ -380,7 +376,11 @@ export function StrategyRegistryPage({
                     ? `Động vs 2R cố định (${live.baseline_2r_comparison.samples} mẫu): ${live.baseline_2r_comparison.dynamic_mean_r?.toFixed(2) ?? '—'}R vs ${live.baseline_2r_comparison.baseline_mean_r?.toFixed(2) ?? '—'}R (Δ ${live.baseline_2r_comparison.delta_r !== null ? `${live.baseline_2r_comparison.delta_r >= 0 ? '+' : ''}${live.baseline_2r_comparison.delta_r.toFixed(2)}R` : '—'})`
                     : 'Động vs 2R cố định: đang tích luỹ mẫu đối chứng',
                 ]
-              : [statsState === 'loading' ? 'Đang tải…' : (statsError ?? 'unavailable: API không trả chiến thuật này')];
+              : [
+                  statsState === 'loading'
+                    ? 'Đang tải…'
+                    : (statsError ?? 'unavailable: API không trả chiến thuật này'),
+                ];
             return (
               <article
                 key={spec.id}
@@ -412,13 +412,12 @@ export function StrategyRegistryPage({
                   <div className="font-mono text-[11px] leading-relaxed text-text-secondary">
                     {spec.paramsCode}
                   </div>
-                  <div className="text-[11px] leading-relaxed text-text-muted">
-                    {spec.exitRule}
-                  </div>
+                  <div className="text-[11px] leading-relaxed text-text-muted">{spec.exitRule}</div>
                   {live?.execution_policy && (
                     <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px]">
                       <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
-                        Staging {live.execution_policy.entry_timeframe === 3600 ? 'H1' : 'M15'} ({live.execution_policy.max_wait_bars})
+                        Staging {live.execution_policy.entry_timeframe === 3600 ? 'H1' : 'M15'} (
+                        {live.execution_policy.max_wait_bars})
                       </span>
                       {live.execution_policy.room_to_run_min_r != null && (
                         <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
@@ -432,7 +431,8 @@ export function StrategyRegistryPage({
                       )}
                       {live.execution_policy.trail_enabled && (
                         <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
-                          Trail {live.execution_policy.trail_swing_only ? 'Swing H4' : 'BE'} ≥+{live.execution_policy.trail_activate_r}R
+                          Trail {live.execution_policy.trail_swing_only ? 'Swing H4' : 'BE'} ≥+
+                          {live.execution_policy.trail_activate_r}R
                         </span>
                       )}
                     </div>
@@ -443,8 +443,19 @@ export function StrategyRegistryPage({
                 <div className="flex flex-col items-start gap-1.5 text-xs lg:col-span-3">
                   <GateBadge
                     status={live ? 'insufficient' : 'unavailable'}
-                    label={live ? 'Chưa đạt cổng validation' : statsState === 'loading' ? 'Đang tải' : 'unavailable'}
+                    label={
+                      live
+                        ? 'Chưa đạt cổng validation'
+                        : statsState === 'loading'
+                          ? 'Đang tải'
+                          : 'unavailable'
+                    }
                   />
+                  {statsState === 'loading' && (
+                    <ShimmerText active className="text-[11px] font-semibold">
+                      Đang đồng bộ thống kê chiến thuật…
+                    </ShimmerText>
+                  )}
                   <div className="flex flex-col gap-0.5 text-[11px] text-text-muted">
                     {dynamicLines.map((line) => (
                       <span key={line}>{line}</span>

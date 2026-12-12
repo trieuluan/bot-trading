@@ -24,7 +24,7 @@ interface GlobalTopbarProps {
   onOpenMobileMenu: () => void;
   onOpenCmdk: () => void;
   onChangeEnvFilter: (env: EnvFilter) => void;
-  onToggleTheme: () => void;
+  onToggleTheme: (triggerEl?: HTMLElement | null) => void;
   onOpenHaltModal: () => void;
   onOpenRiskPage?: () => void;
   onOpenControlModal?: (env: RuntimeEnvId, action: 'start' | 'stop') => void;
@@ -33,7 +33,11 @@ interface GlobalTopbarProps {
 const MARKET_SCOPE_OPTIONS: { id: EnvFilter; label: string; title: string }[] = [
   { id: 'all', label: 'Tất cả', title: 'Xem cả 21 cặp Crypto Futures và Forex & Vàng' },
   { id: 'paper', label: 'Crypto Futures', title: 'Chỉ lọc 10 cặp MEXC Futures (Paper USDT)' },
-  { id: 'demo', label: 'Forex & Vàng', title: 'Chỉ lọc 11 cặp Exness Forex & Vàng (Demo / Live USD)' },
+  {
+    id: 'demo',
+    label: 'Forex & Vàng',
+    title: 'Chỉ lọc 11 cặp Exness Forex & Vàng (Demo / Live USD)',
+  },
 ];
 
 const PAGES_WITH_MARKET_SCOPE = new Set<ShellPageId>([
@@ -83,8 +87,14 @@ export function GlobalTopbar({
   const liveCap = accountCapitals?.forex_live;
   const demoTitleCap = demoCap?.equity ?? demoCap?.balance;
   const liveTitleCap = liveCap?.equity ?? liveCap?.balance;
-  const demoCapHint = demoTitleCap != null ? ` (${formatAccountMoney(demoTitleCap, demoCap?.currency ?? 'USD')})` : '';
-  const liveCapHint = liveTitleCap != null ? ` (${formatAccountMoney(liveTitleCap, liveCap?.currency ?? 'USD')})` : '';
+  const demoCapHint =
+    demoTitleCap != null
+      ? ` (${formatAccountMoney(demoTitleCap, demoCap?.currency ?? 'USD')})`
+      : '';
+  const liveCapHint =
+    liveTitleCap != null
+      ? ` (${formatAccountMoney(liveTitleCap, liveCap?.currency ?? 'USD')})`
+      : '';
 
   return (
     <header className="sticky top-0 z-30 flex min-h-[var(--topbar-h)] items-center justify-between gap-2 border-b border-border-base bg-surface-1 px-3 py-1.5 lg:px-5">
@@ -172,15 +182,13 @@ export function GlobalTopbar({
           >
             <span
               className={`size-1.5 shrink-0 rounded-full ${
-                demoRunning
-                  ? 'bg-bull'
-                  : demoAttachedManage
-                    ? 'bg-[var(--warn)]'
-                    : 'bg-text-muted'
+                demoRunning ? 'bg-bull' : demoAttachedManage ? 'bg-[var(--warn)]' : 'bg-text-muted'
               }`}
               aria-hidden="true"
             />
-            <span>{demoRunning ? 'DEMO ● Chạy' : demoAttachedManage ? 'DEMO · Quản lý' : 'Bật DEMO'}</span>
+            <span>
+              {demoRunning ? 'DEMO ● Chạy' : demoAttachedManage ? 'DEMO · Quản lý' : 'Bật DEMO'}
+            </span>
           </button>
 
           <button
@@ -215,7 +223,9 @@ export function GlobalTopbar({
               }`}
               aria-hidden="true"
             />
-            <span>{liveRunning ? 'LIVE ● TIỀN THẬT' : liveAttachedManage ? 'LIVE · Quản lý' : 'LIVE'}</span>
+            <span>
+              {liveRunning ? 'LIVE ● TIỀN THẬT' : liveAttachedManage ? 'LIVE · Quản lý' : 'LIVE'}
+            </span>
           </button>
         </div>
 
@@ -302,7 +312,7 @@ export function GlobalTopbar({
 
         <button
           type="button"
-          onClick={onToggleTheme}
+          onClick={(e) => onToggleTheme(e.currentTarget)}
           aria-label="Chuyển Dark / Light Mode"
           title={`Đổi chế độ ${theme === 'dark' ? 'Sáng' : 'Tối'} (Phím T)`}
           className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary transition-colors hover:bg-surface-3 hover:text-text-primary sm:size-9 sm:min-h-0 sm:min-w-0"

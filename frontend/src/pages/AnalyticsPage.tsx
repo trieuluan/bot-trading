@@ -10,6 +10,8 @@ import {
   ShieldAlert,
   XCircle,
 } from 'lucide-react';
+import { StretchyTabs } from '../components/sen/StretchyTabs';
+import { ShimmerText } from '../components/sen/ThinkingStatus';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import {
   fetchAnalyticsSummary,
@@ -44,13 +46,7 @@ interface AnalyticsPageProps {
 
 type AnalyticsTab = 'performance' | 'validation';
 
-function GateStatusPill({
-  status,
-  label,
-}: {
-  status: ValidationGateStatus;
-  label: string;
-}) {
+function GateStatusPill({ status, label }: { status: ValidationGateStatus; label: string }) {
   if (status === 'pass') {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--bull-text)] whitespace-nowrap">
@@ -118,8 +114,11 @@ function PerformanceEquitySvg({
   accountLabel: string;
   currency: string | null;
 }) {
-  const { activeOffsetLabel, formatDateTime: fmtDateTime, formatMonthDay: fmtMonthDay } =
-    useTimezone();
+  const {
+    activeOffsetLabel,
+    formatDateTime: fmtDateTime,
+    formatMonthDay: fmtMonthDay,
+  } = useTimezone();
   if (points.length < 2) {
     return (
       <div className="flex h-[180px] items-center justify-center rounded-lg border border-border-subtle bg-surface-2 px-4 text-xs text-text-muted">
@@ -142,8 +141,7 @@ function PerformanceEquitySvg({
   const minEq = rawMin - pad;
   const maxEq = rawMax + pad;
 
-  const xAt = (i: number) =>
-    padL + (i / Math.max(1, points.length - 1)) * (W - padL - padR);
+  const xAt = (i: number) => padL + (i / Math.max(1, points.length - 1)) * (W - padL - padR);
   const yAt = (v: number) =>
     padT + ((maxEq - v) / Math.max(1e-6, maxEq - minEq)) * (H - padT - padB);
 
@@ -206,12 +204,7 @@ function PerformanceEquitySvg({
             i === 0 || i === points.length - 1 || i === Math.floor(points.length / 2);
           return (
             <g key={i}>
-              <circle
-                cx={xAt(i)}
-                cy={yAt(p.equity)}
-                r={3}
-                fill="var(--info)"
-              />
+              <circle cx={xAt(i)} cy={yAt(p.equity)} r={3} fill="var(--info)" />
               {showLabel && (
                 <text
                   x={xAt(i)}
@@ -275,8 +268,7 @@ function ValidationEquityDrawdownSvg({ points }: { points: ValidationEquityPoint
   const maxEq = Math.max(...points.map((p) => p.equity)) + 120;
   const minDd = Math.min(...points.map((p) => p.drawdownPct), -8);
 
-  const xAt = (i: number) =>
-    padL + (i / Math.max(1, points.length - 1)) * (W - padL - padR);
+  const xAt = (i: number) => padL + (i / Math.max(1, points.length - 1)) * (W - padL - padR);
   const yEq = (v: number) =>
     eqTop + ((maxEq - v) / Math.max(1e-6, maxEq - minEq)) * (eqBottom - eqTop);
   const yDd = (dd: number) =>
@@ -418,10 +410,7 @@ function ValidationEquityDrawdownSvg({ points }: { points: ValidationEquityPoint
   );
 }
 
-function matchesAnalyticsScope(
-  acc: PortfolioAccountSummary,
-  envFilter: EnvFilter,
-): boolean {
+function matchesAnalyticsScope(acc: PortfolioAccountSummary, envFilter: EnvFilter): boolean {
   if (envFilter === 'all') return true;
   if (envFilter === 'paper') {
     return acc.environment === 'paper' || (acc.environment === 'shadow' && acc.currency === 'USDT');
@@ -491,7 +480,10 @@ export function AnalyticsPage({
   }, [loadAnalytics]);
 
   const accountsWithCurves = useMemo(
-    () => (data?.accounts ?? []).filter((a) => Array.isArray(a.equity_curve) && a.equity_curve.length >= 2),
+    () =>
+      (data?.accounts ?? []).filter(
+        (a) => Array.isArray(a.equity_curve) && a.equity_curve.length >= 2,
+      ),
     [data],
   );
   const activeCurveAccount = accountsWithCurves[selectedCurveIdx] ?? accountsWithCurves[0] ?? null;
@@ -507,43 +499,21 @@ export function AnalyticsPage({
             Hiệu suất &amp; Validation / Backtest
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            Expectancy, Fee Drag, cảnh báo mẫu thấp (n &lt; {threshold}) · Walk-Forward Purged, DSR/PBO, Holdout và Stress Slippage 2x/3x
+            Expectancy, Fee Drag, cảnh báo mẫu thấp (n &lt; {threshold}) · Walk-Forward Purged,
+            DSR/PBO, Holdout và Stress Slippage 2x/3x
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="tablist"
-            aria-label="Chế độ xem Hiệu suất và Validation"
-            className="inline-flex rounded-lg border border-border-base bg-surface-2 p-0.5"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'performance'}
-              onClick={() => setTab('performance')}
-              className={`min-h-[34px] rounded-md px-3 text-xs font-semibold transition-colors ${
-                tab === 'performance'
-                  ? 'bg-surface-1 text-text-primary shadow-sm'
-                  : 'text-text-muted hover:text-text-primary'
-              }`}
-            >
-              Hiệu suất Paper / Demo
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'validation'}
-              onClick={() => setTab('validation')}
-              className={`min-h-[34px] rounded-md px-3 text-xs font-semibold transition-colors ${
-                tab === 'validation'
-                  ? 'bg-surface-1 text-text-primary shadow-sm'
-                  : 'text-text-muted hover:text-text-primary'
-              }`}
-            >
-              Validation &amp; Backtest
-            </button>
-          </div>
+          <StretchyTabs
+            ariaLabel="Chế độ xem Hiệu suất và Validation"
+            value={tab}
+            onChange={setTab}
+            items={[
+              { id: 'performance', label: 'Hiệu suất Paper / Demo' },
+              { id: 'validation', label: 'Validation & Backtest' },
+            ]}
+          />
         </div>
       </div>
 
@@ -554,7 +524,9 @@ export function AnalyticsPage({
             <div className="flex items-start gap-2.5">
               <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
               <div>
-                <strong>Lưu ý dữ liệu chi phí &amp; tách biệt tài khoản:</strong> Các tài khoản khác tiền tệ (USDT vs USD) không cộng gộp. Forex Exness thiếu chuỗi swap lịch sử đầy đủ theo kỳ đóng; đọc quyền bật/tắt Live từ Rủi ro &amp; Dừng.
+                <strong>Lưu ý dữ liệu chi phí &amp; tách biệt tài khoản:</strong> Các tài khoản khác
+                tiền tệ (USDT vs USD) không cộng gộp. Forex Exness thiếu chuỗi swap lịch sử đầy đủ
+                theo kỳ đóng; đọc quyền bật/tắt Live từ Rủi ro &amp; Dừng.
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -611,16 +583,21 @@ export function AnalyticsPage({
 
           {loading ? (
             <div
-              className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+              className="flex flex-col gap-3"
               role="status"
               aria-label="Đang tải tóm tắt hiệu suất"
             >
-              {[0, 1, 2].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-44 animate-pulse rounded-xl border border-border-base bg-surface-1"
-                />
-              ))}
+              <ShimmerText active className="text-xs font-semibold">
+                Đang tổng hợp Expectancy R &amp; Fee Drag (tách riêng USDT / USD)…
+              </ShimmerText>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {[0, 1, 2].map((idx) => (
+                  <div
+                    key={idx}
+                    className="h-44 animate-pulse rounded-xl border border-border-base bg-surface-1"
+                  />
+                ))}
+              </div>
             </div>
           ) : !error && (!data || data.accounts.length === 0) ? (
             <div className="flex items-start gap-3 rounded-xl border border-border-base bg-surface-1 p-5 text-xs text-text-secondary">
@@ -670,7 +647,11 @@ export function AnalyticsPage({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <AccountEnvBadge env={acc.environment} liveControl={liveControl} haltedAll={haltedAll} />
+                          <AccountEnvBadge
+                            env={acc.environment}
+                            liveControl={liveControl}
+                            haltedAll={haltedAll}
+                          />
                           <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
                             n={acc.closed_trades}
                           </span>
@@ -786,7 +767,8 @@ export function AnalyticsPage({
                       Đường Vốn Theo Lệnh Đóng (Closed-Trade Balance)
                     </h2>
                     <p className="text-xs text-text-muted">
-                      Không cộng gộp tài khoản khác tiền tệ · Equity mark-to-market gắn cờ unavailable nếu thiếu mark mới
+                      Không cộng gộp tài khoản khác tiền tệ · Equity mark-to-market gắn cờ
+                      unavailable nếu thiếu mark mới
                     </p>
                   </div>
                   {accountsWithCurves.length > 1 && (
@@ -817,7 +799,8 @@ export function AnalyticsPage({
                   />
                 ) : (
                   <div className="rounded-lg border border-border-subtle bg-surface-2 p-4 text-xs text-text-muted">
-                    Các tài khoản đang lọc chưa có chuỗi đường vốn đóng lệnh hợp lệ (`equity_curve: unavailable`).
+                    Các tài khoản đang lọc chưa có chuỗi đường vốn đóng lệnh hợp lệ (`equity_curve:
+                    unavailable`).
                   </div>
                 )}
               </section>
@@ -831,9 +814,7 @@ export function AnalyticsPage({
             <div className="flex items-start gap-2.5">
               <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
               <div>
-                <strong>
-                  DỮ LIỆU MINH HỌA (Không phải kết quả thực hay bằng chứng Holdout):
-                </strong>{' '}
+                <strong>DỮ LIỆU MINH HỌA (Không phải kết quả thực hay bằng chứng Holdout):</strong>{' '}
                 Holdout cuối: {vr.holdoutStatus} · Universe: {vr.universe} · Cost profile:{' '}
                 {vr.costProfile}
               </div>
@@ -853,9 +834,7 @@ export function AnalyticsPage({
             className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
           >
             <article className="rounded-xl border border-border-base bg-surface-1 p-4">
-              <div className="text-[11px] font-medium text-text-muted">
-                Equity OOS (Minh họa)
-              </div>
+              <div className="text-[11px] font-medium text-text-muted">Equity OOS (Minh họa)</div>
               <div className="mt-1 font-mono text-xl font-bold text-[var(--bull-text)] tabular-nums">
                 {formatUsdSigned(vr.summary.equityEnd)}
               </div>
@@ -865,9 +844,7 @@ export function AnalyticsPage({
             </article>
 
             <article className="rounded-xl border border-border-base bg-surface-1 p-4">
-              <div className="text-[11px] font-medium text-text-muted">
-                Max Drawdown (Minh họa)
-              </div>
+              <div className="text-[11px] font-medium text-text-muted">Max Drawdown (Minh họa)</div>
               <div className="mt-1 font-mono text-xl font-bold text-[var(--bear-text)] tabular-nums">
                 {vr.summary.maxDrawdownPct}%
               </div>
@@ -877,9 +854,7 @@ export function AnalyticsPage({
             </article>
 
             <article className="rounded-xl border border-border-base bg-surface-1 p-4">
-              <div className="text-[11px] font-medium text-text-muted">
-                DSR / PBO (Minh họa)
-              </div>
+              <div className="text-[11px] font-medium text-text-muted">DSR / PBO (Minh họa)</div>
               <div className="mt-1 font-mono text-xl font-bold text-text-primary tabular-nums">
                 {vr.summary.dsr} / {vr.summary.pboPct}%
               </div>
@@ -909,7 +884,8 @@ export function AnalyticsPage({
                   Cổng Kiểm Chứng Đặt Trước (Khóa bằng version/hash)
                 </h2>
                 <p className="text-xs text-text-muted">
-                  Không nới ngưỡng sau khi xem kết quả · Đạt cổng vẫn không tự bật Live · Chỉ số mẫu hiện tại là Dữ liệu minh họa
+                  Không nới ngưỡng sau khi xem kết quả · Đạt cổng vẫn không tự bật Live · Chỉ số mẫu
+                  hiện tại là Dữ liệu minh họa
                 </p>
               </div>
               <span className="rounded border border-warn-border bg-warn-bg px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--warn-text)]">
@@ -930,9 +906,7 @@ export function AnalyticsPage({
                 <tbody className="divide-y divide-border-subtle">
                   {vr.gates.map((g) => (
                     <tr key={g.id}>
-                      <td className="py-2.5 pr-3 font-semibold text-text-primary">
-                        {g.title}
-                      </td>
+                      <td className="py-2.5 pr-3 font-semibold text-text-primary">{g.title}</td>
                       <td className="py-2.5 pr-3 text-text-secondary">
                         <div>{g.observed}</div>
                         {typeof g.progressPct === 'number' && (
@@ -972,7 +946,8 @@ export function AnalyticsPage({
                   Đường Vốn &amp; Drawdown OOS (Dữ liệu minh họa · Walk-Forward)
                 </h2>
                 <p className="text-xs text-text-muted">
-                  Signal close → next open, gap stop theo open, ưu tiên SL khi cùng nến, không mô phỏng thanh khoản ngoài spec
+                  Signal close → next open, gap stop theo open, ưu tiên SL khi cùng nến, không mô
+                  phỏng thanh khoản ngoài spec
                 </p>
               </div>
               <span className="rounded border border-warn-border bg-warn-bg px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--warn-text)]">
@@ -1009,18 +984,12 @@ export function AnalyticsPage({
                   <tbody className="divide-y divide-border-subtle">
                     {vr.folds.map((fl) => (
                       <tr key={fl.fold}>
-                        <td className="py-2 pr-2 font-semibold text-text-primary">
-                          {fl.fold}
-                        </td>
+                        <td className="py-2 pr-2 font-semibold text-text-primary">{fl.fold}</td>
                         <td className="py-2 pr-2 font-mono text-[11px] text-text-secondary whitespace-nowrap">
                           {fl.trainRange} → {fl.testRange}
                         </td>
-                        <td className="py-2 pr-2 text-[11px] text-text-muted">
-                          {fl.purgeEmbargo}
-                        </td>
-                        <td className="py-2 pr-2 text-right font-mono tabular-nums">
-                          {fl.trades}
-                        </td>
+                        <td className="py-2 pr-2 text-[11px] text-text-muted">{fl.purgeEmbargo}</td>
+                        <td className="py-2 pr-2 text-right font-mono tabular-nums">{fl.trades}</td>
                         <td className="py-2 pr-2 text-right font-mono font-semibold text-[var(--bull-text)] tabular-nums">
                           +{fl.returnPct.toFixed(2)}%
                         </td>
