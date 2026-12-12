@@ -295,6 +295,21 @@ export function EmbeddedBotBrain({
             ariaLabel="Chọn chiến thuật đánh giá"
             value={selectedStrategyId}
             onChange={onSelectStrategy}
+            wrapTab={(item, tabButton) => {
+              const sEval =
+                item.id === selectedStrategyId && evaluationOverride
+                  ? evaluationOverride
+                  : overview.evaluations[item.id];
+              return (
+                <InfoTooltip
+                  spec={strategyTooltip(item.id, sEval.timeframe)}
+                  pinOnClick={false}
+                  className="inline-flex"
+                >
+                  {tabButton}
+                </InfoTooltip>
+              );
+            }}
             items={STRATEGY_ORDER.map((id) => {
               const sMeta = STRATEGIES[id];
               const sEval =
@@ -304,14 +319,12 @@ export function EmbeddedBotBrain({
               return {
                 id,
                 label: (
-                  <InfoTooltip spec={strategyTooltip(id, sEval.timeframe)}>
-                    <span className="inline-flex items-center gap-2">
-                      <span>
-                        {sMeta.name} ({sEval.timeframe})
-                      </span>
-                      <EvalStateBadge state={sEval.state} label={formatEvalStateVi(sEval.state)} />
+                  <span className="inline-flex items-center gap-2">
+                    <span>
+                      {sMeta.name} ({sEval.timeframe})
                     </span>
-                  </InfoTooltip>
+                    <EvalStateBadge state={sEval.state} label={formatEvalStateVi(sEval.state)} />
+                  </span>
                 ),
               };
             })}

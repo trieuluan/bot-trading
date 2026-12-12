@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 
 export interface StretchyTabItem<T extends string> {
   id: T;
@@ -12,6 +20,7 @@ interface StretchyTabsProps<T extends string> {
   ariaLabel: string;
   className?: string;
   tabClassName?: string;
+  wrapTab?: (item: StretchyTabItem<T>, tabButton: ReactNode) => ReactNode;
 }
 
 /**
@@ -25,6 +34,7 @@ export function StretchyTabs<T extends string>({
   ariaLabel,
   className = '',
   tabClassName = '',
+  wrapTab,
 }: StretchyTabsProps<T>) {
   const containerRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -98,7 +108,7 @@ export function StretchyTabs<T extends string>({
       />
       {items.map((item) => {
         const active = item.id === value;
-        return (
+        const tabButton = (
           <button
             key={item.id}
             ref={(el) => {
@@ -116,6 +126,7 @@ export function StretchyTabs<T extends string>({
             {item.label}
           </button>
         );
+        return wrapTab ? <Fragment key={item.id}>{wrapTab(item, tabButton)}</Fragment> : tabButton;
       })}
     </div>
   );

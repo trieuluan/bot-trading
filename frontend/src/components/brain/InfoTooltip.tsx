@@ -8,6 +8,7 @@ interface InfoTooltipProps {
   popoverEstHeight?: number;
   children: ReactNode;
   className?: string;
+  pinOnClick?: boolean;
 }
 
 export function InfoTooltip({
@@ -17,6 +18,7 @@ export function InfoTooltip({
   popoverEstHeight = 148,
   children,
   className = '',
+  pinOnClick = true,
 }: InfoTooltipProps) {
   const triggerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -98,6 +100,7 @@ export function InfoTooltip({
         if (!pinned) setOpen(false);
       }}
       onClick={(e) => {
+        if (!pinOnClick) return;
         e.stopPropagation();
         updatePosition();
         setPinned((prev) => {
