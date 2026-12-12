@@ -1,4 +1,5 @@
 import { formatAccountMoney } from './c7-api';
+import { formatDateTime, type TimezoneMode } from './timezone';
 import type {
   AnalyticsSummaryResponse,
   PortfolioAccountSummary,
@@ -99,11 +100,12 @@ export function summarizeFilteredOrders(orders: UnifiedOrderRow[]): {
   };
 }
 
-export function formatOrderTimestamp(unixSec: number | null | undefined): string {
-  if (typeof unixSec !== 'number' || !Number.isFinite(unixSec) || unixSec <= 0) {
-    return '—';
-  }
-  return new Date(unixSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+export function formatOrderTimestamp(
+  unixSec: number | null | undefined,
+  mode: TimezoneMode = 'utc',
+  timeZone?: string,
+): string {
+  return formatDateTime(unixSec, mode, { timeZone });
 }
 
 export function formatUsdSigned(

@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
+import { useTimezone } from '../../lib/timezone-context';
 import { EvalStateBadge } from '../chart/EvalStateBadge';
 import { InfoTooltip } from './InfoTooltip';
 import { SetupQualityChip } from './SetupQualityChip';
@@ -105,6 +106,7 @@ export function EmbeddedBotBrain({
   onResetInspection,
   onNavigateBrainOverview,
 }: EmbeddedBotBrainProps) {
+  const { formatDateTime: fmtDateTime } = useTimezone();
   const [expanded, setExpanded] = useState(true);
   const [legendOpen, setLegendOpen] = useState(false);
   const { pair } = overview;
@@ -114,7 +116,21 @@ export function EmbeddedBotBrain({
     evaluation.execution?.position_status === 'open' ||
     evaluation.execution?.position_status === 'staging';
 
-  const pipelineSteps = buildPipelineStepsVi(overview, evaluation, countdown.lastClosedUtcIso);
+  const localizedLastClosed = fmtDateTime(countdown.lastClosedUtcIso, {
+    fallback: countdown.lastClosedUtcIso,
+  });
+  const localizedTraceAsOf = fmtDateTime(
+    evaluation.traces[0]?.as_of_ts ?? evaluation.traces[0]?.as_of ?? countdown.lastClosedUtcIso,
+    { fallback: localizedLastClosed },
+  );
+  const pipelineSteps = buildPipelineStepsVi(overview, evaluation, localizedLastClosed).map((step) =>
+    step.id === 'step-1' && evaluation.state !== 'unavailable'
+      ? {
+          ...step,
+          sub: `As-of ${localizedTraceAsOf}`,
+        }
+      : step,
+  );
   const sensorChips = buildSensorChipsVi(pair.display, evaluation);
   const translatedBlocked = formatBlockedReasonVi(evaluation.blockedReason);
   const isDraftSize = !hasActivePosition;
@@ -405,7 +421,9 @@ export function EmbeddedBotBrain({
                           </td>
                           <td className="px-3 py-2.5">
                             <div className="text-xs text-text-secondary">{fmt.reasonText}</div>
-                            <div className="mt-0.5 font-mono text-xs text-text-muted">{block.as_of}</div>
+                            <div className="mt-0.5 font-mono text-xs text-text-muted">
+                              {fmtDateTime(block.as_of, { fallback: block.as_of })}
+                            </div>
                           </td>
                           <td className="px-3 py-2.5 text-right whitespace-nowrap">
                             {fmt.notApplicable ? (
@@ -475,6 +493,9 @@ export function EmbeddedBotBrain({
                               activeTraceId === tr.evaluation_id ||
                               activeTraceId.startsWith(tr.evaluation_id)),
                         );
+                        const traceTimeLabel = fmtDateTime(tr.as_of_ts ?? tr.as_of, {
+                          fallback: tr.as_of,
+                        });
                         return (
                           <tr
                             key={tr.evaluation_id}
@@ -486,7 +507,7 @@ export function EmbeddedBotBrain({
                               }
                             }}
                             tabIndex={onSelectTrace ? 0 : undefined}
-                            title={onSelectTrace ? `Bấm để đưa nến ${tr.as_of} lên Chart và Bot Brain` : undefined}
+                            title={onSelectTrace ? `Bấm để đưa nến ${traceTimeLabel} lên Chart và Bot Brain` : undefined}
                             className={`align-top transition-colors ${
                               onSelectTrace ? 'cursor-pointer hover:bg-surface-2/80' : ''
                             } ${isTraceActive ? 'bg-[var(--env-demo-bg)]/55' : ''}`}
@@ -503,7 +524,7 @@ export function EmbeddedBotBrain({
                                 )}
                                 <span>{tr.evaluation_id}</span>
                               </div>
-                              <div className="text-xs text-text-muted">{tr.as_of}</div>
+                              <div className="text-xs text-text-muted">{traceTimeLabel}</div>
                             </td>
                             <td className="px-3 py-2 font-mono text-xs">
                               <div className="text-text-primary">

@@ -30,6 +30,7 @@ import {
   type OrdersFilterState,
 } from '../lib/f4-data';
 import { UNIFIED_PAIRS, type EnvFilter } from '../lib/shell-config';
+import { useTimezone } from '../lib/timezone-context';
 import type { UnifiedOrderRow } from '../types/brain';
 
 interface OrdersPageProps {
@@ -141,6 +142,7 @@ export function OrdersPage({
   onConsumeInitialQuery,
   onOpenOrderOnChart,
 }: OrdersPageProps) {
+  const { mode: tzMode, activeTimeZone } = useTimezone();
   const [demoMode, setDemoMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('demo') === '1';
@@ -568,7 +570,7 @@ export function OrdersPage({
                           {o.symbol ?? '—'}
                         </div>
                         <div className="font-mono text-[10px] text-text-muted">
-                          {formatOrderTimestamp(o.opened_at)}
+                          {formatOrderTimestamp(o.opened_at, tzMode, activeTimeZone)}
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
@@ -680,7 +682,9 @@ export function OrdersPage({
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
-                  <span className="truncate font-mono">{o.strategy ?? '—'}</span>
+                  <span className="truncate font-mono">
+                    {o.strategy ?? '—'} · {formatOrderTimestamp(o.opened_at, tzMode, activeTimeZone)}
+                  </span>
                   <span className="shrink-0 font-mono tabular-nums">
                     {typeof o.r_multiple === 'number'
                       ? `${o.r_multiple > 0 ? '+' : ''}${o.r_multiple.toFixed(2)}R`

@@ -13,6 +13,13 @@ import {
   normalizeOrderStatusGroup,
 } from '../../lib/f4-data';
 import type { UnifiedPair } from '../../lib/shell-config';
+import {
+  formatDateTime,
+  formatShortRelativeTime,
+  formatTimeOnly,
+  type TimezoneMode,
+} from '../../lib/timezone';
+import { useTimezone } from '../../lib/timezone-context';
 import type { StrategyId, UnifiedOrderRow } from '../../types/brain';
 
 export interface PinnedExternalChip {
@@ -53,17 +60,12 @@ export function shortStrategyName(strategyRaw: string | null | undefined): strin
   return strategyRaw;
 }
 
-export function formatShortUtcTime(unixSec: number | null | undefined): string {
-  if (typeof unixSec !== 'number' || !Number.isFinite(unixSec) || unixSec <= 0) {
-    return '—';
-  }
-  const iso = new Date(unixSec * 1000).toISOString();
-  // Show HH:MM if today UTC, else DD/MM HH:MM
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (iso.slice(0, 10) === todayUtc) {
-    return iso.slice(11, 16);
-  }
-  return `${iso.slice(8, 10)}/${iso.slice(5, 7)} ${iso.slice(11, 16)}`;
+export function formatShortUtcTime(
+  unixSec: number | null | undefined,
+  mode: TimezoneMode = 'utc',
+  timeZone?: string,
+): string {
+  return formatShortRelativeTime(unixSec, mode, { timeZone });
 }
 
 export function resolveOrderLiveR(
@@ -83,10 +85,14 @@ function orderEnvShortLabel(order: UnifiedOrderRow): string {
   return (order.environment ?? 'ORDER').toUpperCase();
 }
 
-function formatPillLabel(order: UnifiedOrderRow): string {
+function formatPillLabel(
+  order: UnifiedOrderRow,
+  mode: TimezoneMode = 'utc',
+  timeZone?: string,
+): string {
   const envLabel = orderEnvShortLabel(order);
   const strat = shortStrategyName(order.strategy);
-  const timeTxt = formatShortUtcTime(order.opened_at);
+  const timeTxt = formatShortUtcTime(order.opened_at, mode, timeZone);
   const sideTxt = order.side ? order.side.toUpperCase() : '';
   const { value } = resolveOrderLiveR(order);
   const rTxt =
@@ -224,6 +230,7 @@ export function OrderQuickSwitcherBar({
   onClearPinned,
   onOpenAllPairOrders,
 }: OrderQuickSwitcherBarProps) {
+  const { mode: tzMode, activeTimeZone } = useTimezone();
   const rootRef = useRef<HTMLDivElement>(null);
   const pillsTrackRef = useRef<HTMLDivElement>(null);
   const latestMeasureRef = useRef<HTMLSpanElement>(null);
@@ -242,11 +249,21 @@ export function OrderQuickSwitcherBar({
 
   const [visibleCount, setVisibleCount] = useState<number>(activeOrders.length);
 
-  // Extract HH:MM UTC short tag from latestClosedUtcIso ("2026-12-10 08:00 UTC")
+  const latestClosedDisplay = useMemo(
+    () => formatDateTime(latestClosedUtcIso, tzMode, { timeZone: activeTimeZone, fallback: latestClosedUtcIso }),
+    [activeTimeZone, latestClosedUtcIso, tzMode],
+  );
+
+  // Extract HH:MM short tag from latestClosedUtcIso in active timezone
   const latestTimeShort = useMemo(() => {
+    const formatted = formatTimeOnly(latestClosedUtcIso, tzMode, {
+      timeZone: activeTimeZone,
+      fallback: '',
+    });
+    if (formatted) return formatted;
     const m = latestClosedUtcIso.match(/(\d{2}:\d{2})\s*UTC/);
     return m ? m[1] : null;
-  }, [latestClosedUtcIso]);
+  }, [activeTimeZone, latestClosedUtcIso, tzMode]);
 
   const selectedActiveIdx = useMemo(() => {
     if (!activeSelectionKey) return -1;
@@ -265,12 +282,12 @@ export function OrderQuickSwitcherBar({
     if (overflowDisplacedActive) {
       return {
         key: overflowDisplacedActive.id,
-        label: formatPillLabel(overflowDisplacedActive),
+        label: formatPillLabel(overflowDisplacedActive, tzMode, activeTimeZone),
         tone: orderChipTone(overflowDisplacedActive),
       };
     }
     return null;
-  }, [pinnedExternalChip, overflowDisplacedActive]);
+  }, [activeTimeZone, overflowDisplacedActive, pinnedExternalChip, tzMode]);
 
   const recomputeFit = useCallback(() => {
     const track = pillsTrackRef.current;
@@ -442,7 +459,7 @@ export function OrderQuickSwitcherBar({
             }}
             className="inline-flex min-h-[30px] shrink-0 items-center rounded-full border px-2.5 py-1 font-mono text-[11px] font-semibold"
           >
-            {formatPillLabel(o)}
+            {formatPillLabel(o, tzMode, activeTimeZone)}
           </span>
         ))}
         <span
@@ -489,7 +506,7 @@ export function OrderQuickSwitcherBar({
               onSelectLatest();
             }}
             aria-pressed={isLatestActive}
-            title={`Quay về nến đóng gần nhất (${latestClosedUtcIso})`}
+            title={`Quay về nến đóng gần nhất (${latestClosedDisplay})`}
             className={`inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
               isLatestActive
                 ? 'border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] font-semibold text-[var(--env-demo-fg)]'
@@ -516,7 +533,7 @@ export function OrderQuickSwitcherBar({
                 aria-pressed={isSelected}
                 className={`inline-flex min-h-[30px] shrink-0 items-center rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors ${toneClasses(tone, isSelected)}`}
               >
-                {formatPillLabel(order)}
+                {formatPillLabel(order, tzMode, activeTimeZone)}
               </button>
             );
           })}
@@ -669,7 +686,7 @@ export function OrderQuickSwitcherBar({
                       #{order.ticket ?? order.id.slice(0, 8)}
                     </span>
                     <span className="font-mono text-text-muted">
-                      {formatShortUtcTime(order.opened_at)}
+                      {formatShortUtcTime(order.opened_at, tzMode, activeTimeZone)}
                     </span>
                     <span className="text-text-secondary">
                       {shortStrategyName(order.strategy)} ·{' '}
@@ -792,7 +809,7 @@ export function OrderQuickSwitcherBar({
                         #{order.ticket ?? order.id.slice(0, 8)}
                       </span>
                       <span className="font-mono text-text-muted">
-                        {formatOrderTimestamp(order.closed_at ?? order.opened_at)}
+                        {formatOrderTimestamp(order.closed_at ?? order.opened_at, tzMode, activeTimeZone)}
                       </span>
                       <span className="text-text-secondary">
                         {shortStrategyName(order.strategy)} ·{' '}

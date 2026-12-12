@@ -28,6 +28,8 @@ import type {
 } from '../../types/brain';
 import { formatAccountMoney, type LiveChartTick, type LiveFormingCandle } from '../../lib/c7-api';
 import { formatPairPrice } from '../../lib/brain-data';
+import { formatChartCrosshairTime, formatChartTickMark } from '../../lib/timezone';
+import { useTimezone } from '../../lib/timezone-context';
 import { clusterEntryTags } from '../../lib/chart-tags';
 import {
   computeAtrBand,
@@ -183,6 +185,7 @@ export function WorkspaceChartCanvas({
   onClearPreset,
   onResetLayers,
 }: WorkspaceChartCanvasProps) {
+  const { mode: tzMode, activeTimeZone } = useTimezone();
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
@@ -263,11 +266,17 @@ export function WorkspaceChartCanvas({
         vertLine: { color: palette.border },
         horzLine: { color: palette.border },
       },
+      localization: {
+        timeFormatter: (time: Time) =>
+          formatChartCrosshairTime(time as number | string, tzMode, activeTimeZone),
+      },
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
         borderColor: palette.border,
         rightOffset: 16,
+        tickMarkFormatter: (time: Time, tickMarkType: number) =>
+          formatChartTickMark(time as number | string, tickMarkType, tzMode, activeTimeZone, timeframe),
       },
       rightPriceScale: {
         borderColor: palette.border,
@@ -393,6 +402,22 @@ export function WorkspaceChartCanvas({
     ema50Series.applyOptions({ color: palette.ema50 });
     ema200Series.applyOptions({ color: palette.ema200 });
   }, [themeTick]);
+
+  // Update X-axis tick & crosshair time formatters in-place without shifting epochs or tearing down chart
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.applyOptions({
+      localization: {
+        timeFormatter: (time: Time) =>
+          formatChartCrosshairTime(time as number | string, tzMode, activeTimeZone),
+      },
+      timeScale: {
+        tickMarkFormatter: (time: Time, tickMarkType: number) =>
+          formatChartTickMark(time as number | string, tickMarkType, tzMode, activeTimeZone, timeframe),
+      },
+    });
+  }, [tzMode, activeTimeZone, timeframe]);
 
   // Sync candles, EMA overlays, price lines (Entry/SL/TP/Channel), and bot signal markers
   useEffect(() => {

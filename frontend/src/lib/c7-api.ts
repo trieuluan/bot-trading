@@ -81,6 +81,8 @@ export function computeNextCandleClose(
   remainingText: string;
   nextCloseUtcIso: string;
   lastClosedUtcIso: string;
+  nextCloseSec: number;
+  lastClosedSec: number;
   remainingSeconds: number;
 } {
   const stepSec = timeframeStepSeconds(timeframe);
@@ -98,6 +100,8 @@ export function computeNextCandleClose(
     remainingText: `${pad(hrs)}:${pad(mins)}:${pad(secs)}`,
     nextCloseUtcIso: new Date(nextCloseSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
     lastClosedUtcIso: new Date(lastClosedSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+    nextCloseSec,
+    lastClosedSec,
     remainingSeconds: remaining,
   };
 }

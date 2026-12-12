@@ -576,7 +576,7 @@ export function ShellPageContent({
                 Giám sát Dữ liệu &amp; Runner H4/D1
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-text-muted">
-                Kiểm tra độ phủ nến M15/H4/D1, tình trạng funding/spread/swap lịch sử, holdout và heartbeat runner UTC.
+                Kiểm tra độ phủ nến M15/H4/D1, tình trạng funding/spread/swap lịch sử, holdout và heartbeat runner.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">

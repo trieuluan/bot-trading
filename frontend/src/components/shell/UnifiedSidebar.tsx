@@ -26,6 +26,7 @@ import {
   type RuntimeEnvId,
 } from '../../lib/c7-api';
 import { SHELL_NAV_ENTRIES, type ShellPageId } from '../../lib/shell-config';
+import { useTimezone } from '../../lib/timezone-context';
 
 const NAV_ICONS: Record<ShellPageId, typeof LayoutDashboard> = {
   overview: LayoutDashboard,
@@ -81,6 +82,7 @@ export function UnifiedSidebar({
   onOpenControlModal,
 }: UnifiedSidebarProps) {
   const [expandedWallet, setExpandedWallet] = useState<RuntimeEnvId | null>(null);
+  const { mode: tzMode, setMode: setTzMode, browserIanaTimeZone, localOffsetLabel } = useTimezone();
   const paperCap = accountCapitals?.futures_paper;
   const demoCap = accountCapitals?.forex_demo;
   const liveCap = accountCapitals?.forex_live;
@@ -266,6 +268,44 @@ export function UnifiedSidebar({
               );
             })}
           </nav>
+
+          {/* Mobile Drawer Timezone Selector */}
+          <div className="mb-2 rounded-lg border border-border-base bg-surface-2 p-2.5 md:hidden">
+            <div className="mb-1.5 text-[11px] font-semibold text-text-primary">
+              Múi giờ hiển thị toàn web
+            </div>
+            <div role="radiogroup" aria-label="Múi giờ hiển thị trên di động" className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={tzMode === 'utc'}
+                onClick={() => setTzMode('utc')}
+                className={`min-h-[36px] rounded border px-2 font-mono text-[11px] font-semibold transition-colors ${
+                  tzMode === 'utc'
+                    ? 'border-border-active bg-surface-3 text-text-primary'
+                    : 'border-transparent bg-surface-1 text-text-muted hover:text-text-primary'
+                }`}
+              >
+                UTC
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={tzMode === 'local'}
+                onClick={() => setTzMode('local')}
+                className={`min-h-[36px] rounded border px-2 font-mono text-[11px] font-semibold transition-colors ${
+                  tzMode === 'local'
+                    ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
+                    : 'border-transparent bg-surface-1 text-text-muted hover:text-text-primary'
+                }`}
+              >
+                Giờ máy ({localOffsetLabel})
+              </button>
+            </div>
+            <div className="mt-1.5 font-mono text-[10px] text-text-muted">
+              IANA: {browserIanaTimeZone} · {localOffsetLabel}
+            </div>
+          </div>
 
           {/* Environment Summary Footer — Live reflects real /api/controls state & capital */}
           <div className="border-t border-border-subtle pt-3 md:hidden lg:block lg:in-[[data-sidebar=collapsed]]:hidden">

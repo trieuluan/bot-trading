@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AppShell } from './components/shell/AppShell';
+import { TimezoneProvider } from './lib/timezone-context';
 import {
   fetchRuntimeControls,
   getRuntimeControlDisplay,
@@ -90,48 +91,50 @@ export default function App() {
   );
 
   return (
-    <AppShell
-      page={route.page}
-      symbol={route.symbol}
-      envFilter={route.env}
-      apiConnected={apiConnected}
-      paperLabel={paperDisplay.shortLabel}
-      paperState={paperDisplay.state}
-      demoLabel={demoDisplay.shortLabel}
-      demoState={demoDisplay.state}
-      liveLabel={liveDisplay.shortLabel}
-      liveState={liveDisplay.state}
-      activeForexEnv={activeForexEnv}
-      controls={controls}
-      forexAccounts={forexAccounts}
-      accountCapitals={accountCapitals}
-      onRefreshControls={loadControls}
-      haltModalOpen={haltModalOpen}
-      onHaltModalOpenChange={setHaltModalOpen}
-      haltedAll={haltedAll}
-      onHaltedChange={handleHaltedChange}
-      onNavigate={(page) => setShellRoute({ page })}
-      onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
-      onChangeEnvFilter={(env) => setShellRoute({ env })}
-    >
-      <ShellPageContent
+    <TimezoneProvider>
+      <AppShell
         page={route.page}
         symbol={route.symbol}
         envFilter={route.env}
-        haltedAll={haltedAll}
         apiConnected={apiConnected}
-        controls={controls}
+        paperLabel={paperDisplay.shortLabel}
+        paperState={paperDisplay.state}
+        demoLabel={demoDisplay.shortLabel}
+        demoState={demoDisplay.state}
+        liveLabel={liveDisplay.shortLabel}
+        liveState={liveDisplay.state}
         activeForexEnv={activeForexEnv}
+        controls={controls}
         forexAccounts={forexAccounts}
         accountCapitals={accountCapitals}
-        controlsLoading={controlsLoading}
-        controlsError={controlsError}
         onRefreshControls={loadControls}
+        haltModalOpen={haltModalOpen}
+        onHaltModalOpenChange={setHaltModalOpen}
+        haltedAll={haltedAll}
+        onHaltedChange={handleHaltedChange}
         onNavigate={(page) => setShellRoute({ page })}
-        onNavigateOrdersEnv={(env) => setShellRoute({ page: 'orders', env })}
         onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
-        onOpenHaltModal={() => setHaltModalOpen(true)}
-      />
-    </AppShell>
+        onChangeEnvFilter={(env) => setShellRoute({ env })}
+      >
+        <ShellPageContent
+          page={route.page}
+          symbol={route.symbol}
+          envFilter={route.env}
+          haltedAll={haltedAll}
+          apiConnected={apiConnected}
+          controls={controls}
+          activeForexEnv={activeForexEnv}
+          forexAccounts={forexAccounts}
+          accountCapitals={accountCapitals}
+          controlsLoading={controlsLoading}
+          controlsError={controlsError}
+          onRefreshControls={loadControls}
+          onNavigate={(page) => setShellRoute({ page })}
+          onNavigateOrdersEnv={(env) => setShellRoute({ page: 'orders', env })}
+          onSelectPair={(pair) => setShellRoute({ page: 'chart', symbol: pair.symbol })}
+          onOpenHaltModal={() => setHaltModalOpen(true)}
+        />
+      </AppShell>
+    </TimezoneProvider>
   );
 }

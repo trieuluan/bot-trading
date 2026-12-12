@@ -1,4 +1,5 @@
-import { Menu, Moon, OctagonAlert, Search, Sun } from 'lucide-react';
+import { Clock, Menu, Moon, OctagonAlert, Search, Sun } from 'lucide-react';
+import { useRef } from 'react';
 import {
   formatAccountMoney,
   type AccountCapitalsMap,
@@ -6,6 +7,7 @@ import {
   type RuntimeEnvId,
 } from '../../lib/c7-api';
 import { findPair, type EnvFilter, type ShellPageId } from '../../lib/shell-config';
+import { useTimezone } from '../../lib/timezone-context';
 
 interface GlobalTopbarProps {
   page: ShellPageId;
@@ -62,6 +64,16 @@ export function GlobalTopbar({
   onOpenRiskPage,
   onOpenControlModal,
 }: GlobalTopbarProps) {
+  const {
+    mode: tzMode,
+    setMode: setTzMode,
+    toggleMode: toggleTzMode,
+    browserIanaTimeZone,
+    activeOffsetLabel,
+    localOffsetLabel,
+  } = useTimezone();
+  const utcRadioRef = useRef<HTMLButtonElement>(null);
+  const localRadioRef = useRef<HTMLButtonElement>(null);
   const pair = findPair(symbol);
   const demoRunning = demoState === 'running' && !haltedAll;
   const liveRunning = liveState === 'running' && !haltedAll;
@@ -207,9 +219,77 @@ export function GlobalTopbar({
           </button>
         </div>
 
+        {/* Global Timezone Selector: Desktop/Tablet Segmented Control */}
+        <div
+          role="radiogroup"
+          aria-label="Múi giờ hiển thị toàn web"
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+              e.preventDefault();
+              const next = tzMode === 'utc' ? 'local' : 'utc';
+              setTzMode(next);
+              (next === 'utc' ? utcRadioRef : localRadioRef).current?.focus();
+            }
+          }}
+          className="hidden h-9 items-center gap-0.5 rounded-md border border-border-base bg-surface-2 p-0.5 sm:inline-flex"
+        >
+          <button
+            ref={utcRadioRef}
+            type="button"
+            role="radio"
+            aria-checked={tzMode === 'utc'}
+            onClick={() => setTzMode('utc')}
+            title="Hiển thị toàn bộ thời gian theo UTC (mặc định)"
+            className={`inline-flex h-7 items-center rounded px-2 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors ${
+              tzMode === 'utc'
+                ? 'border border-border-active bg-surface-3 text-text-primary'
+                : 'border border-transparent text-text-muted hover:text-text-primary'
+            }`}
+          >
+            UTC
+          </button>
+          <button
+            ref={localRadioRef}
+            type="button"
+            role="radio"
+            aria-checked={tzMode === 'local'}
+            onClick={() => setTzMode('local')}
+            title={`Hiển thị theo giờ máy trình duyệt (${browserIanaTimeZone} · ${localOffsetLabel})`}
+            className={`inline-flex h-7 items-center gap-1 rounded px-2 font-mono text-[11px] font-semibold whitespace-nowrap transition-colors ${
+              tzMode === 'local'
+                ? 'border border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
+                : 'border border-transparent text-text-muted hover:text-text-primary'
+            }`}
+          >
+            <span className="hidden xl:inline">Giờ máy ·</span>
+            <span>{localOffsetLabel}</span>
+          </button>
+        </div>
+
+        {/* Mobile 1-Tap Compact Timezone Toggle */}
+        <button
+          type="button"
+          onClick={toggleTzMode}
+          aria-label={`Đổi múi giờ hiển thị (đang chọn ${activeOffsetLabel})`}
+          aria-pressed={tzMode === 'local'}
+          title={`Đang hiển thị: ${activeOffsetLabel} (${tzMode === 'utc' ? 'UTC' : browserIanaTimeZone}) · Bấm để đổi`}
+          className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-md border px-2 font-mono text-[11px] font-bold whitespace-nowrap transition-colors sm:hidden ${
+            tzMode === 'local'
+              ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
+              : 'border-border-base bg-surface-2 text-text-primary hover:bg-surface-3'
+          }`}
+        >
+          <Clock size={12} className="shrink-0" aria-hidden="true" />
+          <span>{activeOffsetLabel}</span>
+        </button>
+
         <div
           className="hidden h-9 items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-secondary sm:inline-flex"
-          title={apiConnected ? 'API kết nối · Khung đánh giá H4/D1 UTC' : 'Chưa kết nối API · Khung đánh giá H4/D1 UTC'}
+          title={
+            apiConnected
+              ? `API kết nối · Khung nến đánh giá H4/D1 UTC · Đang hiển thị: ${activeOffsetLabel}`
+              : `Chưa kết nối API · Khung nến đánh giá H4/D1 UTC · Đang hiển thị: ${activeOffsetLabel}`
+          }
         >
           <span
             className={`size-2 shrink-0 rounded-full ${apiConnected ? 'bg-bull' : 'bg-[var(--warn)]'}`}

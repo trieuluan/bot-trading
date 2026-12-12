@@ -1,5 +1,6 @@
 import { AlertTriangle, Info, Lock, RotateCcw, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTimezone } from '../../lib/timezone-context';
 import {
   fetchRiskCaps,
   formatAccountMoney,
@@ -88,6 +89,7 @@ export function RiskCapsPanel({
   selectedEnv: controlledEnv,
   onSelectEnv,
 }: RiskCapsPanelProps) {
+  const { activeOffsetLabel, formatDateTime: fmtDateTime } = useTimezone();
   const [internalEnv, setInternalEnv] = useState<RiskCapEnvId>('futures_paper');
   const selectedEnv = controlledEnv ?? internalEnv;
   const setSelectedEnv = useCallback(
@@ -406,7 +408,7 @@ export function RiskCapsPanel({
           <thead className="text-text-muted">
             <tr>
               <th className="py-1 pr-2">#</th>
-              <th className="pr-2">Thời gian</th>
+              <th className="pr-2">Thời gian ({activeOffsetLabel})</th>
               <th className="pr-2">Lý do</th>
               <th className="pr-2">Cờ</th>
               <th className="pr-2">Ngày chạy</th>
@@ -417,7 +419,12 @@ export function RiskCapsPanel({
             {state.history.map((e: RiskCapEpoch) => (
               <tr key={e.id} className="border-t border-border-subtle">
                 <td className="py-1 pr-2 font-mono">{e.id}</td>
-                <td className="pr-2 font-mono">{e.created_at.slice(0, 16).replace('T', ' ')}</td>
+                <td className="pr-2 font-mono" title={fmtDateTime(e.created_at, { fallback: e.created_at })}>
+                  {fmtDateTime(e.created_at, {
+                    includeTz: false,
+                    fallback: e.created_at.slice(0, 16).replace('T', ' '),
+                  })}
+                </td>
                 <td className="max-w-[220px] truncate pr-2" title={e.reason ?? ''}>
                   {e.reason ?? '—'}
                 </td>

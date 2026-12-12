@@ -16,6 +16,7 @@ import {
 } from '../lib/brain-data';
 import { extractSetupQuality } from '../lib/setup-quality';
 import { UNIFIED_PAIRS, type EnvFilter, type UnifiedPair } from '../lib/shell-config';
+import { useTimezone } from '../lib/timezone-context';
 import type { PairBrainOverview } from '../types/brain';
 
 type BrainFilterTab = 'all' | 'ready' | 'dynamic' | 'futures' | 'forex';
@@ -31,6 +32,7 @@ export function BotBrainPage({
   apiConnected,
   onSelectPair,
 }: BotBrainPageProps) {
+  const { formatDateTime: fmtDateTime, localizeUtcText } = useTimezone();
   const [tab, setTab] = useState<BrainFilterTab>('all');
   const [query, setQuery] = useState('');
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
@@ -161,7 +163,10 @@ export function BotBrainPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-border-base bg-surface-1 px-3 font-mono text-xs text-text-secondary tabular-nums">
+          <span
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-border-base bg-surface-1 px-3 font-mono text-xs text-text-secondary tabular-nums"
+            title={`Nến H4 kế đóng lúc ${fmtDateTime(countdown.nextCloseSec, { fallback: countdown.nextCloseUtcIso })}`}
+          >
             <Clock size={13} className="text-text-muted" aria-hidden="true" />
             <span>
               Đóng nến H4 kế: <strong className="text-text-primary">{countdown.remainingText}</strong>
@@ -358,7 +363,7 @@ export function BotBrainPage({
                       )}
                     </td>
                     <td className="max-w-md px-3 py-3 text-xs leading-relaxed text-text-secondary">
-                      {item.summaryText}
+                      {localizeUtcText(item.summaryText)}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <EvalStateBadge state={item.evalState} />
@@ -425,7 +430,7 @@ export function BotBrainPage({
                   {item.primaryStrategyId} {verLabel} · {formatPairPrice(item.price, item.pair.decimals)}
                 </div>
                 <p className="text-xs leading-relaxed text-text-secondary">
-                  {item.summaryText}
+                  {localizeUtcText(item.summaryText)}
                 </p>
               </button>
             );

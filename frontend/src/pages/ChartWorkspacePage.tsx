@@ -12,6 +12,8 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatTimeOnly } from '../lib/timezone';
+import { useTimezone } from '../lib/timezone-context';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EvalStateBadge } from '../components/chart/EvalStateBadge';
 import {
@@ -129,6 +131,7 @@ export function ChartWorkspacePage({
   onNavigateBrainOverview,
   onNavigateOrdersForSymbol,
 }: ChartWorkspacePageProps) {
+  const { mode: tzMode, activeTimeZone, activeOffsetLabel } = useTimezone();
   const pair = useMemo(() => findPair(symbol), [symbol]);
   const [timeframe, setTimeframe] = useState<ChartTimeframe>('H4');
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -567,7 +570,7 @@ export function ChartWorkspacePage({
         order,
         overview.evaluations[resolvedSid],
       );
-      const timeTxt = formatShortUtcTime(order.opened_at);
+      const timeTxt = formatShortUtcTime(order.opened_at, tzMode, activeTimeZone);
       const envTag =
         order.environment === 'shadow' ? 'Shadow' : (order.environment ?? 'ORDER').toUpperCase();
       const label = `${isClosed ? 'Lệnh đã đóng' : envTag} #${order.ticket ?? order.id.slice(0, 6)} (${timeTxt})`;
@@ -679,7 +682,12 @@ export function ChartWorkspacePage({
       const resolvedSid: StrategyId = STRATEGY_ID_SET.has(tr.strategy)
         ? tr.strategy
         : selectedStrategyId;
-      const label = `Trace #${tr.evaluation_id.slice(0, 8)} (${tr.as_of.replace(/^\d{4}-\d{2}-\d{2}\s*/, '')})`;
+      const timeTxt = formatTimeOnly(tr.as_of_ts ?? tr.as_of, tzMode, {
+        timeZone: activeTimeZone,
+        includeTz: true,
+        fallback: tr.as_of.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''),
+      });
+      const label = `Trace #${tr.evaluation_id.slice(0, 8)} (${timeTxt})`;
       const cacheKey = `tid:${traceKey}`;
       const cached = traceDetailCacheRef.current.get(cacheKey);
       if (cached && cached.found && cached.evaluation) {
@@ -756,7 +764,7 @@ export function ChartWorkspacePage({
         );
       }
     },
-    [inspectOrder, onClearFocusedOrder, overview.evaluations, pair, pairOrders, selectedStrategyId],
+    [activeTimeZone, inspectOrder, onClearFocusedOrder, overview.evaluations, pair, pairOrders, selectedStrategyId, tzMode],
   );
 
   const resetInspection = useCallback(() => {
@@ -804,12 +812,25 @@ export function ChartWorkspacePage({
         tone: value === null ? 'info' : value >= 0 ? 'ok' : 'err',
       };
     }
+    if (inspectedFocus.kind === 'trace' && inspectedFocus.traceItem) {
+      const tr = inspectedFocus.traceItem;
+      const timeTxt = formatTimeOnly(tr.as_of_ts ?? tr.as_of, tzMode, {
+        timeZone: activeTimeZone,
+        includeTz: true,
+        fallback: tr.as_of.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''),
+      });
+      return {
+        key: inspectedFocus.selectionKey,
+        label: `Trace #${tr.evaluation_id.slice(0, 8)} (${timeTxt})`,
+        tone: 'warn',
+      };
+    }
     return {
       key: inspectedFocus.selectionKey,
       label: inspectedFocus.asOfLabel,
       tone: 'warn',
     };
-  }, [inspectedFocus, pairActiveOrders, pairClosedOrders]);
+  }, [activeTimeZone, inspectedFocus, pairActiveOrders, pairClosedOrders, tzMode]);
 
   const activeTraceHighlight = useMemo(() => {
     if (inspectedFocus?.traceId) return inspectedFocus.traceId;
@@ -833,7 +854,7 @@ export function ChartWorkspacePage({
           o.environment === 'shadow'
             ? `Shadow #${(o.ticket ?? o.id).slice(0, 4)}`
             : `${(o.environment ?? '').toUpperCase()} #${o.ticket ?? ''}`.trim();
-        const timeTxt = formatShortUtcTime(o.opened_at);
+        const timeTxt = formatShortUtcTime(o.opened_at, tzMode, activeTimeZone);
         const rVal = resolveOrderLiveR(o);
         const rText =
           rVal.value !== null
@@ -850,7 +871,7 @@ export function ChartWorkspacePage({
           openedAt: o.opened_at,
         };
       });
-  }, [activeSelectionKey, activeTraceHighlight, pairActiveOrders, showGhostLines]);
+  }, [activeSelectionKey, activeTimeZone, activeTraceHighlight, pairActiveOrders, showGhostLines, tzMode]);
 
   const activeTick = liveTick && liveTick.symbol === pair.symbol ? liveTick : null;
   const activeOhlc = liveBar ?? (candles.length > 0 ? candles[candles.length - 1] : null);
@@ -1417,9 +1438,17 @@ export function ChartWorkspacePage({
         {/* OHLCV + Overlay toggles */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2.5 xl:flex-nowrap">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs tabular-nums xl:flex-nowrap">
-            <span className="font-semibold text-text-primary">
+            <span className="shrink-0 whitespace-nowrap font-semibold text-text-primary">
               {pair.display} · {timeframe} UTC
             </span>
+            {tzMode === 'local' && (
+              <span
+                title={`Đang hiển thị trục thời gian & nhãn theo giờ máy (${activeTimeZone})`}
+                className="shrink-0 whitespace-nowrap rounded border border-[var(--info-border)] bg-[var(--info-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--info-text)]"
+              >
+                Hiển thị: {activeOffsetLabel}
+              </span>
+            )}
             {activeTick?.status === 'live' ? (
               <span
                 title="Đang nhận giá tick realtime qua WebSocket/SSE (Bot Brain vẫn chỉ vào lệnh theo nến đóng)"
@@ -1723,10 +1752,10 @@ export function ChartWorkspacePage({
               focusMarkerLabel={
                 inspectedFocus
                   ? inspectedFocus.order?.environment === 'shadow'
-                    ? `SHADOW ${formatShortUtcTime(inspectedFocus.asOfTs)}`
+                    ? `SHADOW ${formatShortUtcTime(inspectedFocus.asOfTs, tzMode, activeTimeZone)}`
                     : inspectedFocus.order
                       ? `${(inspectedFocus.order.environment ?? '').toUpperCase()} #${inspectedFocus.order.ticket ?? ''}`
-                      : `TRACE ${formatShortUtcTime(inspectedFocus.asOfTs)}`
+                      : `TRACE ${formatShortUtcTime(inspectedFocus.asOfTs, tzMode, activeTimeZone)}`
                   : null
               }
               expanded={chartExpanded}

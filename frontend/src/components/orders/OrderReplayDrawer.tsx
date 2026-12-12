@@ -22,6 +22,8 @@ import {
   isReadOnlyLiveOrder,
   normalizeOrderStatusGroup,
 } from '../../lib/f4-data';
+import { formatTimeOnly } from '../../lib/timezone';
+import { useTimezone } from '../../lib/timezone-context';
 import type { Baseline2ROutcome, BrainSensorSnapshot, UnifiedOrderRow } from '../../types/brain';
 import type { Candle } from '../../types/trading';
 
@@ -41,6 +43,7 @@ function ReplayCandlestickSvg({
   order: UnifiedOrderRow;
   currentPrice: number | null;
 }) {
+  const { mode: tzMode, activeTimeZone } = useTimezone();
   if (candles.length === 0) {
     return (
       <div
@@ -250,7 +253,11 @@ function ReplayCandlestickSvg({
         [0, Math.floor(candles.length / 2), candles.length - 1].map((idx) => {
           const c = candles[idx];
           if (!c) return null;
-          const label = new Date(c.time * 1000).toISOString().slice(11, 16) + 'Z';
+          const label = formatTimeOnly(c.time, tzMode, {
+            timeZone: activeTimeZone,
+            compactTz: true,
+            includeDate: idx === Math.floor(candles.length / 2),
+          });
           return (
             <text
               key={`t-${idx}`}
@@ -275,6 +282,7 @@ export function OrderReplayDrawer({
   onOpenOnChart,
   onClose,
 }: OrderReplayDrawerProps) {
+  const { mode: tzMode, activeTimeZone } = useTimezone();
   const [candles, setCandles] = useState<Candle[]>([]);
   const [apiCurrentPrice, setApiCurrentPrice] = useState<number | null>(null);
   const [sourceLabel, setSourceLabel] = useState<string>('');
@@ -436,8 +444,8 @@ export function OrderReplayDrawer({
               )}
             </div>
             <p className="mt-1 font-mono text-xs text-text-muted">
-              {formatOrderTimestamp(order.opened_at)} →{' '}
-              {order.closed_at ? formatOrderTimestamp(order.closed_at) : 'Chưa đóng'}
+              {formatOrderTimestamp(order.opened_at, tzMode, activeTimeZone)} →{' '}
+              {order.closed_at ? formatOrderTimestamp(order.closed_at, tzMode, activeTimeZone) : 'Chưa đóng'}
             </p>
           </div>
           <button

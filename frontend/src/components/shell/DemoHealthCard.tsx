@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Clock, ShieldAlert, XCircle } from 'lucide-react';
 import type { DemoHealthResponse } from '../../lib/c7-api';
+import { useTimezone } from '../../lib/timezone-context';
 
 interface DemoHealthCardProps {
   demoHealth: DemoHealthResponse | null;
@@ -18,6 +19,7 @@ export function DemoHealthCard({
   error = null,
   compact = false,
 }: DemoHealthCardProps) {
+  const { formatDateTime: fmtDateTime } = useTimezone();
   const stopMgmt = demoHealth?.stop_management_available;
   const stopMgmtTone: 'bull' | 'bear' | 'warn' =
     stopMgmt?.value === true
@@ -41,9 +43,7 @@ export function DemoHealthCard({
 
   const asOfLabel =
     stopMgmt?.as_of != null
-      ? typeof stopMgmt.as_of === 'number'
-        ? new Date(stopMgmt.as_of * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
-        : String(stopMgmt.as_of)
+      ? fmtDateTime(stopMgmt.as_of, { fallback: String(stopMgmt.as_of) })
       : null;
 
   return (

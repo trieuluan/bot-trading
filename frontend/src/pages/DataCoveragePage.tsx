@@ -16,16 +16,11 @@ import {
   type DataCoverageResponse,
 } from '../lib/c7-api';
 import { type EnvFilter } from '../lib/shell-config';
+import { useTimezone } from '../lib/timezone-context';
 import type { UnavailableField } from '../types/brain';
 
 interface DataCoveragePageProps {
   envFilter: EnvFilter;
-}
-
-function formatUtcDate(epochSec: number | null): string {
-  if (epochSec == null || !Number.isFinite(epochSec)) return '—';
-  const ms = epochSec > 1e12 ? epochSec : epochSec * 1000;
-  return new Date(ms).toISOString().slice(0, 10);
 }
 
 function formatYearsSpan(minSec: number | null, maxSec: number | null): string {
@@ -71,6 +66,8 @@ function CapabilityBadge({ field }: { field: UnavailableField | undefined }) {
 }
 
 export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
+  const { activeOffsetLabel, formatDateOnly: fmtDateOnly, formatDateTime: fmtDateTime } =
+    useTimezone();
   const [data, setData] = useState<DataCoverageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -372,7 +369,7 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                   <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">
                     <th className="px-4 py-2.5">Cặp / Sàn</th>
                     <th className="px-4 py-2.5">Khung</th>
-                    <th className="px-4 py-2.5">Khoảng thời gian (Min → Max)</th>
+                    <th className="px-4 py-2.5">Khoảng thời gian ({activeOffsetLabel})</th>
                     <th className="px-4 py-2.5 text-right">Số nến &amp; Độ phủ</th>
                     <th className="px-4 py-2.5">Gap Audit</th>
                     <th className="px-4 py-2.5">Funding / Swap</th>
@@ -406,8 +403,11 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                           {tfLabel}
                           {row.price_type ? ` · ${row.price_type}` : ''}
                         </td>
-                        <td className="px-4 py-2.5 font-mono text-text-secondary tabular-nums">
-                          {formatUtcDate(row.min_time)} → {formatUtcDate(row.max_time)}
+                        <td
+                          className="px-4 py-2.5 font-mono text-text-secondary tabular-nums"
+                          title={`${fmtDateTime(row.min_time)} → ${fmtDateTime(row.max_time)}`}
+                        >
+                          {fmtDateOnly(row.min_time)} → {fmtDateOnly(row.max_time)}
                         </td>
                         <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                           <div className="font-bold text-text-primary">
@@ -458,8 +458,8 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                       </span>
                     </div>
                     <div className="flex items-center justify-between font-mono text-[11px] text-text-secondary tabular-nums">
-                      <span>
-                        {formatUtcDate(row.min_time)} → {formatUtcDate(row.max_time)}
+                      <span title={`${fmtDateTime(row.min_time)} → ${fmtDateTime(row.max_time)}`}>
+                        {fmtDateOnly(row.min_time)} → {fmtDateOnly(row.max_time)}
                       </span>
                       <span className="font-bold text-text-primary">
                         {row.count.toLocaleString('en-US')} nến ({formatYearsSpan(row.min_time, row.max_time)})

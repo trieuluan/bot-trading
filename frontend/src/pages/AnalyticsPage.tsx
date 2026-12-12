@@ -26,6 +26,7 @@ import {
   isLowSampleAccount,
 } from '../lib/f4-data';
 import type { EnvFilter, ShellPageId } from '../lib/shell-config';
+import { useTimezone } from '../lib/timezone-context';
 import type {
   AnalyticsSummaryResponse,
   PortfolioAccountSummary,
@@ -117,6 +118,8 @@ function PerformanceEquitySvg({
   accountLabel: string;
   currency: string | null;
 }) {
+  const { activeOffsetLabel, formatDateTime: fmtDateTime, formatMonthDay: fmtMonthDay } =
+    useTimezone();
   if (points.length < 2) {
     return (
       <div className="flex h-[180px] items-center justify-center rounded-lg border border-border-subtle bg-surface-2 px-4 text-xs text-text-muted">
@@ -198,9 +201,7 @@ function PerformanceEquitySvg({
         <path d={linePath} fill="none" stroke="var(--info)" strokeWidth={2.2} />
 
         {points.map((p, i) => {
-          const label = p.time
-            ? new Date(p.time * 1000).toISOString().slice(5, 10)
-            : 'Start';
+          const label = p.time ? fmtMonthDay(p.time, { fallback: 'Start' }) : 'Start';
           const showLabel =
             i === 0 || i === points.length - 1 || i === Math.floor(points.length / 2);
           return (
@@ -237,7 +238,7 @@ function PerformanceEquitySvg({
           <table className="w-full border-collapse text-left font-mono text-[11px]">
             <thead>
               <tr className="border-b border-border-base text-text-muted">
-                <th className="py-1 pr-3">Thời gian UTC</th>
+                <th className="py-1 pr-3">Thời gian ({activeOffsetLabel})</th>
                 <th className="py-1 text-right">Equity ({currency ?? '—'})</th>
               </tr>
             </thead>
@@ -245,9 +246,7 @@ function PerformanceEquitySvg({
               {points.map((pt, idx) => (
                 <tr key={idx}>
                   <td className="py-1 pr-3 text-text-secondary">
-                    {pt.time
-                      ? new Date(pt.time * 1000).toISOString().slice(0, 16).replace('T', ' ')
-                      : 'Baseline'}
+                    {pt.time ? fmtDateTime(pt.time, { includeTz: false }) : 'Baseline'}
                   </td>
                   <td className="py-1 text-right text-text-primary tabular-nums">
                     {formatAccountMoney(pt.equity, currency)}
@@ -999,7 +998,7 @@ export function AnalyticsPage({
                   <thead>
                     <tr className="border-b border-border-base text-[11px] font-semibold uppercase tracking-wide text-text-muted">
                       <th className="py-2 pr-2">Fold</th>
-                      <th className="py-2 pr-2">Train → Test (OOS)</th>
+                      <th className="py-2 pr-2">Train → Test (OOS · UTC)</th>
                       <th className="py-2 pr-2">Purge / Embargo</th>
                       <th className="py-2 pr-2 text-right">Trades</th>
                       <th className="py-2 pr-2 text-right">Return</th>

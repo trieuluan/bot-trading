@@ -1,5 +1,6 @@
 import { AlertTriangle, OctagonAlert, Play, RefreshCw, ShieldAlert, Square } from 'lucide-react';
 import { useState } from 'react';
+import { useTimezone } from '../../lib/timezone-context';
 import {
   formatAccountMoney,
   getRuntimeControlDisplay,
@@ -22,13 +23,6 @@ interface EnvironmentControlPanelProps {
 
 const ENV_ORDER: RuntimeEnvId[] = ['futures_paper', 'forex_demo', 'forex_live'];
 
-function formatChangedAt(iso: string | null): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('vi-VN', { hour12: false });
-}
-
 export function EnvironmentControlPanel({
   controls,
   haltedAll,
@@ -38,6 +32,7 @@ export function EnvironmentControlPanel({
   accountCapitals,
   onRefresh,
 }: EnvironmentControlPanelProps) {
+  const { formatDateTime: fmtDateTime } = useTimezone();
   const [modalEnv, setModalEnv] = useState<RuntimeEnvId | null>(null);
   const [modalAction, setModalAction] = useState<'start' | 'stop'>('start');
 
@@ -106,7 +101,9 @@ export function EnvironmentControlPanel({
           const control = controlMap.get(envId);
           const display = getRuntimeControlDisplay(control, haltedAll, error);
           const isLive = meta.isLive;
-          const changedAtText = formatChangedAt(control?.changed_at ?? null);
+          const changedAtText = control?.changed_at
+            ? fmtDateTime(control.changed_at, { fallback: control.changed_at })
+            : null;
           const cap = accountCapitals?.[envId];
           const capCcy = cap?.currency ?? (envId === 'futures_paper' ? 'USDT' : 'USD');
 

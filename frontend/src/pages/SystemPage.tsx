@@ -18,6 +18,7 @@ import {
   type DemoHealthResponse,
 } from '../lib/c7-api';
 import type { ShellPageId } from '../lib/shell-config';
+import { useTimezone } from '../lib/timezone-context';
 import type { UnavailableField } from '../types/brain';
 
 interface SystemPageProps {
@@ -68,6 +69,7 @@ function formatFieldValue(field: UnavailableField | undefined): {
 }
 
 export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
+  const { activeOffsetLabel, formatDateTime: fmtDateTime } = useTimezone();
   const [runner, setRunner] = useState<Record<string, UnavailableField> | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -128,7 +130,19 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
     return () => window.clearInterval(timer);
   }, [serverOffsetMs]);
 
-  const heartbeat = formatFieldValue(runner?.heartbeat);
+  const rawHeartbeat = formatFieldValue(runner?.heartbeat);
+  const heartbeatFormatted =
+    !rawHeartbeat.isUnavailable && runner?.heartbeat?.value != null
+      ? fmtDateTime(runner.heartbeat.value as number | string, { fallback: rawHeartbeat.text })
+      : rawHeartbeat.text;
+  const heartbeat = {
+    ...rawHeartbeat,
+    text: heartbeatFormatted,
+    rawTitle:
+      !rawHeartbeat.isUnavailable && runner?.heartbeat?.value != null
+        ? `Raw epoch: ${String(runner.heartbeat.value)}`
+        : undefined,
+  };
   const queue = formatFieldValue(runner?.queue);
   const staleQuote = formatFieldValue(runner?.stale_quote);
   const missingCandle = formatFieldValue(runner?.missing_candle);
@@ -151,7 +165,7 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
         <div className="flex flex-wrap items-center gap-2">
           <div
             className="inline-flex min-h-[36px] items-center gap-2 rounded-md border border-border-base bg-surface-1 px-3 font-mono text-xs text-text-secondary tabular-nums"
-            title={`Nến H4 kế đóng lúc ${countdown.nextCloseUtcIso}`}
+            title={`Nến H4 kế đóng lúc ${fmtDateTime(countdown.nextCloseSec, { fallback: countdown.nextCloseUtcIso })}`}
           >
             <Clock size={14} className="text-bull" aria-hidden="true" />
             <span>
@@ -207,7 +221,8 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
           {
             label: 'Heartbeat & Nến đóng gần nhất',
             field: heartbeat,
-            fallbackSub: 'Độ trễ TB xử lý nến UTC',
+            fallbackSub: `Cập nhật (${activeOffsetLabel}) · Độ trễ TB xử lý nến`,
+            compactText: true,
           },
           {
             label: 'Hàng chờ Idempotency',
@@ -231,9 +246,10 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
           >
             <span className="text-[11px] font-semibold text-text-muted">{card.label}</span>
             <div
-              className={`font-mono text-xl font-bold tabular-nums ${
-                card.field.isUnavailable ? 'text-[var(--warn-text)]' : 'text-text-primary'
-              }`}
+              title={'rawTitle' in card.field ? card.field.rawTitle : undefined}
+              className={`font-mono font-bold tabular-nums ${
+                'compactText' in card && card.compactText ? 'text-base sm:text-lg' : 'text-xl'
+              } ${card.field.isUnavailable ? 'text-[var(--warn-text)]' : 'text-text-primary'}`}
             >
               {loading ? '—' : card.field.text}
             </div>
@@ -379,7 +395,7 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
                 Nhật ký evaluation_trace &amp; Hệ thống
               </h2>
               <span className="rounded border border-border-base bg-surface-2 px-2 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
-                UTC
+                {activeOffsetLabel}
               </span>
             </div>
 
