@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { extractSetupQuality } from '../../lib/setup-quality';
 import type { BrainSensorSnapshot } from '../../types/brain';
 import { LAYER_META_BY_KEY, type ChartLayerKey } from './ChartLayerPanel';
@@ -21,6 +22,13 @@ interface SignalInspectPopoverProps {
 
 export function SignalInspectPopover({ target, onClose }: SignalInspectPopoverProps) {
   const popoverRef = useRef<HTMLDivElement>(null);
+  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 767px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const update = () => setMobile(media.matches);
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
   const summary = extractSetupQuality(target.features);
   const { q, style, pillars, penalty, summaryText } = summary;
 
@@ -45,13 +53,15 @@ export function SignalInspectPopover({ target, onClose }: SignalInspectPopoverPr
   const sideText =
     target.side === 'long' ? 'LONG' : target.side === 'short' ? 'SHORT' : 'SIGNAL';
 
-  return (
+  const panel = (
     <div
       ref={popoverRef}
       role="dialog"
+      aria-modal={mobile || undefined}
       aria-label={`Chi tiết Q Score ${target.badgeLabel}`}
-      className="absolute left-3 top-3 z-40 flex w-[356px] max-w-[calc(100%-1.5rem)] flex-col gap-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-1)]/98 p-3 shadow-2xl backdrop-blur-sm"
+      className="flex max-h-[85dvh] w-full flex-col gap-2.5 overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface-1)] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl md:absolute md:left-3 md:top-3 md:z-40 md:max-h-none md:w-[356px] md:max-w-[calc(100%-1.5rem)] md:overflow-visible md:rounded-lg md:bg-[var(--bg-surface-1)]/98 md:p-3 md:backdrop-blur-sm"
     >
+      <div className="mx-auto h-1 w-10 shrink-0 rounded-full bg-[var(--border-strong)] md:hidden" aria-hidden="true" />
       {/* Header */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -68,7 +78,7 @@ export function SignalInspectPopover({ target, onClose }: SignalInspectPopoverPr
           onClick={onClose}
           title="Đóng"
           aria-label="Đóng chi tiết Q Score"
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]"
+          className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] md:size-6"
         >
           <X size={14} aria-hidden="true" />
         </button>
@@ -158,4 +168,8 @@ export function SignalInspectPopover({ target, onClose }: SignalInspectPopoverPr
       </div>
     </div>
   );
+
+  return mobile
+    ? createPortal(<div className="fixed inset-0 z-[100] flex items-end bg-black/50">{panel}</div>, document.body)
+    : panel;
 }

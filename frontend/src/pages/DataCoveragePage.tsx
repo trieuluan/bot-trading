@@ -175,7 +175,7 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
         <button
           type="button"
           onClick={() => void loadCoverage()}
-          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
         >
           <RefreshCw size={13} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
           <span>Làm mới</span>
@@ -317,7 +317,7 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Lọc cặp..."
                 aria-label="Lọc cặp dữ liệu"
-                className="min-h-[32px] w-36 rounded-md border border-border-base bg-surface-2 pl-7 pr-2 text-xs text-text-primary placeholder:text-text-muted"
+                className="min-h-[44px] w-36 rounded-md border border-border-base bg-surface-2 pl-7 pr-2 text-xs text-text-primary placeholder:text-text-muted"
               />
             </label>
 
@@ -334,7 +334,7 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                   key={v.id}
                   type="button"
                   onClick={() => setVenueFilter(v.id)}
-                  className={`rounded px-2 py-1 font-semibold transition-colors ${
+                  className={`min-h-[44px] rounded px-2 py-1 font-semibold transition-colors ${
                     venueFilter === v.id
                       ? 'bg-surface-1 text-text-primary shadow-xs'
                       : 'text-text-muted hover:text-text-primary'
@@ -352,7 +352,7 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                   key={tf}
                   type="button"
                   onClick={() => setTfFilter(tf)}
-                  className={`rounded px-2 py-1 font-mono font-semibold transition-colors ${
+                  className={`min-h-[44px] rounded px-2 py-1 font-mono font-semibold transition-colors ${
                     tfFilter === tf
                       ? 'bg-surface-1 text-text-primary shadow-xs'
                       : 'text-text-muted hover:text-text-primary'
@@ -389,9 +389,11 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
           </div>
         ) : (
           <>
-            {/* Desktop Table */}
-            <div className="hidden overflow-x-auto lg:block">
-              <table className="w-full border-collapse text-left text-xs">
+            <div className="border-b border-border-base bg-surface-2 px-4 py-2 text-right text-xs text-text-secondary lg:hidden">
+              ← Vuốt ngang để xem toàn bộ bảng →
+            </div>
+            <div role="region" aria-label="Bảng độ phủ nến, cuộn ngang" tabIndex={0} className="overflow-x-auto">
+              <table className="w-full min-w-[900px] border-collapse text-left text-xs lg:min-w-0">
                 <thead>
                   <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">
                     <th className="px-4 py-2.5">Cặp / Sàn</th>
@@ -410,12 +412,12 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                     const tfLabel = normalizeTf(row.timeframe);
                     const audit = gapAuditMap.get(row.symbol);
                     const costLabel = forex
-                      ? data?.swap?.status === 'unavailable'
-                        ? 'Swap lịch sử: Thiếu'
-                        : 'Swap: Có'
-                      : data?.funding?.status === 'unavailable'
-                        ? 'Funding lịch sử: Thiếu'
-                        : 'Funding: Có';
+                      ? data?.swap?.status === 'observed'
+                        ? 'Swap: Có'
+                        : 'Swap lịch sử: Thiếu'
+                      : data?.funding?.status === 'observed'
+                        ? 'Funding: Có'
+                        : 'Funding lịch sử: Thiếu';
 
                     return (
                       <tr
@@ -462,44 +464,6 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
                   })}
                 </tbody>
               </table>
-            </div>
-
-            {/* Mobile & Tablet Cards */}
-            <div className="grid grid-cols-1 divide-y divide-border-subtle sm:grid-cols-2 sm:gap-px sm:divide-y-0 sm:bg-border-subtle lg:hidden">
-              {filteredCandles.map((row, idx) => {
-                const forex = isForexSource(row);
-                const tfLabel = normalizeTf(row.timeframe);
-                return (
-                  <div
-                    key={`m-${row.provenance}-${row.symbol}-${row.timeframe}-${idx}`}
-                    className="flex flex-col gap-1.5 bg-surface-1 p-3.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <span className="font-mono font-bold text-text-primary">{row.symbol}</span>
-                        <span className="ml-2 text-[11px] text-text-muted">{row.source}</span>
-                      </div>
-                      <span className="rounded border border-border-base bg-surface-2 px-2 py-0.5 font-mono text-[11px] font-semibold text-text-secondary">
-                        {tfLabel}
-                        {row.price_type ? `·${row.price_type}` : ''}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between font-mono text-[11px] text-text-secondary tabular-nums">
-                      <span title={`${fmtDateTime(row.min_time)} → ${fmtDateTime(row.max_time)}`}>
-                        {fmtDateOnly(row.min_time)} → {fmtDateOnly(row.max_time)}
-                      </span>
-                      <span className="font-bold text-text-primary">
-                        {row.count.toLocaleString('en-US')} nến (
-                        {formatYearsSpan(row.min_time, row.max_time)})
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-text-muted">
-                      <span>{forex ? 'Swap lịch sử: Thiếu' : 'Funding lịch sử: Thiếu'}</span>
-                      <span className="font-mono">{row.provenance}</span>
-                    </div>
-                  </div>
-                );
-              })}
             </div>
           </>
         )}

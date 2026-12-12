@@ -332,7 +332,7 @@ export function RiskPage({
             void onRefreshControls();
           }}
           disabled={loading}
-          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-60"
+          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-60"
         >
           <RefreshCw size={13} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
           <span>Làm mới C3/C6</span>

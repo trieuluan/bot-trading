@@ -229,7 +229,7 @@ export function WorkspaceChartCanvas({
     heightClass ??
     (expanded
       ? 'h-[520px] sm:h-[640px] lg:h-[72vh] lg:min-h-[620px] lg:max-h-[840px]'
-      : 'h-[380px] sm:h-[460px] lg:h-[540px] 2xl:h-[620px]');
+      : 'h-[clamp(250px,40dvh,340px)] sm:h-[460px] lg:h-[540px] 2xl:h-[620px]');
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -1228,7 +1228,7 @@ export function WorkspaceChartCanvas({
   ]);
 
   return (
-    <div className="relative w-full">
+    <div className="relative z-0 w-full">
       <div
         ref={containerRef}
         className={`w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas transition-[height] duration-200 ${resolvedHeight}`}

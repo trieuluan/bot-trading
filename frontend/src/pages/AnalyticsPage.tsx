@@ -49,7 +49,7 @@ type AnalyticsTab = 'performance' | 'validation';
 function GateStatusPill({ status, label }: { status: ValidationGateStatus; label: string }) {
   if (status === 'pass') {
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--bull-text)] whitespace-nowrap">
+      <span className="inline-flex min-h-[44px] items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--bull-text)] whitespace-nowrap">
         <CheckCircle2 size={11} aria-hidden="true" />
         <span>{label}</span>
       </span>
@@ -57,14 +57,14 @@ function GateStatusPill({ status, label }: { status: ValidationGateStatus; label
   }
   if (status === 'fail') {
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-bear-border bg-bear-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--bear-text)] whitespace-nowrap">
+      <span className="inline-flex min-h-[44px] items-center gap-1 rounded border border-bear-border bg-bear-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--bear-text)] whitespace-nowrap">
         <XCircle size={11} aria-hidden="true" />
         <span>{label}</span>
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded border border-warn-border bg-warn-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--warn-text)] whitespace-nowrap">
+    <span className="inline-flex min-h-[44px] items-center gap-1 rounded border border-warn-border bg-warn-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--warn-text)] whitespace-nowrap">
       <Clock size={11} aria-hidden="true" />
       <span>{label}</span>
     </span>
@@ -504,7 +504,7 @@ export function AnalyticsPage({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full items-center gap-2">
           <StretchyTabs
             ariaLabel="Chế độ xem Hiệu suất và Validation"
             value={tab}
@@ -534,7 +534,7 @@ export function AnalyticsPage({
                 <button
                   type="button"
                   onClick={() => setDemoMode(false)}
-                  className="rounded border border-warn-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
+                  className="min-h-[44px] rounded border border-warn-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
                 >
                   Chuyển API thật
                 </button>
@@ -542,7 +542,7 @@ export function AnalyticsPage({
               <button
                 type="button"
                 onClick={() => setTab('validation')}
-                className="inline-flex items-center gap-1 rounded border border-warn-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded border border-warn-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
               >
                 <span>Mở Validation &amp; Backtest</span>
                 <ArrowRight size={12} aria-hidden="true" />
@@ -565,7 +565,7 @@ export function AnalyticsPage({
                 <button
                   type="button"
                   onClick={loadAnalytics}
-                  className="inline-flex items-center gap-1 rounded border border-bear-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded border border-bear-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
                 >
                   <RefreshCw size={12} aria-hidden="true" />
                   <span>Thử lại</span>
@@ -573,7 +573,7 @@ export function AnalyticsPage({
                 <button
                   type="button"
                   onClick={() => setDemoMode(true)}
-                  className="rounded border border-warn-border bg-warn-bg px-2.5 py-1 font-semibold text-[var(--warn-text)]"
+                  className="min-h-[44px] rounded border border-warn-border bg-warn-bg px-2.5 py-1 font-semibold text-[var(--warn-text)]"
                 >
                   Xem dữ liệu minh họa
                 </button>
@@ -822,7 +822,7 @@ export function AnalyticsPage({
             <button
               type="button"
               onClick={() => onNavigate('strategies')}
-              className="rounded border border-warn-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
+              className="min-h-[44px] rounded border border-warn-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
             >
               Strategy Registry
             </button>

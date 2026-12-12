@@ -484,7 +484,7 @@ export function StrategyRegistryPage({ haltedAll, onNavigate }: StrategyRegistry
                           type="button"
                           aria-pressed={active}
                           onClick={() => toggleEnv(spec.id, env)}
-                          className={`inline-flex min-h-[34px] items-center rounded-md border px-2.5 font-mono text-[11px] font-bold transition-colors ${
+                          className={`inline-flex min-h-[44px] md:min-h-[34px] items-center rounded-md border px-2.5 font-mono text-[11px] font-bold transition-colors ${
                             active
                               ? activeClass
                               : 'border-border-base bg-surface-2 text-text-muted hover:text-text-primary'
@@ -499,7 +499,7 @@ export function StrategyRegistryPage({ haltedAll, onNavigate }: StrategyRegistry
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-text-muted lg:justify-end">
                     <span className="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 font-mono text-[10px]">
                       <Lock size={10} aria-hidden="true" />
-                      <span>LIVE: Điều khiển tại Rủi ro &amp; Dừng</span>
+                      <span className="min-w-0 break-words">LIVE: Điều khiển tại Rủi ro &amp; Dừng</span>
                     </span>
                     {haltedAll && (
                       <span className="rounded border border-bear-border bg-bear-bg px-1.5 py-0.5 font-mono text-[10px] text-[var(--bear-text)]">

@@ -21,7 +21,7 @@ export function Drawer({ label, onClose, children }: { label: string; onClose: (
       onClick={(event) => event.target === event.currentTarget && onClose()}
       className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-none w-[min(560px,100vw)] max-w-none overflow-y-auto overscroll-contain border-0 border-l border-border-active bg-surface-1 p-0 text-text-secondary shadow-2xl backdrop:bg-black/65 backdrop:backdrop-blur-sm animate-in slide-in-from-right duration-300 motion-reduce:animate-none"
     >
-      <div className="relative min-h-full p-5">{children}</div>
+      <div className="relative min-h-full p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">{children}</div>
     </dialog>
   );
 }

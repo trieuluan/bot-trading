@@ -444,7 +444,7 @@ export function OrderReplayDrawer({
             type="button"
             onClick={onClose}
             aria-label="Đóng chi tiết lệnh"
-            className="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary"
+            className="inline-flex size-11 shrink-0 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary"
           >
             <X size={16} aria-hidden="true" />
           </button>
@@ -481,7 +481,7 @@ export function OrderReplayDrawer({
         )}
 
         {/* 4 KPI Strip */}
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="grid grid-cols-1 gap-2.5 min-[480px]:grid-cols-2">
           <div className="rounded-lg border border-border-base bg-surface-2 p-3">
             <div className="text-[11px] text-text-muted">Net PnL</div>
             <div
@@ -648,7 +648,7 @@ export function OrderReplayDrawer({
                 <button
                   type="button"
                   onClick={() => onOpenOnChart(order)}
-                  className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-bull hover:opacity-90"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 text-[11px] font-semibold text-bull hover:opacity-90 sm:min-h-0"
                 >
                   <CandlestickChart size={11} aria-hidden="true" />
                   <span>Mở trên Chart lớn →</span>

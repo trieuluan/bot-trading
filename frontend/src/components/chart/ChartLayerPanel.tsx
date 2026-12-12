@@ -1,5 +1,6 @@
-import { ChevronDown, Layers, Pin, RotateCcw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, Layers, Pin, RotateCcw, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { StrategyId } from '../../types/brain';
 
 export type ChartLayerKey =
@@ -314,6 +315,49 @@ interface ChartLayerPanelProps {
   onReset: () => void;
 }
 
+function MobileLayersDialog({
+  label,
+  onClose,
+  children,
+}: {
+  label: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    dialog.showModal();
+    dialog.focus({ preventScroll: true });
+    return () => {
+      if (dialog.open) dialog.close();
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-label={label}
+      aria-modal="true"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => event.target === event.currentTarget && onClose()}
+      className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none border-0 bg-transparent p-0 backdrop:bg-black/50"
+    >
+      <div
+        className="flex h-full w-full items-end"
+        onClick={(event) => event.target === event.currentTarget && onClose()}
+      >
+        <div className="w-full">{children}</div>
+      </div>
+    </dialog>
+  );
+}
+
 export function ChartLayerPanel({
   layers,
   autoLayers,
@@ -327,8 +371,24 @@ export function ChartLayerPanel({
 }: ChartLayerPanelProps) {
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
+  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 767px)').matches);
+  const opener = useRef<HTMLButtonElement | null>(null);
 
-  const isExpanded = pinned || hovered;
+  useLayoutEffect(() => {
+    if (!pinned && opener.current) {
+      opener.current.focus({ preventScroll: true });
+      opener.current = null;
+    }
+  }, [pinned]);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const update = () => setMobile(media.matches);
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+
+  const isExpanded = pinned || (!mobile && hovered);
   const activeCount = countActiveLayers(layers);
 
   const activeGroupDots = CHART_LAYER_GROUPS.filter((g) =>
@@ -341,60 +401,9 @@ export function ChartLayerPanel({
       ? 'Preset'
       : 'Hover mở';
 
-  return (
-    <div
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className={`absolute right-[84px] top-2.5 z-30 rounded-lg border bg-[var(--bg-surface-1)]/95 backdrop-blur-sm transition-[width,border-color,box-shadow] duration-150 ${
-        isExpanded
-          ? 'w-[308px] border-[var(--border-strong)] shadow-2xl'
-          : 'w-auto border-[var(--border-base)] shadow-lg'
-      }`}
-      aria-label="Bảng điều khiển lớp biểu đồ"
-    >
-      {!isExpanded ? (
-        <button
-          type="button"
-          onClick={() => setPinned(true)}
-          className="flex items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]"
-          title="Di chuột hoặc bấm để mở danh sách 9 lớp biểu đồ"
-        >
-          <Layers size={13} className="text-[var(--info)]" aria-hidden="true" />
-          <span>Layers</span>
-          <span
-            className={`rounded-full border px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
-              activeCount > 0
-                ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
-                : 'border-[var(--border-base)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
-            }`}
-          >
-            {activeCount}/9
-          </span>
-          {activeGroupDots.length > 0 && (
-            <span className="inline-flex items-center gap-1" aria-hidden="true">
-              {activeGroupDots.map((g) => (
-                <span
-                  key={g.id}
-                  className="size-1.5 rounded-full"
-                  style={{ backgroundColor: g.dotColor }}
-                />
-              ))}
-            </span>
-          )}
-          <span
-            className={`text-[10px] font-medium ${
-              inspectedLabel
-                ? 'text-[var(--bull-text)]'
-                : activePreset
-                  ? 'text-[var(--info-text)]'
-                  : 'text-[var(--text-muted)]'
-            }`}
-          >
-            · {modeHint}
-          </span>
-        </button>
-      ) : (
-        <div className="flex flex-col gap-1.5 p-2.5">
+  const panel = (
+        <div className="flex max-h-[85dvh] flex-col gap-1.5 overflow-y-auto rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface-1)] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl md:max-h-none md:overflow-visible md:rounded-none md:border-0 md:bg-transparent md:p-2.5 md:shadow-none">
+          <div className="mx-auto h-1 w-10 shrink-0 rounded-full bg-[var(--border-strong)] md:hidden" aria-hidden="true" />
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
             <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs font-bold text-[var(--text-primary)]">
@@ -415,7 +424,7 @@ export function ChartLayerPanel({
                 type="button"
                 onClick={() => setPinned((p) => !p)}
                 aria-pressed={pinned}
-                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                className={`hidden items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors md:inline-flex ${
                   pinned
                     ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
                     : 'border-[var(--border-base)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -433,6 +442,7 @@ export function ChartLayerPanel({
                 <RotateCcw size={10} className="shrink-0" aria-hidden="true" />
                 <span>Đặt lại</span>
               </button>
+              <button type="button" onClick={() => setPinned(false)} aria-label="Đóng bảng lớp biểu đồ" className="inline-flex size-11 items-center justify-center rounded-md text-[var(--text-secondary)] md:hidden"><X size={18} aria-hidden="true" /></button>
             </div>
           </div>
 
@@ -457,7 +467,7 @@ export function ChartLayerPanel({
           )}
 
           {/* 4 Layer Groups */}
-          <div className="flex max-h-[260px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+          <div className="flex flex-col gap-1.5 pr-0.5 md:max-h-[260px] md:overflow-y-auto">
             {CHART_LAYER_GROUPS.map((group) => {
               const groupActiveCount = group.layers.filter((l) => layers[l.key]).length;
               const allOn = groupActiveCount === group.layers.length;
@@ -510,7 +520,7 @@ export function ChartLayerPanel({
                         role="switch"
                         aria-checked={isOn}
                         onClick={() => onToggleLayer(layer.key)}
-                        className="flex w-full items-center justify-between gap-2 rounded-[5px] border border-transparent px-1.5 py-1 text-left transition-colors hover:border-[var(--border-base)] hover:bg-[var(--bg-surface-2)]"
+                        className="flex min-h-11 w-full items-center justify-between gap-2 rounded-[5px] md:min-h-0 border border-transparent px-1.5 py-1 text-left transition-colors hover:border-[var(--border-base)] hover:bg-[var(--bg-surface-2)]"
                       >
                         <span className="flex min-w-0 items-center gap-1.5">
                           <span
@@ -557,6 +567,78 @@ export function ChartLayerPanel({
             })}
           </div>
         </div>
+  );
+
+  return (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      className={`absolute right-[84px] top-2.5 z-30 rounded-lg border bg-[var(--bg-surface-1)]/95 backdrop-blur-sm transition-[width,border-color,box-shadow] duration-150 ${
+        isExpanded
+          ? 'w-[308px] border-[var(--border-strong)] shadow-2xl'
+          : 'w-auto border-[var(--border-base)] shadow-lg'
+      }`}
+      aria-label="Bảng điều khiển lớp biểu đồ"
+    >
+      {(!isExpanded || mobile) && (
+        <button
+          type="button"
+          hidden={isExpanded}
+          style={isExpanded ? { display: 'none' } : undefined}
+          onClick={(event) => {
+            if (mobile) opener.current = event.currentTarget;
+            setPinned(true);
+          }}
+          className="flex items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]"
+          title="Di chuột hoặc bấm để mở danh sách 9 lớp biểu đồ"
+        >
+          <Layers size={13} className="text-[var(--info)]" aria-hidden="true" />
+          <span>Layers</span>
+          <span
+            className={`rounded-full border px-1.5 py-0 font-mono text-[10px] font-bold tabular-nums ${
+              activeCount > 0
+                ? 'border-[var(--info-border)] bg-[var(--info-bg)] text-[var(--info-text)]'
+                : 'border-[var(--border-base)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+            }`}
+          >
+            {activeCount}/9
+          </span>
+          {activeGroupDots.length > 0 && (
+            <span className="inline-flex items-center gap-1" aria-hidden="true">
+              {activeGroupDots.map((g) => (
+                <span
+                  key={g.id}
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: g.dotColor }}
+                />
+              ))}
+            </span>
+          )}
+          <span
+            className={`text-[10px] font-medium ${
+              inspectedLabel
+                ? 'text-[var(--bull-text)]'
+                : activePreset
+                  ? 'text-[var(--info-text)]'
+                  : 'text-[var(--text-muted)]'
+            }`}
+          >
+            · <span className={mobile && !inspectedLabel && !activePreset ? "hidden" : ""}>{modeHint}</span>{mobile && !inspectedLabel && !activePreset ? "Chạm mở" : null}
+          </span>
+        </button>
+      )}
+      {isExpanded && (
+        mobile
+          ? createPortal(
+              <MobileLayersDialog
+                label="Bảng điều khiển lớp biểu đồ"
+                onClose={() => setPinned(false)}
+              >
+                {panel}
+              </MobileLayersDialog>,
+              document.body,
+            )
+          : panel
       )}
     </div>
   );

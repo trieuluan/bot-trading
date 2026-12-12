@@ -185,7 +185,7 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
           <button
             type="button"
             onClick={() => void loadSystemData()}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
           >
             <RefreshCw size={13} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
             <span>Làm mới</span>
@@ -359,7 +359,8 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
             </span>
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="border-b border-border-base px-4 py-1 text-right text-[11px] text-text-muted sm:hidden" aria-hidden="true">Vuốt ngang để xem bảng</div>
+          <div className="overflow-x-auto" role="region" aria-label="Bảng Worker và Feed Heartbeat" tabIndex={0}>
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">

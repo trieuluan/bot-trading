@@ -24,7 +24,7 @@ export function MobileBottomNav({ page, onNavigate }: MobileBottomNavProps) {
   return (
     <nav
       aria-label="Điều hướng nhanh mobile"
-      className="fixed inset-x-0 bottom-0 z-30 grid h-[var(--mobile-nav-h)] grid-cols-5 border-t border-border-base bg-surface-1 p-1 md:hidden"
+      className="fixed inset-x-0 bottom-0 z-30 grid h-[calc(var(--mobile-nav-h)+env(safe-area-inset-bottom))] grid-cols-5 border-t border-border-base bg-surface-1 p-1 pb-[calc(4px+env(safe-area-inset-bottom))] md:hidden"
     >
       {MOBILE_NAV_ITEMS.map((item) => {
         const Icon = MOBILE_ICONS[item.id] ?? LayoutDashboard;

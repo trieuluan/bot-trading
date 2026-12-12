@@ -1144,7 +1144,7 @@ export function ChartWorkspacePage({
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0">
           {/* M15 / H1 / H4 / D1 Timeframe Switcher */}
           <div
             role="group"
@@ -1158,7 +1158,7 @@ export function ChartWorkspacePage({
                   key={tf}
                   type="button"
                   onClick={() => setTimeframe(tf)}
-                  className={`min-h-[32px] rounded-md px-2.5 font-mono text-xs font-bold transition-colors ${
+                  className={`min-h-[44px] rounded-md px-2 font-mono text-xs font-bold transition-colors sm:min-h-[32px] sm:px-2.5 ${
                     active
                       ? 'bg-surface-3 text-text-primary'
                       : 'text-text-muted hover:text-text-primary'
@@ -1175,23 +1175,23 @@ export function ChartWorkspacePage({
             onClick={toggleChartExpanded}
             aria-pressed={chartExpanded}
             title={chartExpanded ? 'Thu chiều cao biểu đồ về chuẩn' : 'Mở rộng chiều cao biểu đồ'}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border-base bg-surface-1 px-2.5 text-xs font-semibold text-text-secondary transition-colors hover:border-border-active hover:bg-surface-2 hover:text-text-primary"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg border border-border-base bg-surface-1 px-2.5 text-xs font-semibold text-text-secondary transition-colors hover:border-border-active hover:bg-surface-2 hover:text-text-primary sm:min-h-[36px]"
           >
             {chartExpanded ? (
               <Minimize2 size={14} aria-hidden="true" />
             ) : (
               <Maximize2 size={14} aria-hidden="true" />
             )}
-            <span>{chartExpanded ? 'Thu chuẩn' : 'Mở rộng'}</span>
+            <span className="hidden sm:inline">{chartExpanded ? 'Thu chuẩn' : 'Mở rộng'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setOrderDrawerOpen(true)}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary transition-colors hover:border-border-active hover:bg-surface-3"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary transition-colors hover:border-border-active hover:bg-surface-3 sm:min-h-[36px]"
           >
             <Plus size={14} aria-hidden="true" />
-            <span>Đặt lệnh (Thủ công)</span>
+            <span>Đặt lệnh<span className="hidden sm:inline"> (Thủ công)</span></span>
           </button>
         </div>
       </div>

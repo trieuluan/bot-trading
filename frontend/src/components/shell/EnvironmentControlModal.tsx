@@ -222,13 +222,13 @@ export function EnvironmentControlModal({
             type="button"
             onClick={onClose}
             aria-label="Đóng hộp thoại"
-            className="inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary"
+            className="inline-flex size-11 shrink-0 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary"
           >
             <X size={16} aria-hidden="true" />
           </button>
         </div>
 
-        <div className="flex flex-col gap-3.5 overflow-y-auto p-4.5">
+        <div className="flex flex-col gap-3.5 overflow-y-auto p-4.5 pb-[max(1.125rem,env(safe-area-inset-bottom))]">
           {isLiveStart ? (
             <div className="flex items-start gap-2.5 rounded-lg border border-[var(--accent-danger)] bg-bear-bg p-3 text-xs leading-relaxed text-[var(--bear-text)]">
               <AlertTriangle size={18} className="mt-0.5 shrink-0" aria-hidden="true" />
@@ -387,7 +387,7 @@ export function EnvironmentControlModal({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex min-h-[40px] items-center justify-center rounded-md border border-border-base bg-surface-2 px-3.5 text-xs font-semibold text-text-primary hover:bg-surface-3"
+              className="inline-flex min-h-[44px] items-center justify-center rounded-md border border-border-base bg-surface-2 px-3.5 text-xs font-semibold text-text-primary hover:bg-surface-3"
             >
               Hủy
             </button>
@@ -395,7 +395,7 @@ export function EnvironmentControlModal({
               type="button"
               disabled={!canSubmit}
               onClick={() => void handleConfirm()}
-              className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-md border px-3.5 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+              className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-md border px-3.5 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                 isLiveStart
                   ? 'border-[var(--accent-danger)] bg-[var(--accent-danger)] text-white hover:bg-[var(--accent-danger-hover)]'
                   : action === 'start'

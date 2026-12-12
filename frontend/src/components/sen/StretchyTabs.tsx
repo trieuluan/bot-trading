@@ -38,6 +38,7 @@ export function StretchyTabs<T extends string>({
 }: StretchyTabsProps<T>) {
   const containerRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [edges, setEdges] = useState({ left: false, right: false });
   const [indicator, setIndicator] = useState<{
     left: number;
     top: number;
@@ -53,15 +54,13 @@ export function StretchyTabs<T extends string>({
       setIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
-    const cRect = container.getBoundingClientRect();
-    const bRect = activeEl.getBoundingClientRect();
-    if (bRect.width === 0 || bRect.height === 0) return;
+    if (activeEl.offsetWidth === 0 || activeEl.offsetHeight === 0) return;
 
     setIndicator({
-      left: bRect.left - cRect.left,
-      top: bRect.top - cRect.top,
-      width: bRect.width,
-      height: bRect.height,
+      left: activeEl.offsetLeft,
+      top: activeEl.offsetTop,
+      width: activeEl.offsetWidth,
+      height: activeEl.offsetHeight,
       visible: true,
     });
   }, [value]);
@@ -71,30 +70,39 @@ export function StretchyTabs<T extends string>({
   }, [updateIndicator, items]);
 
   useEffect(() => {
-    const onResize = () => updateIndicator();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [updateIndicator]);
+    const container = containerRef.current;
+    if (!container) return;
+    const onResize = () => {
+      updateIndicator();
+      setEdges({ left: container.scrollLeft > 2, right: container.scrollLeft + container.clientWidth < container.scrollWidth - 2 });
+    };
+    const observer = new ResizeObserver(onResize);
+    observer.observe(container);
+    Array.from(container.children).forEach((child) => observer.observe(child));
+    container.addEventListener('scroll', onResize, { passive: true });
+    onResize();
+    return () => { observer.disconnect(); container.removeEventListener('scroll', onResize); };
+  }, [updateIndicator, items]);
 
   return (
+    <div className="min-w-0 max-w-full">
+    <div className="relative min-w-0">
     <div
       ref={containerRef}
       role="tablist"
       aria-label={ariaLabel}
       onKeyDown={(e) => {
-        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
         const idx = items.findIndex((i) => i.id === value);
         if (idx === -1) return;
         e.preventDefault();
-        const nextIdx =
-          e.key === 'ArrowRight'
-            ? (idx + 1) % items.length
-            : (idx - 1 + items.length) % items.length;
+        const nextIdx = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 :
+          e.key === 'ArrowRight' ? (idx + 1) % items.length : (idx - 1 + items.length) % items.length;
         const nextItem = items[nextIdx];
         onChange(nextItem.id);
         tabRefs.current[nextItem.id]?.focus();
       }}
-      className={`relative inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-border-base bg-surface-2 p-1 ${className}`}
+      className={`relative flex max-w-full min-w-0 flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-lg border border-border-base bg-surface-2 p-1 [scroll-padding-inline:16px] [touch-action:pan-x_pan-y] ${className}`}
     >
       <span
         aria-hidden="true"
@@ -119,7 +127,8 @@ export function StretchyTabs<T extends string>({
             aria-selected={active}
             tabIndex={active ? 0 : -1}
             onClick={() => onChange(item.id)}
-            className={`relative z-10 inline-flex min-h-[32px] items-center gap-2 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
+            onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
+            className={`relative z-10 inline-flex min-h-[44px] max-w-full shrink-0 items-center gap-2 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors duration-150 ${
               active ? 'text-text-primary' : 'text-text-secondary hover:text-text-primary'
             } ${tabClassName}`}
           >
@@ -128,6 +137,11 @@ export function StretchyTabs<T extends string>({
         );
         return wrapTab ? <Fragment key={item.id}>{wrapTab(item, tabButton)}</Fragment> : tabButton;
       })}
+    </div>
+    {edges.left && <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 left-1 z-20 w-5 rounded-l-md bg-gradient-to-r from-surface-2 to-transparent" />}
+    {edges.right && <span aria-hidden="true" className="pointer-events-none absolute inset-y-1 right-1 z-20 w-5 rounded-r-md bg-gradient-to-l from-surface-2 to-transparent" />}
+    </div>
+    {(edges.left || edges.right) && <p className="mt-1 text-xs text-text-muted">← Vuốt ngang hoặc dùng phím mũi tên →</p>}
     </div>
   );
 }

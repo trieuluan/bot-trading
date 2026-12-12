@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -143,6 +143,22 @@ export function OrdersPage({
   onOpenOrderOnChart,
 }: OrdersPageProps) {
   const { mode: tzMode, activeTimeZone } = useTimezone();
+  const envTrackRef = useRef<HTMLDivElement>(null);
+  const [envScroll, setEnvScroll] = useState({ left: false, right: false });
+
+  useEffect(() => {
+    const track = envTrackRef.current;
+    if (!track) return;
+    const update = () => setEnvScroll({
+      left: track.scrollLeft > 2,
+      right: track.scrollLeft + track.clientWidth < track.scrollWidth - 2,
+    });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(track);
+    track.addEventListener('scroll', update, { passive: true });
+    return () => { observer.disconnect(); track.removeEventListener('scroll', update); };
+  }, []);
   const [demoMode, setDemoMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('demo') === '1';
@@ -303,7 +319,10 @@ export function OrdersPage({
         aria-label="Bộ lọc sổ lệnh"
         className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-3"
       >
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Lọc nhanh theo môi trường">
+        <div className="relative min-w-0">
+        {envScroll.left && <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-surface-1 to-transparent" />}
+        {envScroll.right && <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-surface-1 to-transparent" />}
+        <div ref={envTrackRef} className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain" role="group" aria-label="Lọc nhanh theo môi trường">
           {ENV_PILLS.map((pill) => {
             const active = filter.environment === pill.id;
             return (
@@ -315,7 +334,7 @@ export function OrdersPage({
                   setFilter((prev) => ({ ...prev, environment: pill.id }));
                   setOffset(0);
                 }}
-                className={`min-h-[30px] rounded-md border px-2.5 text-[11px] font-semibold transition-colors ${
+                className={`min-h-[44px] shrink-0 whitespace-nowrap rounded-md border px-2.5 text-[11px] font-semibold transition-colors sm:min-h-[30px] ${
                   active
                     ? 'border-bull-border bg-bull-bg text-bull'
                     : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary'
@@ -326,8 +345,9 @@ export function OrdersPage({
             );
           })}
         </div>
+        </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="grid min-w-0 grid-cols-1 items-center gap-2.5 sm:grid-cols-2 lg:flex lg:flex-wrap">
         <select
           aria-label="Lọc theo thị trường"
           value={filter.market}
@@ -338,7 +358,7 @@ export function OrdersPage({
             }));
             setOffset(0);
           }}
-          className="min-h-[36px] rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary"
+          className="min-h-[44px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
         >
           <option value="all">Mọi thị trường</option>
           <option value="futures">MEXC Futures</option>
@@ -355,7 +375,7 @@ export function OrdersPage({
             }));
             setOffset(0);
           }}
-          className="min-h-[36px] rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary"
+          className="min-h-[44px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
         >
           <option value="all">Mọi môi trường</option>
           <option value="paper">PAPER</option>
@@ -374,7 +394,7 @@ export function OrdersPage({
             }));
             setOffset(0);
           }}
-          className="min-h-[36px] rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary"
+          className="min-h-[44px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
         >
           <option value="all">Mọi trạng thái</option>
           <option value="open">Đang mở &amp; Chạy ngầm</option>
@@ -382,7 +402,7 @@ export function OrdersPage({
           <option value="closed">Đã đóng</option>
         </select>
 
-        <div className="relative min-w-[180px] flex-1">
+        <div className="relative min-w-0 sm:col-span-2 lg:min-w-[180px] lg:flex-1">
           <Search
             size={14}
             aria-hidden="true"
@@ -394,11 +414,11 @@ export function OrdersPage({
             placeholder="Tìm cặp hoặc chiến lược..."
             value={filter.query}
             onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
-            className="min-h-[36px] w-full rounded-md border border-border-base bg-surface-2 pr-3 pl-8 text-xs text-text-primary placeholder:text-text-muted"
+            className="min-h-[44px] w-full rounded-md border border-border-base bg-surface-2 pr-3 pl-8 text-xs text-text-primary placeholder:text-text-muted sm:min-h-[36px]"
           />
         </div>
 
-        <div className="ml-auto font-mono text-xs text-text-secondary tabular-nums">
+        <div className="font-mono text-xs text-text-secondary tabular-nums sm:col-span-2 lg:ml-auto">
           Net lọc:{' '}
           <strong
             className={

@@ -142,12 +142,12 @@ export function RiskCapsModal({
             type="button"
             onClick={onClose}
             aria-label="Đóng hộp thoại"
-            className="inline-flex size-8 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3"
+            className="inline-flex size-11 shrink-0 items-center justify-center rounded-md border border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3"
           >
             <X size={16} aria-hidden="true" />
           </button>
         </div>
-        <div className="flex flex-col gap-3.5 overflow-y-auto p-4.5">
+        <div className="flex flex-col gap-3.5 overflow-y-auto p-4.5 pb-[max(1.125rem,env(safe-area-inset-bottom))]">
           {danger && (
             <div
               role="alert"
@@ -240,7 +240,7 @@ export function RiskCapsModal({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex min-h-[40px] items-center rounded-md border border-border-base bg-surface-2 px-3.5 text-xs font-semibold text-text-primary hover:bg-surface-3"
+              className="inline-flex min-h-[44px] items-center rounded-md border border-border-base bg-surface-2 px-3.5 text-xs font-semibold text-text-primary hover:bg-surface-3"
             >
               Hủy
             </button>
@@ -248,7 +248,7 @@ export function RiskCapsModal({
               type="button"
               disabled={!canSubmit}
               onClick={() => void confirm()}
-              className={`inline-flex min-h-[40px] items-center rounded-md border px-3.5 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 ${
+              className={`inline-flex min-h-[44px] items-center rounded-md border px-3.5 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 ${
                 danger
                   ? 'border-[var(--accent-danger)] bg-[var(--accent-danger)] text-white'
                   : 'border-bull-border bg-bull text-[var(--text-inverse)]'

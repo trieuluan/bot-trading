@@ -224,7 +224,7 @@ export function AppShell({
         onOpenControlModal={handleOpenControlModal}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col pb-[calc(var(--mobile-nav-h)+12px)] md:pb-0">
+      <div className="flex min-w-0 flex-1 flex-col pb-[calc(var(--mobile-nav-h)+max(12px,env(safe-area-inset-bottom)))] md:pb-0">
         <GlobalTopbar
           page={page}
           symbol={symbol}
@@ -233,6 +233,9 @@ export function AppShell({
           haltedAll={haltedAll}
           apiConnected={apiConnected}
           activeForexEnv={activeForexEnv}
+          paperLabel={paperLabel}
+          paperState={paperState}
+          demoLabel={demoLabel}
           demoState={demoState}
           liveLabel={liveLabel}
           liveState={liveState}
