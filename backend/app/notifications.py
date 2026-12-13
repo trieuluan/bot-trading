@@ -332,7 +332,6 @@ def notify_runner_partial(session, pos, partial_res: dict, be_stop: float, now: 
     queue(session, key, "\n".join([
         f"💰 <b>CHỐT TP1 (50%) {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
         f"💵 Chốt tại <code>{px_txt}</code> · PnL phần chốt <code>{pnl_txt}</code>",
-        f"🛡 Dời SL bảo vệ về <code>{price(be_stop)}</code>",
         f"🕒 {when(now)}",
     ]))
 

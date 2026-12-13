@@ -584,10 +584,15 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
         pos["side"] == "short" and next_stop >= float(pos["stop"]) - 1e-9
     ):
         return False
+    if pos["venue"] == "mexc" and not hasattr(broker, "update_stop"):
+        return False
     if hasattr(broker, "update_stop"):
         try:
             res = broker.update_stop(pos["order_id"], pos["symbol"], pos["side"], next_stop)
-            if isinstance(res, dict) and res.get("updated") is False and res.get("reason") == "crosses_market":
+            if pos["venue"] == "mexc":
+                if not isinstance(res, dict) or res.get("updated") is not True or float(res["stop"]) != next_stop:
+                    return False
+            elif isinstance(res, dict) and res.get("updated") is False and res.get("reason") == "crosses_market":
                 return False
         except Exception:
             return False
