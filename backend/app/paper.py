@@ -245,7 +245,8 @@ def close_position(session, wallet, trade, reason, now, price=None, exit_time=No
             kind="paper", message=f"PAPER #{trade.id}: đóng {reason}; PnL {trade.net_pnl:.2f} USDT"
         )
     )
-    notify_close(session, trade)
+    if reason != "runner":
+        notify_close(session, trade)
 
 
 def apply_stops(session, wallet, now, reconcile=True, *, quote=None):

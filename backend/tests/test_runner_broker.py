@@ -32,6 +32,53 @@ def test_mexc_paper_broker_idempotent_submit_find_close():
     assert b.find_order("k1")["closed"] is True
 
 
+def test_mexc_close_notifications_and_recovery(monkeypatch):
+    from backend.app import notifications, paper
+
+    sent = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    monkeypatch.setattr(notifications, "send_alert", lambda msg: sent.append(msg) or True)
+    with symbol_scope("BTC_USDT"):
+        sync_paper_quote(Market(100))
+    broker = MexcPaperBroker()
+
+    def opened(key):
+        result = broker.submit(key, "BTC_USDT", "short", 1.0, 110, 80)
+        with db.Session.begin() as s:
+            s.add(RunnerPosition(id=key, venue="mexc", account="paper", symbol="BTC_USDT",
+                strategy="donchian_ts_momentum", side="short", status="open", size=1,
+                entry=100, stop=110, risk=10, notional=100, order_id=key,
+                broker_order_id=result["broker_order_id"], opened_at=1700000000))
+        return result["broker_order_id"]
+
+    first = opened("close-first")
+    runner.close_position("close-first", "channel_exit", broker, 1700000100)
+    second = opened("close-second")
+    original_close = broker.close
+    def lost_response(*args):
+        original_close(*args)
+        raise TimeoutError()
+    monkeypatch.setattr(broker, "close", lost_response)
+    assert runner.close_position("close-second", "channel_exit", broker, 1700000200)["status"] == "closing"
+    monkeypatch.setattr(broker, "close", original_close)
+    runner.recover("paper", broker, now=1700000300)
+    notifications.deliver(now=2000000000)
+    assert len(sent) == 2
+    print("FIXTURE_MEXC_MESSAGE_BEGIN\n" + sent[0] + "\nFIXTURE_MEXC_MESSAGE_END")
+    for message, trade_id in zip(sent, (first, second)):
+        assert f"#{trade_id}" in message and "[PAPER · MEXC]" in message
+        assert "channel_exit" in message and "Thủ công" not in message
+
+    third = opened("close-manual")
+    with symbol_scope("BTC_USDT"), db.Session.begin() as s:
+        trade = s.get(PaperTrade, int(third))
+        paper.close_position(s, paper.lock_wallet(s), trade, "manual", 1700000400, price=100)
+    runner.recover("paper", broker, now=1700000500)
+    notifications.deliver(now=2000000000)
+    assert len(sent) == 3 and f"#{third}" in sent[-1] and "Đóng thủ công" in sent[-1]
+
+
 def _exness_client(positions=None, mutate_resp=None):
     class Client:
         api = SimpleNamespace(account_id="30000149831")
@@ -154,7 +201,12 @@ def test_exness_demo_broker_find_order_does_not_adopt_uncommented_when_pending()
     assert broker.find_order("k-pending-1") is None
 
 
-def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal():
+def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypatch):
+    from backend.app import notifications
+    sent = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    monkeypatch.setattr(notifications, "send_alert", lambda msg: sent.append(msg) or True)
     with db.Session.begin() as s:
         s.execute(text("DELETE FROM runner_positions"))
         s.execute(text("DELETE FROM paper_notifications"))
@@ -212,3 +264,5 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal():
         assert notif is not None
         assert "EURUSD" in notif.message
         assert "ĐÓNG LỆNH" in notif.message
+    notifications.deliver(now=2000000000)
+    assert len(sent) == 1 and "EURUSD" in sent[0] and "[DEMO · EXNESS]" in sent[0]

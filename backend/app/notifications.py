@@ -362,8 +362,10 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
     else:
         icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
     key = f"runner:{str(pos['id'])[:36]}:close"[:100]
+    paper_id = str(pos.get("broker_order_id") or "") if pos["venue"] == "mexc" else ""
+    paper_id = f" · #{paper_id}" if paper_id.isdecimal() else ""
     queue(session, key, "\n".join([
-        f"{icon} <b>ĐÓNG LỆNH {side} · {tag}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+        f"{icon} <b>ĐÓNG LỆNH {side} · {tag}</b> · <code>{esc(pos['symbol'])}</code>{paper_id} · <b>[{esc(env_tag)}]</b>",
         f"📌 Lý do: <code>{esc(reason)}</code>",
         f"💵 Net PnL <code>{pnl_txt}</code>",
         f"🕒 {when(now)}",

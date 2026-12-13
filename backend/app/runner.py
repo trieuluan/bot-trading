@@ -512,14 +512,22 @@ def close_position(position_id, reason, broker, now=None):
     if pos["status"] not in ("open", "closing"):
         return {"status": pos["status"]}
     with _locked(pos["account"]) as conn:
-        conn.execute(update(POS).where(POS.c.id == position_id, POS.c.status == "open").values(status="closing"))
+        current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
+        plan = dict(current.get("execution_plan") or {})
+        if current["status"] == "open":
+            plan["notification_close_reason"] = reason
+            conn.execute(update(POS).where(POS.c.id == position_id, POS.c.status == "open")
+                         .values(status="closing", execution_plan=plan))
+        else:
+            reason = plan.get("notification_close_reason", reason)
     try:
         res = broker.close(pos["order_id"] + ":close", pos["symbol"], pos["side"], pos["size"])
     except Exception as exc:  # stays 'closing' (still counted as exposure); recover() retries
         return {"status": "closing", "reason": type(exc).__name__}
-    return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason)
+    return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason,
+                     paper_notified=res.get("paper_exit_reason") not in (None, "runner"))
 
-def _finalize(pos, net_pnl, source, now, reason):
+def _finalize(pos, net_pnl, source, now, reason, paper_notified=False):
     with _locked(pos["account"]) as conn:
         cur = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("open", "closing")))
                            .values(status="closed", closed_at=now, net_pnl=net_pnl))
@@ -530,7 +538,8 @@ def _finalize(pos, net_pnl, source, now, reason):
                     if trace is not None:
                         label_closed_order(trace, order_id=pos["order_id"], status="closed", closed_at=now,
                                            net_pnl=net_pnl, initial_risk=pos["risk"], source=source)
-                notify_runner_close(s, pos, net_pnl, reason, now)
+                if not paper_notified:
+                    notify_runner_close(s, pos, net_pnl, reason, now)
                 s.flush()
     return {"status": "closed", "reason": reason}
 
@@ -727,7 +736,9 @@ def recover(account, broker, now=None):
         except Exception:
             continue
         if p["status"] == "open" and found and found.get("closed"):
-            _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, "broker_exit")
+            reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
+            _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,
+                      paper_notified=found.get("paper_exit_reason") not in (None, "runner"))
         elif p["status"] == "pending" and found is None:
             with db.Session() as s:
                 ev = s.execute(select(EV).where(EV.c.position_id == p["id"])).mappings().first()

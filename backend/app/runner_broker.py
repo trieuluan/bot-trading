@@ -32,7 +32,7 @@ class MexcPaperBroker:
             trade = s.get(PaperTrade, cmd.result["trade_id"])
             out = {"broker_order_id": str(trade.id), "stop_attached": True}
             if trade.exit_time is not None:
-                out.update(closed=True, net_pnl=trade.net_pnl)
+                out.update(closed=True, net_pnl=trade.net_pnl, paper_exit_reason=trade.exit_reason)
             return out
 
     def submit(self, key, symbol, side, size, stop, target):
@@ -167,7 +167,7 @@ class MexcPaperBroker:
             trade = s.get(PaperTrade, s.get(PaperCommand, _cmd_id(order_key)).result["trade_id"])
             if trade.exit_time is None:
                 paper.close_position(s, wallet, trade, "runner", int(self.now or time.time()))
-            return {"net_pnl": trade.net_pnl, "source": "mexc_paper"}
+            return {"net_pnl": trade.net_pnl, "source": "mexc_paper", "paper_exit_reason": trade.exit_reason}
 
 
 def _deal_amount(raw):
