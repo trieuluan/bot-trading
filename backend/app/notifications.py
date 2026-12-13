@@ -1,8 +1,10 @@
 """Transactional paper alerts. Delivery is at least once after DB commit."""
 
 import asyncio
+import hashlib
 import html
 import logging
+import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -10,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from .alerts import send_alert
-from .db import PaperNotification, Session
+from .db import PaperNotification, RunnerPosition, Session
 
 EXIT_LABELS = {
     "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng thủ công",
@@ -133,8 +135,25 @@ EXIT_ICONS = {"stop_loss": "🛑", "recovered_stop_loss": "🛑", "take_profit":
               "manual": "✋", "liquidation": "💥", "time_stop": "⏱", "ladder_complete": "🪜",
               "signal_invalidation": "⚠️", "funding_exit": "💸"}
 
-def strategy_html(trade, audit):
-    return esc(strategy_line(audit)) if trade.origin == "auto" else "Thủ công"
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def strategy_html(trade, audit, session=None):
+    if trade.origin == "auto":
+        return esc(strategy_line(audit))
+    if trade.origin == "runner":
+        mon = trade.monitoring if isinstance(getattr(trade, "monitoring", None), dict) else {}
+        strat = mon.get("runner_strategy")
+        if not strat and session is not None and getattr(trade, "id", None) is not None:
+            strat = session.scalar(
+                select(RunnerPosition.strategy)
+                .where(RunnerPosition.venue == "mexc", RunnerPosition.broker_order_id == str(trade.id))
+                .limit(1)
+            )
+        label = _runner_strategy_label(str(strat)) if strat else "Runner Auto"
+        return f"{esc(label)} · [PAPER · MEXC]"
+    return "Thủ công"
 
 def notify_open(session, trade, audit, balance, reason=None):
     notional = trade.entry * trade.quantity
@@ -143,7 +162,7 @@ def notify_open(session, trade, audit, balance, reason=None):
     icon, side = ("🟢 📈", "LONG") if trade.side == "long" else ("🔴 📉", "SHORT")
     queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-0-open", "\n".join([
         f"{icon} <b>MỞ LỆNH {side}</b> · {esc(trade.symbol)} · #{trade.id} ({'AUTO' if trade.origin == 'auto' else 'THỦ CÔNG'})",
-        f"🧠 {strategy_html(trade, audit)}",
+        f"🧠 {strategy_html(trade, audit, session)}",
         "",
         f"▫️ Entry <code>{price(trade.entry)}</code>",
         f"🛑 SL <code>{price(trade.stop)}</code>  <i>(-{risk:,.2f} USDT)</i>",
@@ -162,7 +181,7 @@ def notify_partial(session, trade, fill, quantity, net, left, candle_time):
     audit = audit_of(session, trade)
     queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-1-partial-{candle_time}", "\n".join([
         f"🟡 <b>CHỐT MỘT PHẦN {trade.side.upper()}</b> · {esc(trade.symbol)} · #{trade.id}",
-        f"🧠 {strategy_html(trade, audit)}",
+        f"🧠 {strategy_html(trade, audit, session)}",
         "",
         f"💵 Chốt {quantity:g} tại <code>{price(fill)}</code> (entry <code>{price(trade.entry)}</code>)",
         f"{'✅' if net > 0 else '❌' if net < 0 else '➖'} PnL sau phí <b>{net:+,.2f} USDT</b> <i>(chưa phân bổ funding)</i>",
@@ -202,7 +221,7 @@ def notify_stop_update(session, trade, old_stop, new_stop, candle_time, old_targ
     icon = "🎯" if not stop_moved else "🛡" if est_pnl >= 0 else "📍"
     lines = [
         f"{icon} <b>DỜI {title} {trade.side.upper()}</b> · {esc(trade.symbol)} · #{trade.id}",
-        f"🧠 {strategy_html(trade, audit)}",
+        f"🧠 {strategy_html(trade, audit, session)}",
         "",
     ]
     if stop_moved:
@@ -252,7 +271,7 @@ def notify_close(session, trade):
     queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-2-close", "\n".join([
         f"{icon} <b>ĐÓNG LỆNH {trade.side.upper()} · {word}</b> · {esc(trade.symbol)} · #{trade.id}",
         f"{EXIT_ICONS.get(trade.exit_reason, '🔔')} {esc(reason)}",
-        f"🧠 {strategy_html(trade, audit)}",
+        f"🧠 {strategy_html(trade, audit, session)}",
         "",
         f"💰 PnL ròng <b>{net:+,.2f} USDT</b>{r_text}",
         f"▫️ <code>{price(trade.entry)}</code> → <code>{price(trade.exit)}</code> · Giữ {max(0, (trade.exit_time - trade.entry_time) // 60)} phút",
@@ -320,14 +339,16 @@ def notify_runner_open(session, pos, entry_px: float, stop_px: float, target_px:
     ]))
 
 
-def notify_runner_partial(session, pos, partial_res: dict, be_stop: float, now: int):
+def notify_runner_partial(session, pos, partial_res: dict, be_stop: float | None = None, now: int | None = None):
+    if now is None and isinstance(be_stop, int) and not isinstance(be_stop, bool):
+        now = be_stop
     env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
     pnl = partial_res.get("realized_net")
-    pnl_txt = f"{float(pnl):+.2f} {ccy}" if isinstance(pnl, (int, float)) else "—"
+    pnl_txt = f"{float(pnl):+.2f} {ccy}" if _is_finite_number(pnl) else "—"
     exit_px = partial_res.get("exit_price")
-    px_txt = price(float(exit_px)) if isinstance(exit_px, (int, float)) else "—"
+    px_txt = price(float(exit_px)) if _is_finite_number(exit_px) else "—"
     key = f"runner:{str(pos['id'])[:36]}:tp1"[:100]
     queue(session, key, "\n".join([
         f"💰 <b>CHỐT TP1 (50%) {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
@@ -347,17 +368,31 @@ def notify_runner_stop_update(session, pos, old_stop: float, new_stop: float, no
     ]))
 
 
+def notify_runner_leg_stop_update(session, pos, leg: dict, now: int):
+    env_tag = _runner_env_tag(pos["venue"], pos["account"])
+    side = str(pos["side"]).upper()
+    identity = hashlib.sha256(
+        f"{pos['id']}:{leg['id']}:{round(float(leg['stop']), 6)}".encode()
+    ).hexdigest()
+    key = f"runner:leg-sl:{identity}"[:100]
+    queue(session, key, "\n".join([
+        f"🛡 <b>DỜI SL MỘT LEG {esc(side)}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+        f"🛑 Leg <code>{esc(leg['id'])}</code> · SL <code>{price(float(leg['old_stop']))}</code> → <code>{price(float(leg['stop']))}</code>",
+        "⚠️ Chưa xác nhận bảo vệ toàn vị thế",
+        f"🕒 {when(now)}",
+    ]))
+
+
 def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
     env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
     risk = float(pos.get("risk") or 0.0)
-    if isinstance(net_pnl, (int, float)):
-        win = net_pnl > 0
-        icon = "✅" if win else "❌"
-        tag = "LÃI" if win else "LỖ"
-        r_str = f" ({net_pnl / risk:+.2f}R)" if risk > 0 else ""
-        pnl_txt = f"{net_pnl:+.2f} {ccy}{r_str}"
+    if _is_finite_number(net_pnl):
+        pnl_val = float(net_pnl)
+        icon, tag = ("✅", "LÃI") if pnl_val > 0 else ("❌", "LỖ") if pnl_val < 0 else ("➖", "HÒA")
+        r_str = f" ({pnl_val / risk:+.2f}R)" if risk > 0 else ""
+        pnl_txt = f"{pnl_val:+.2f} {ccy}{r_str}"
     else:
         icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
     key = f"runner:{str(pos['id'])[:36]}:close"[:100]

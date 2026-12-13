@@ -9,6 +9,7 @@ Entries are gated by health, C6 (demo), daily loss, HALT and admission. Exits ar
 All writers of account exposure take the same account lock as risk_admission.admit.
 """
 import hashlib
+import math
 import time
 import uuid
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from .evaluation_trace import label_closed_order, persist_evaluation
 from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry
 from .notifications import (
     notify_runner_close,
+    notify_runner_leg_stop_update,
     notify_runner_open,
     notify_runner_partial,
     notify_runner_stop_update,
@@ -290,7 +292,10 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
                 or (risk_dist > 0 and direction * (float(candles[-1].close) - float(held["entry"])) / risk_dist >= activate_r)
             )
             if _apply_trailing_stop(held, new_stop, broker, trail_activated=trail_reached, now=now):
-                held = {**held, "stop": new_stop}
+                with db.Session() as s:
+                    refreshed = s.execute(select(POS).where(POS.c.id == held["id"])).mappings().first()
+                if refreshed:
+                    held = refreshed
     if (
         own
         and held["status"] == "open"
@@ -472,27 +477,45 @@ def _submit(ev, broker, now):
         stop_on_broker=bool(found.get("stop_attached")),
         opened_at=now,
     )
+    entry_px = float(found["fill_price"]) if found.get("fill_price") is not None else float(pos["entry"])
+    raw_stop = found.get("stop")
+    stop_px = (
+        float(raw_stop)
+        if isinstance(raw_stop, (int, float))
+        and not isinstance(raw_stop, bool)
+        and math.isfinite(float(raw_stop))
+        and float(raw_stop) > 0
+        else float(pos["stop"])
+    )
+    if found.get("fill_price") is not None:
+        values["entry"] = entry_px
+    if stop_px != float(pos["stop"]):
+        values["stop"] = stop_px
+    if found.get("fill_price") is not None or stop_px != float(pos["stop"]):
+        old_dist = abs(float(pos["entry"]) - float(pos["stop"]))
+        new_dist = abs(entry_px - stop_px)
+        if old_dist > 0 and new_dist > 0:
+            values["risk"] = float(pos["risk"]) * (new_dist / old_dist)
     if plan is not None:
         plan["stage"] = "open"
         if found.get("fill_price") is not None:
-            fill_px = float(found["fill_price"])
-            plan["fill_entry"] = fill_px
-            old_dist = abs(float(pos["entry"]) - float(pos["stop"]))
-            new_dist = abs(fill_px - float(pos["stop"]))
-            if old_dist > 0 and new_dist > 0:
-                values["risk"] = float(pos["risk"]) * (new_dist / old_dist)
-            values["entry"] = fill_px
+            plan["fill_entry"] = entry_px
+        if stop_px != float(pos["stop"]):
+            plan["current_stop"] = stop_px
         if "split_legs" in found:
             plan["split_legs"] = bool(found["split_legs"])
         if "single_leg_fallback" in found:
             plan["single_leg_fallback"] = bool(found["single_leg_fallback"])
+        tp1_pid = found.get("tp1_broker_order_id")
+        if tp1_pid and not str(tp1_pid).startswith("pending:"):
+            plan["tp1_broker_order_id"] = str(tp1_pid)
         values["execution_plan"] = plan
     with _locked(pos["account"]) as conn:
         res = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(**values))
         if res.rowcount == 1:
+            pos_notif = {**pos, **values}
             with OrmSession(bind=conn) as s:
-                entry_px = float(values.get("entry") or pos["entry"])
-                notify_runner_open(s, pos, entry_px, float(pos["stop"]), pos["target"], now)
+                notify_runner_open(s, pos_notif, entry_px, stop_px, pos["target"], now)
                 s.flush()
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
@@ -580,22 +603,79 @@ def _cancel_staging(account, position_id, now, reason):
 
 def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=None):
     next_stop = float(new_stop)
+    if not math.isfinite(next_stop) or next_stop <= 0:
+        return False
     if (pos["side"] == "long" and next_stop <= float(pos["stop"]) + 1e-9) or (
         pos["side"] == "short" and next_stop >= float(pos["stop"]) - 1e-9
     ):
         return False
-    if pos["venue"] == "mexc" and not hasattr(broker, "update_stop"):
+    if not hasattr(broker, "update_stop"):
         return False
-    if hasattr(broker, "update_stop"):
-        try:
-            res = broker.update_stop(pos["order_id"], pos["symbol"], pos["side"], next_stop)
-            if pos["venue"] == "mexc":
-                if not isinstance(res, dict) or res.get("updated") is not True or float(res["stop"]) != next_stop:
-                    return False
-            elif isinstance(res, dict) and res.get("updated") is False and res.get("reason") == "crosses_market":
-                return False
-        except Exception:
+    try:
+        res = broker.update_stop(pos["order_id"], pos["symbol"], pos["side"], next_stop)
+        if not isinstance(res, dict):
             return False
+        if pos["venue"] == "exness":
+            if res.get("confirmed") is not True:
+                patches = res.get("confirmed_patches") or []
+                legs_updated = int(res.get("legs_updated") or 0)
+                req_stop = res.get("requested_stop")
+                has_pending = (
+                    legs_updated > 0
+                    and isinstance(req_stop, (int, float))
+                    and not isinstance(req_stop, bool)
+                    and math.isfinite(float(req_stop))
+                    and float(req_stop) > 0
+                )
+                if has_pending or patches:
+                    with _locked(pos["account"]) as conn:
+                        cur = conn.execute(
+                            select(POS).where(POS.c.id == pos["id"], POS.c.status == "open")
+                        ).mappings().first()
+                        if cur:
+                            if has_pending:
+                                plan = dict(cur.get("execution_plan") or {})
+                                plan["pending_stop"] = float(req_stop)
+                                conn.execute(
+                                    update(POS)
+                                    .where(POS.c.id == pos["id"], POS.c.status == "open")
+                                    .values(execution_plan=plan)
+                                )
+                            if patches:
+                                with OrmSession(bind=conn) as s:
+                                    for leg in patches:
+                                        notify_runner_leg_stop_update(s, cur, leg, _now(now))
+                                    s.flush()
+                return False
+            actual_stop = float(res["stop"])
+            requested_stop = float(res["requested_stop"])
+            if (
+                not math.isfinite(actual_stop)
+                or actual_stop <= 0
+                or not math.isfinite(requested_stop)
+                or requested_stop <= 0
+                or (pos["side"] == "long" and actual_stop < requested_stop - 1e-9)
+                or (pos["side"] == "short" and actual_stop > requested_stop + 1e-9)
+            ):
+                return False
+            next_stop = actual_stop
+        elif pos["venue"] == "mexc":
+            actual_stop = float(res["stop"])
+            confirmed = res.get("updated") is True or res.get("reason") == "not_tightened"
+            if (
+                not confirmed
+                or not math.isfinite(actual_stop)
+                or actual_stop <= 0
+                or (pos["side"] == "long" and actual_stop < next_stop - 1e-9)
+                or (pos["side"] == "short" and actual_stop > next_stop + 1e-9)
+            ):
+                return False
+            next_stop = actual_stop
+        else:
+            if res.get("updated") is not True:
+                return False
+    except Exception:
+        return False
     with _locked(pos["account"]) as conn:
         cur = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().first()
         if not cur or cur["status"] != "open":
@@ -605,6 +685,9 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
         ):
             return False
         plan = dict(cur.get("execution_plan") or {})
+        had_pending = plan.pop("pending_stop", None) is not None
+        if plan.get("tp1_be_stop") is not None and abs(float(new_stop) - float(plan["tp1_be_stop"])) <= 1e-9:
+            plan.pop("tp1_be_stop", None)
         plan["current_stop"] = next_stop
         if trail_activated:
             plan["trail_activated"] = True
@@ -615,7 +698,12 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
             .where(POS.c.id == pos["id"], POS.c.status == "open")
             .values(stop=next_stop, execution_plan=plan)
         )
-        if upd.rowcount == 1:
+        should_notify = (
+            res.get("updated") is True or had_pending
+            if pos["venue"] in ("exness", "mexc")
+            else True
+        )
+        if upd.rowcount == 1 and should_notify:
             with OrmSession(bind=conn) as s:
                 notify_runner_stop_update(s, cur, float(cur["stop"]), next_stop, _now(now))
                 s.flush()
@@ -705,6 +793,7 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                         risk_dist = float(plan.get("risk_dist") or abs(float(pos["entry"]) - float(pos["stop"])))
                         be_stop = float(pos["entry"]) + direction * 0.10 * risk_dist
                         plan["tp1_done"] = True
+                        plan["tp1_be_stop"] = be_stop
                         plan["partial_realized_net"] = p_res.get("realized_net")
                         with _locked(account) as conn:
                             upd = conn.execute(
@@ -717,8 +806,16 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                                     notify_runner_partial(s, pos, p_res, be_stop, now)
                                     s.flush()
                         pos_copy = {**pos, "execution_plan": plan}
-                        _apply_trailing_stop(pos_copy, be_stop, broker)
+                        _apply_trailing_stop(pos_copy, be_stop, broker, now=now)
                         out.append({"status": "partial_closed", "position_id": pos["id"], "realized_net": p_res.get("realized_net")})
+            elif plan.get("tp1_done") and plan.get("tp1_be_stop") is not None:
+                be_stop = float(plan["tp1_be_stop"])
+                needs_be = (
+                    (pos["side"] == "long" and float(pos["stop"]) < be_stop - 1e-9)
+                    or (pos["side"] == "short" and float(pos["stop"]) > be_stop + 1e-9)
+                )
+                if needs_be:
+                    _apply_trailing_stop(pos, be_stop, broker, now=now)
     return out
 
 

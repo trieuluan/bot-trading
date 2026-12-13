@@ -315,6 +315,8 @@ def test_exness_demo_broker_split_vs_min_lot_fallback_and_patch_stop():
 
         def mutate(self, method, key, body=None, position_id=None, order_id=None, quote_source=None, build=None):
             mutations.append((method, key, body, position_id, order_id))
+            if method == "PATCH":
+                next(order for order in snap_state["orders"] if order["order_id"] == order_id).update(body)
             return {"ok": True}
 
     broker = ExnessDemoBroker(FakeClient(), lambda *_: {"bid": 1.1, "ask": 1.1001, "time": 1}, lambda *_: iter([]))
