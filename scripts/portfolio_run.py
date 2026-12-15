@@ -24,7 +24,8 @@ except ImportError:  # ponytail: admission imports `text` only for its DB lock; 
     _stub.text = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('DB unavailable offline'))
     sys.modules['sqlalchemy'] = _stub
 from app import research_candles  # noqa: E402
-from app.market import Candle  # noqa: E402
+from app.market import Candle
+from app.exness_sessions import _closed_bucket  # noqa: E402
 from app.portfolio_metrics import (  # noqa: E402
     evaluate_harness_gates,
     evaluate_research_gates,
@@ -213,17 +214,28 @@ def build_exness(rows):
             side[r[2]].setdefault(r[1], {})[r[3]] = tuple(r[4:])
     mid = {s: {t: (v[0] + side['ask'][s][t][0]) / 2 for t, v in side['bid'][s].items() if t in side['ask'].get(s, {})} for s in side['bid']}
     bars, dropped, listing = [], 0, {}
-    for sym in sorted(side['bid']):
-        for t in sorted(side['bid'][sym]):
+    missing_quote_ts, missing_both_ts, missing_one_side_ts, missing_conv_ts = {}, {}, {}, {}
+    for sym in sorted(side['bid'].keys() | side['ask'].keys()):
+        times = side['bid'].get(sym, {}).keys() | side['ask'].get(sym, {}).keys()
+        missing_quote_ts[sym], missing_both_ts[sym], missing_one_side_ts[sym], missing_conv_ts[sym] = set(), set(), set(), set()
+        if any(t % H4 for t in times):
+            raise ValueError(f'unaligned H4 quote: {sym}')
+        for t in range(min(times), max(times) + H4, H4):
+            if _closed_bucket(t, H4, sym):
+                continue
+            bid = side['bid'].get(sym, {}).get(t)
             ask = side['ask'].get(sym, {}).get(t)
-            if ask is None:
+            if bid is None or ask is None:
+                missing_quote_ts[sym].add(t)
+                (missing_both_ts if bid is None and ask is None else missing_one_side_ts)[sym].add(t)
                 dropped += 1
                 continue
             conv = 1.0
             pair = FX_QUOTE[sym]
             if pair:
                 rate = mid.get(pair[0], {}).get(t)
-                if rate is None:
+                if rate is None or not 0 < rate < float('inf'):
+                    missing_conv_ts[sym].add(t)
                     dropped += 1
                     continue
                 conv = 1 / rate if pair[1] else rate
@@ -233,6 +245,7 @@ def build_exness(rows):
                           spec['max_size'], spec['fee_one_way'], spec['slippage_one_way'], spec['margin_rate']['XAUUSD' if gold else 'fx'], 'forex')
                 _validate_bar(bar)
             except (ValueError, TypeError):
+                missing_quote_ts[sym].add(t)
                 dropped += 1
                 continue
             bars.append(bar)
@@ -244,7 +257,10 @@ def build_exness(rows):
         last[b.symbol] = b
         if b.timestamp % D1 == 0:
             swap.append(Carry(b.timestamp, b.symbol, -.0001 * (b.bid[0] + b.ask[0]) / 2 * b.contract_size * b.conversion / b.contract_size))
-    return {'bars': bars, 'carry': [], 'stress_carry': swap, 'dropped': dropped, 'listing': listing, 'complete_from': {}, 'regime': None, 'beta': None}
+    return {'bars': bars, 'carry': [], 'stress_carry': swap, 'dropped': dropped,
+            'missing_quote_ts': missing_quote_ts, 'missing_both_ts': missing_both_ts,
+            'missing_one_side_ts': missing_one_side_ts, 'missing_conv_ts': missing_conv_ts,
+            'listing': listing, 'complete_from': {}, 'regime': None, 'beta': None}
 
 
 def rss_mb():
@@ -269,11 +285,12 @@ def digest_result(res):
 def run_venue(name, data, regime):
     fx = name == 'exness'
     kw = dict(bar_seconds=H4, listing_start=data['listing'], grid='events' if fx else 'full', halt_on_missing_mark=False,
-              session_tolerance=SESSION_TOLERANCE if fx else 0, regime_daily=regime, max_age=FX_MAX_AGE if fx else 0, cluster=CLUSTER[name])
+              session_tolerance=SESSION_TOLERANCE if fx else 0, regime_daily=regime, max_age=FX_MAX_AGE if fx else 0, cluster=CLUSTER[name], scheduled_forex=fx)
     bars, carry, cache = data['bars'], data['carry'], {}
     path = ART / f'portfolio2-results-{name}.json'
     prior = json.loads(path.read_text()) if path.exists() else {}
-    done = prior.get('trials', {}) if prior.get('b') == sha((ART / 'portfolio2-manifest-B.json').read_bytes()) else {}
+    # ponytail: Exness cache is disabled until cached trials preserve quote coverage evidence.
+    done = prior.get('trials', {}) if not fx and prior.get('b') == sha((ART / 'portfolio2-manifest-B.json').read_bytes()) else {}
     t0, special, results = time.time(), {}, dict(done)
 
     def go(selector, seed, bs=bars, cr=carry, cc=cache, **extra):
@@ -286,7 +303,22 @@ def run_venue(name, data, regime):
         try:
             res = go(selector, seed)
             results[tid] = {'status': 'ok', **slim(res)}
-            if selector != 'random':
+            if fx:
+                quote = data['missing_quote_ts']
+                conv = data['missing_conv_ts']
+                rejected = [(t, symbol) for t, symbol, reason in res['rejected'] if reason == 'missing_next_bar']
+                coverage = {
+                    'bar_missing_quote': sum(map(len, quote.values())),
+                    'bar_missing_both': sum(map(len, data['missing_both_ts'].values())),
+                    'bar_missing_conversion': sum(map(len, conv.values())),
+                    'candidate_missing_entry_quote': sum(t in quote.get(symbol, ()) for t, symbol in rejected),
+                    'candidate_missing_conversion': sum(t in conv.get(symbol, ()) for t, symbol in rejected),
+                }
+                results[tid]['quote_coverage'] = coverage
+                if data['dropped']:
+                    results[tid]['status'] = 'failed'
+                    results[tid]['error'] = 'unverified quote coverage'
+            if selector != 'random' and results[tid]['status'] == 'ok':
                 m = {'result': res}
                 special[tid] = m
                 special[tid]['decisions'] = decisions(res, H4, data['complete_from'])

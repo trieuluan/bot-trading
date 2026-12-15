@@ -52,9 +52,9 @@ def save(db, url, digest, table, rows):
     with db:
         request_id = db.execute('INSERT INTO requests(url,fetched_at,sha256) VALUES(?,?,?)', (url, int(time.time()), digest)).lastrowid
         if table == 'candles':
-            sql = 'INSERT OR IGNORE INTO candles VALUES (?,?,?,?,?,?,?,?,?,?)'
+            sql = 'INSERT INTO candles VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol,interval,time) DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, volume=excluded.volume, amount=excluded.amount, request_id=excluded.request_id'
         else:
-            sql = 'INSERT OR IGNORE INTO funding VALUES (?,?,?,?,?,?)'
+            sql = 'INSERT INTO funding VALUES (?,?,?,?,?,?) ON CONFLICT(symbol,settle_time_ms) DO UPDATE SET funding_rate=excluded.funding_rate, collect_cycle=excluded.collect_cycle, funding_type=excluded.funding_type, request_id=excluded.request_id'
         db.executemany(sql, (tuple(row) + (request_id,) for row in rows))
 
 
@@ -73,6 +73,9 @@ def backfill(db, start, end, symbols=SYMBOLS, getter=fetch):
                     raise ValueError('MEXC kline column length mismatch')
                 rows = [(symbol, interval, *row) for row in zip(*columns) if start <= row[0] < end and row[0] + step <= end]
                 save(db, url, digest, 'candles', rows)
+                expected = range(((cursor + step - 1) // step) * step, min(stop, end - step + 1), step)
+                if {row[2] for row in rows if cursor <= row[2] < stop} != set(expected):
+                    raise ValueError(f'incomplete candle coverage: {symbol} {interval} [{cursor}, {stop})')
                 cursor = stop
         page = 1
         while True:

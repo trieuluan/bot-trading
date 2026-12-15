@@ -6,6 +6,7 @@ Missing bars make equity unavailable and block entries, never manufacture PnL.
 """
 from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, Decimal
+from .exness_sessions import _closed_bucket
 from math import isfinite
 
 from .risk_admission import AdmissionRejected, Exposure, check_admission
@@ -76,7 +77,7 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
                        beta_candles=None, beta_timeframe=14400, beta_limit=3,
                        notional_limit=2.0, pending_exposures=(), daily_loss_limit=0.05, strict_defaults=False,
                        on_close=None, bar_duration=None, halt_on_missing_mark=True, cluster="btc_beta",
-                       per_plugin=False):
+                       per_plugin=False, scheduled_forex=False):
     """Replay one account. Signal fills at its symbol's next available open.
 
     max_age is seconds permitted for marks; default requires synchronized bars.
@@ -147,7 +148,19 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
             previous[b.symbol] = b.timestamp
         for b in bars:
             close_times.setdefault(b.timestamp + bar_duration, {})[b.symbol] = replace(b, timestamp=b.timestamp + bar_duration)
-    events = sorted(set(close_times) | set(by_time) | {s.timestamp for s in signals} | {c.timestamp for c in carry})
+    events = set(close_times) | set(by_time) | {s.timestamp for s in signals} | {c.timestamp for c in carry}
+    if scheduled_forex:
+        if bar_duration is None:
+            raise ValueError('scheduled forex requires bar_duration')
+        if by_time:
+            events.update(range(min(by_time), max(by_time) + bar_duration, bar_duration))
+    events = sorted(events)
+
+    def expected_open(signal):
+        stamp = ((signal.timestamp + bar_duration - 1) // bar_duration) * bar_duration
+        while _closed_bucket(stamp, bar_duration, signal.symbol):
+            stamp += bar_duration
+        return stamp
     signal_events = {}
     carry_events = {}
     for s in signals:
@@ -294,6 +307,11 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
         current = by_time.get(timestamp, {})
         if bar_duration is not None and (timestamp in close_times or timestamp in signal_events):
             process_close(timestamp, close_times.get(timestamp, {}))
+        if scheduled_forex and by_time and timestamp <= max(by_time) and timestamp % bar_duration == 0:
+            for position in positions.values():
+                symbol = position['symbol']
+                if symbol not in current and not _closed_bucket(timestamp, bar_duration, symbol):
+                    raise ValueError(f'missing scheduled forex quote while holding {symbol} at {timestamp}')
         # Existing positions pay scheduled carry before any fills at this time.
         for c in carry_events.get(timestamp, []):
             for position in positions.values():
@@ -316,9 +334,13 @@ def simulate_portfolio(bars, signals, carry=(), *, initial_equity=10000.0,
         for symbol, bar in current.items():
             marks[symbol] = replace(bar, bid=(bar.bid[0],) * 4, ask=(bar.ask[0],) * 4)
         check_daily(timestamp)
-        filling = [item for item in pending if item[0].timestamp < timestamp] if current else []
-        if current:
-            pending = [item for item in pending if item[0].timestamp >= timestamp]
+        if scheduled_forex:
+            filling = [item for item in pending if expected_open(item[0]) <= timestamp]
+            pending = [item for item in pending if expected_open(item[0]) > timestamp]
+        else:
+            filling = [item for item in pending if item[0].timestamp < timestamp] if current else []
+            if current:
+                pending = [item for item in pending if item[0].timestamp >= timestamp]
         for index, (s, reserved_size, reserved_exposure, reserved_margin) in enumerate(filling):
             b = current.get(s.symbol)
             if b is None:

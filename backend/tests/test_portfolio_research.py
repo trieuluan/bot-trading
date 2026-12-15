@@ -54,6 +54,40 @@ class SelectorTests(unittest.TestCase):
         self.assertGreater(result['plugin_audit']['blocks'].get('no_signal', 0), 0)
         self.assertGreater(result['plugin_audit']['donchian_ts_momentum'].get('no_signal', 0), 0)
 
+    def test_exness_signal_uses_bid_and_missing_quote_does_not_bridge_history(self):
+        bars = [Bar(t, 'EURUSD', (100, 101, 99, 100), (102, 103, 101, 102),
+                    1, 1, .01, .01, 100, 0, 0, .1, 'forex') for t in (0, 28800)]
+        observed = []
+
+        def capture(history, context):
+            if context['interval'] == 14400:
+                observed.append([(c.time, c.close) for c in history])
+            return {'state': 'no_signal'}
+
+        with patch('app.portfolio_research.evaluate', side_effect=capture):
+            run_portfolio(bars, bar_seconds=14400, grid='events', session_tolerance=345600,
+                          cluster='currency')
+        self.assertTrue(observed)
+        self.assertTrue(all(rows[-1][1] == 100 for rows in observed))
+        self.assertTrue(all(len(rows) == 1 for rows in observed))
+
+    def test_exness_regular_weekend_preserves_history(self):
+        from datetime import datetime, timezone
+        start = int(datetime(2025, 1, 3, 20, tzinfo=timezone.utc).timestamp())
+        bars = [Bar(t, 'EURUSD', (100, 101, 99, 100), (102, 103, 101, 102),
+                    1, 1, .01, .01, 100, 0, 0, .1, 'forex') for t in (start, start + 172800)]
+        observed = []
+
+        def capture(history, context):
+            if context['interval'] == 14400:
+                observed.append(len(history))
+            return {'state': 'no_signal'}
+
+        with patch('app.portfolio_research.evaluate', side_effect=capture):
+            run_portfolio(bars, bar_seconds=14400, grid='events', session_tolerance=345600,
+                          cluster='currency')
+        self.assertIn(2, observed)
+
     def test_regime_uses_only_previous_closed_days(self):
         monday = 1736121600
         rows = [Candle(monday - (200 - i) * 86400, 1, 2, 1, 1 + i / 1000, 0) for i in range(200)]

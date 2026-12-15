@@ -6,6 +6,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
+from .exness_sessions import regular_session_gap
 from .market import Candle
 from .portfolio_simulator import Signal, simulate_portfolio
 from .research_candles import resample
@@ -170,16 +171,17 @@ def decisions(result, bar_seconds=900, costs_complete_from=None):
 def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *, bar_seconds=900,
                   listing_start=None, grid='full', halt_on_missing_mark=True, plugin_cache=None,
                   session_tolerance=0, regime_daily=None, max_age=0, cluster='btc_beta',
-                  per_plugin=False, risk=None, daily_loss_limit=0.05):
+                  per_plugin=False, risk=None, daily_loss_limit=0.05, scheduled_forex=False):
     """Replay closed bars with all registered plugins sharing one C3 account.
 
     bar_seconds 900 builds H4/D1 from M15; 14400 uses H4 bars directly and builds D1 from
-    six contiguous H4 bars. Bars carry executable bid/ask; midpoint feeds the indicators.
+    six contiguous H4 bars. Bars carry executable bid/ask; H4 forex indicators use bid,
+    other indicators use midpoint.
     plugin_cache (a dict owned by the caller) reuses position-independent plugin results
     across trials of the same bars; every result is a pure function of closed candles.
-    session_tolerance>0 (seconds, H4 mode only) treats gaps up to that long as scheduled market
-    closures: plugin history is re-timed contiguous (closures removed, never bridged with prices)
-    and D1 uses UTC days holding >=3 H4 bars. 0 keeps strict contiguity (24/7 markets).
+    session_tolerance>0 (seconds, H4 mode only) retimes permitted closures and D1 uses UTC
+    days holding >=3 H4 bars. Forex closures must also match the regular session calendar.
+    0 keeps strict contiguity (24/7 markets).
     regime_daily: optional closed D1 BTC candles used by the regime selector instead of own feed.
     per_plugin=True (FWD1): one position per (symbol, plugin), opposite sides allowed, all counted in the caps.
     risk: per-signal risk fraction of equity (default RISK = 0.005 / 4, the locked PORT1 value; FWD1 uses 0.005).
@@ -219,13 +221,14 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
     recent = defaultdict(lambda: deque(maxlen=12))
     min_day = 3 if session_tolerance else 6
 
-    def add_h4(symbol, timestamp, mid):
+    def add_h4(symbol, timestamp, prices, *, forex=False):
         rows = higher[(symbol, 14400)]
         daily = higher[(symbol, 86400)]
         bar_open = timestamp - 14400
         if symbol in last_open:
             gap = bar_open - last_open[symbol] - 14400
-            if gap and (not session_tolerance or gap > session_tolerance):
+            if gap and ((forex and not regular_session_gap(last_open[symbol], bar_open, 14400, symbol))
+                        or not session_tolerance or gap > session_tolerance):
                 rows.clear()
                 daily.clear()
                 recent[symbol].clear()
@@ -233,7 +236,7 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
             elif gap:
                 shift[symbol] += gap
         last_open[symbol] = bar_open
-        candle = Candle(bar_open - shift[symbol], *mid, 0.0)
+        candle = Candle(bar_open - shift[symbol], *prices, 0.0)
         rows.append(candle)
         recent[symbol].append((bar_open, candle))
         if timestamp % 86400 == 0:
@@ -256,7 +259,7 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
         for symbol, bar in closed_bars.items():
             mid = tuple((a + b) / 2 for a, b in zip(bar.bid, bar.ask))
             if bar_seconds == 14400:
-                add_h4(symbol, timestamp, mid)
+                add_h4(symbol, timestamp, bar.bid if bar.venue == 'forex' else mid, forex=bar.venue == 'forex')
                 continue
             rows = candles[symbol]
             bar_open = timestamp - 900
@@ -332,7 +335,8 @@ def run_portfolio(bars, carry=(), selector='equal', seed=0, beta_candles=None, *
     result = simulate_portfolio(bars, (), carry, beta_candles=beta_candles, on_close=on_close,
                                 bar_duration=bar_seconds, halt_on_missing_mark=halt_on_missing_mark,
                                 max_age=max_age, cluster=cluster, per_plugin=per_plugin,
-                                daily_loss_limit=daily_loss_limit, strict_defaults=True)  # locked PORT: old ceilings
+                                daily_loss_limit=daily_loss_limit, strict_defaults=True,
+                                scheduled_forex=scheduled_forex)  # locked PORT: old ceilings
     # C3 rejections do not identify strategy; preserve ambiguity rather than invent attribution.
     rejected = defaultdict(lambda: defaultdict(int))
     for timestamp, symbol, strategy, reason in (result['rejected_detail'] if per_plugin else

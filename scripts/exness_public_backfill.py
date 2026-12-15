@@ -3,8 +3,8 @@
 
 Fetch runs in a throwaway `docker run --rm` container (GET only, script piped via stdin,
 nothing written on the host or to any database); results come back as JSONL on stdout.
-Each (symbol, timeframe, window) is recorded in `requests` (including empty windows), so
-reruns skip finished windows. Windows cover only closed bars. Missing history stays missing.
+Each request is recorded for provenance. Reruns skip only windows with every
+bid/ask candle present; closed-session windows are retried conservatively.
 
     python3 scripts/exness_public_backfill.py --db OUT.sqlite --tf H4 --start 2021-01-01
 """
@@ -102,13 +102,24 @@ def windows(start, end, step, done):
         cursor = stop
 
 
+def completed_windows(db, symbol, tf):
+    step = STEP[tf]
+    done = set()
+    for window_from, window_to in db.execute('SELECT DISTINCT window_from,window_to FROM requests WHERE symbol=? AND tf=?', (symbol, tf)):
+        count = db.execute('SELECT count(*) FROM candles WHERE symbol=? AND tf=? AND price_type IN (\'bid\',\'ask\') AND time>=? AND time<? AND time % ? = 0',
+                           (symbol, tf, window_from, window_to, step)).fetchone()[0]
+        if window_from % step == 0 and window_to % step == 0 and count == 2 * ((window_to - window_from) // step):
+            done.add((window_from, window_to))
+    return done
+
+
 def ingest(db, symbol, tf, record, account='exness-demo'):
     """Store one fetched window atomically; raises before any write if data is invalid."""
     start, end = record['from'], record['to']
     parsed = parse_rows(record['rows'], start, end, STEP[tf])
     digest = hashlib.sha256(json.dumps(record['rows'], sort_keys=True).encode()).hexdigest()
     with db:
-        db.executemany('INSERT OR IGNORE INTO candles VALUES (?,?,?,?,?,?,?,?,?)',
+        db.executemany('INSERT INTO candles VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(symbol,tf,price_type,time) DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, volume=excluded.volume',
                        ((symbol, tf, side, t, o, h, low, c, v) for t, side, o, h, low, c, v in parsed))
         db.execute('INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?,?,?,?)',
                    (account, symbol, tf, start, end, record['queried_at'], len(parsed) // 2, digest))
@@ -139,8 +150,8 @@ def main():
     with sqlite3.connect(a.db) as db:
         init(db)
         for symbol in a.symbols:
-            done = set(db.execute('SELECT window_from,window_to FROM requests WHERE symbol=? AND tf=?', (symbol, a.tf)))
-            todo = list(windows(start, end, STEP[a.tf], done))
+            step = STEP[a.tf]
+            todo = list(windows(start, end, step, completed_windows(db, symbol, a.tf)))
             total = 0
             if not todo:  # nothing missing: make no API call at all (quota is shared with the feed)
                 print(symbol, a.tf, 'up to date', flush=True)

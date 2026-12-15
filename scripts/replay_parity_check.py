@@ -23,6 +23,9 @@ ROOM_FIX_AT = 1796881440
 
 def main():
     csv_dir, prod_json = Path(sys.argv[1]), json.load(open(sys.argv[2]))
+    if not isinstance(prod_json, list) or not prod_json:
+        print("No production traces to compare", file=sys.stderr)
+        sys.exit(1)
     tmp = Path(tempfile.mkdtemp())
     ex = sqlite3.connect(tmp / "exness-public.sqlite")
     ex.execute("create table candles(symbol,tf,price_type,time,open,high,low,close,volume,primary key(symbol,tf,price_type,time))")
@@ -51,14 +54,17 @@ def main():
     for p in prod_json:
         k = (p["market"], p["symbol"], p["strategy"], p["as_of"])
         if k in seen:
-            continue
+            print("DUPLICATE_PROD", k); bad += 1; continue
         seen.add(k)
-        r = db.execute("select * from replay_rows where venue=? and symbol=? and strategy=? and as_of=?", k).fetchone()
-        if r is None:
-            print("MISSING", k); bad += 1; continue
+        rows = db.execute("select * from replay_rows where venue=? and symbol=? and strategy=? and as_of=? limit 2", k).fetchall()
+        if len(rows) != 1:
+            print("MISSING" if not rows else "DUPLICATE_REPLAY", k); bad += 1; continue
+        r = rows[0]
         diffs = [n for n in ("entry", "stop", "target") if (r[n] is None) != (p[n] is None) or (p[n] is not None and abs(r[n] - p[n]) > 1e-9 * max(1, abs(p[n])))]
-        if p["as_of"] >= ROOM_FIX_AT and p.get("room") is not None and r["room_to_run_r"] is not None and abs(r["room_to_run_r"] - p["room"]) > 5e-4:
-            diffs.append(f"room {r['room_to_run_r']} vs {p['room']}")
+        if p["as_of"] >= ROOM_FIX_AT:
+            pv, rv = p.get("room"), r["room_to_run_r"]
+            if (pv is None) != (rv is None) or (pv is not None and abs(rv - pv) > 5e-4):
+                diffs.append(f"room {rv} vs {pv}")
         for f, col in (("atr", "f_atr"), ("er_h4", "f_er_h4"), ("bandwidth", "f_bandwidth"), ("atr_regime", "f_atr_regime"),
                        ("utc_session", "f_utc_session"), ("btc_correlation", "f_btc_corr"), ("currency_strength", "f_currency_strength")):
             pv = (p["features"].get(f) or {}).get("value")
@@ -81,7 +87,7 @@ def main():
         print(tag, k, f"rel_entry={rel:.2e}", diffs if tag in ("DIFF", "FEATURE_ONLY") else "")
         counts[tag] = counts.get(tag, 0) + 1
     print(f"unique prod traces: {len(seen)} {counts}")
-    sys.exit(1 if counts.get("DIFF") or bad else 0)
+    sys.exit(1 if bad or any(tag != "OK" for tag in counts) else 0)
 
 
 if __name__ == "__main__":

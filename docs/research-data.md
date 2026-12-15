@@ -24,6 +24,10 @@ RESEARCH_DATA_DIR=... python3 scripts/mexc_public_backfill.py --start 1609459200
 python3 scripts/exness_public_backfill.py --db "$RESEARCH_DATA_DIR/exness-public.sqlite" --tf H4 --start 2021-01-01
 ```
 
+## Kết quả trước BOTT-127
+
+Kết quả backfill, audit coverage và replay cũ cần kiểm tra/chạy lại sau khi sửa BOTT-127; không coi chúng là bằng chứng gate. Không tự chạy lại holdout đã sử dụng hoặc reset epoch: owner phải quyết định quy trình phù hợp với spec bị khóa.
+
 ## Workflow thêm plugin chiến thuật mới
 
 1. Viết plugin local.

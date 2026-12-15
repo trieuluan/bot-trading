@@ -41,12 +41,23 @@ class ExnessBackfillTest(unittest.TestCase):
             m.ingest(db, 'EURUSD', 'H4', {'from': 0, 'to': 14400, 'queried_at': 2, 'rows': [row(3600)]})
         self.assertEqual(db.execute('select count(*) from requests').fetchone()[0], 1)
 
+    def test_incomplete_windows_are_retried(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        m.init(db)
+        m.ingest(db, 'EURUSD', 'M15', {'from': 0, 'to': 1800, 'queried_at': 1, 'rows': [row(0)]})
+        self.assertEqual(m.completed_windows(db, 'EURUSD', 'M15'), set())
+        m.ingest(db, 'EURUSD', 'M15', {'from': 0, 'to': 1800, 'queried_at': 2, 'rows': [row(900)]})
+        self.assertEqual(m.completed_windows(db, 'EURUSD', 'M15'), {(0, 1800)})
+
     def test_empty_window_is_recorded_not_invented(self):
         db = sqlite3.connect(':memory:')
         m.init(db)
         self.assertEqual(m.ingest(db, 'EURUSD', 'M15', {'from': 0, 'to': 900, 'queried_at': 1, 'rows': []}), 0)
         self.assertEqual(db.execute('select count(*) from candles').fetchone()[0], 0)
         self.assertEqual(db.execute('select rows from requests').fetchone()[0], 0)
+        self.assertEqual(m.completed_windows(db, 'EURUSD', 'M15'), set())
+        self.assertEqual(list(m.windows(0, 900, 900, m.completed_windows(db, 'EURUSD', 'M15'))), [(0, 900)])
 
 
 if __name__ == '__main__':

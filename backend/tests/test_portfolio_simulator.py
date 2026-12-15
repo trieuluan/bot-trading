@@ -10,6 +10,38 @@ def bar(t, symbol="EURUSD", *, bid=(100, 101, 99, 100), ask=(100, 101, 99, 100),
     return Bar(t, symbol, bid, ask, 1, 1, 1, 1, 1000, 0.001, 0, 0.1, **kwargs)
 
 
+def test_forex_close_signal_fills_same_timestamp_open():
+    bars = [bar(0, bid=(100, 101, 99, 100), ask=(101, 102, 100, 101)),
+            bar(14400, bid=(102, 103, 101, 102), ask=(103, 104, 102, 103))]
+    result = simulate_portfolio(bars, [Signal(14400, 'EURUSD', 1, 95, 110)],
+                                bar_duration=14400, scheduled_forex=True)
+    assert result['positions']['EURUSD']['opened_at'] == 14400
+    assert result['positions']['EURUSD']['entry'] == 103
+
+
+def test_forex_next_open_short_and_invalid_setup():
+    bars = [bar(0, bid=(100, 101, 99, 100), ask=(101, 102, 100, 101)),
+            bar(14400, bid=(102, 103, 101, 102), ask=(103, 104, 102, 103))]
+    result = simulate_portfolio(bars, [Signal(14400, 'EURUSD', -1, 108, 95)],
+                                bar_duration=14400, scheduled_forex=True)
+    assert result['positions']['EURUSD']['entry'] == 102
+    rejected = simulate_portfolio(bars, [Signal(14400, 'EURUSD', 1, 104, 110)],
+                                  bar_duration=14400, scheduled_forex=True)
+    assert not rejected['positions']
+    assert any(reason == 'invalid_stop_or_target' for _, _, reason in rejected['rejected'])
+
+
+def test_forex_missing_bar_does_not_skip_entry_or_open_position():
+    bars = [bar(0), bar(28800)]
+    result = simulate_portfolio(bars, [Signal(14400, 'EURUSD', 1, 95, 110)],
+                                bar_duration=14400, scheduled_forex=True)
+    assert not result['positions']
+    assert any(reason == 'missing_next_bar' for _, _, reason in result['rejected'])
+    with pytest.raises(ValueError, match='missing scheduled forex quote'):
+        simulate_portfolio([bar(0), bar(14400), bar(43200)], [Signal(14400, 'EURUSD', 1, 95, 110)],
+                           bar_duration=14400, scheduled_forex=True)
+
+
 def test_next_open_gap_stop_fee_and_carry():
     bars = [bar(10), bar(20), bar(30, bid=(90, 92, 89, 91), ask=(90, 92, 89, 91))]
     result = simulate_portfolio(bars, [Signal(10, 'EURUSD', 1, 95, 110)], [Carry(30, 'EURUSD', -1)])
