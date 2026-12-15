@@ -68,7 +68,7 @@ def utc(stamp):
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
 
 
-def live_quote(symbol="XAUUSD"):
+def live_quote(symbol="XAUUSD", *, account=None):
     from .app_auth import quote_request
 
     deadline = time.monotonic() + 5
@@ -80,8 +80,8 @@ def live_quote(symbol="XAUUSD"):
             if line.startswith(b"data: "):
                 data = json.loads(line[6:])
                 if data.get("symbol") == symbol and data.get("status") == "live":
-                    expected_acc = active_account_id()
-                    if live_mode() and expected_acc and data.get("account") != expected_acc:
+                    expected_acc = account or (active_account_id() if live_mode() else None)
+                    if expected_acc and data.get("account") != expected_acc:
                         raise ExnessError("Live quote account mismatch")
                     return validate_quote(data.get("quote") or {})
     raise ExnessError(f"Fresh {symbol} quote unavailable")

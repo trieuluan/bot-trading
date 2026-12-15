@@ -127,7 +127,7 @@ def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none(
                 risk=5.0,
                 notional=1085.0,
                 order_id="k-eurusd-1",
-                broker_order_id="pending:k-eurusd-1",
+                broker_order_id="26731139",
                 opened_at=1796900000,
             )
         )
@@ -150,8 +150,8 @@ def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none(
             ])
         if kind == "deals":
             return iter([
-                {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
-                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "profit": {"amount": "12.50"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "-0.20"}}},
+                {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
+                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "12.50"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "-0.20"}}},
             ])
         return iter([])
 
@@ -225,7 +225,7 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
                 risk=5.0,
                 notional=1085.0,
                 order_id="k-recover-1",
-                broker_order_id="pending:k-recover-1",
+                broker_order_id="26731139",
                 opened_at=1796900000,
             )
         )
@@ -247,8 +247,8 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
             ])
         if kind == "deals":
             return iter([
-                {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
-                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "profit": {"amount": "10.00"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
+                {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
+                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "10.00"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
             ])
         return iter([])
 
@@ -266,3 +266,151 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
         assert "ĐÓNG LỆNH" in notif.message
     notifications.deliver(now=2000000000)
     assert len(sent) == 1 and "EURUSD" in sent[0] and "[DEMO · EXNESS]" in sent[0]
+
+
+def test_exness_split_stop_after_first_intent_keeps_leg_managed(monkeypatch):
+    import threading
+
+    at = 1800000000
+    with db.Session.begin() as s:
+        s.add(RunnerPosition(id="split-intent", venue="exness", account="30000149831", symbol="EURUSD",
+              strategy="ema_pullback", side="long", status="pending", size=4000, entry=1.1, stop=1.08,
+              risk=80, notional=4400, order_id="split-intent",
+              execution_plan={"partial_enabled": True, "tp1": 1.12, "tp2": 1.13, "entry_environment": "forex_demo"}))
+    client = _exness_client()
+    sent = []
+    stop_committed = threading.Event()
+
+    def mutate(method, key, body=None, **kwargs):
+        kwargs["on_submit"]({})
+        sent.append(key)
+        def stop():
+            with db.Session.begin() as s:
+                s.execute(text("UPDATE runtime_controls SET enabled = false WHERE environment = 'forex_demo'"))
+            stop_committed.set()
+        t = threading.Thread(target=stop)
+        t.start()
+        t.join(3)
+        return {"position_id": "101"}
+
+    monkeypatch.setattr(client, "mutate", mutate)
+    monkeypatch.setattr(client, "snapshot", lambda: {"positions": [{"position_id": "101"}] if sent else [], "orders": []})
+    broker = ExnessDemoBroker(client, None, lambda *_: iter(()))
+    event = {"id": None, "position_id": "split-intent", "candle_close": at - 10, "timeframe": 14400}
+    runner._submit(event, broker, at)
+    assert stop_committed.is_set()
+    assert sent == ["split-intent:tp1"]
+    runner.recover("30000149831", broker, at + 5)
+    with db.Session() as s:
+        pos = s.get(RunnerPosition, "split-intent")
+        assert pos.status == "open" and not pos.stop_on_broker
+        assert pos.execution_plan["exness_legs"]["tp1"]["pid"] == "101"
+
+
+def test_exness_legacy_close_awaits_each_deal_and_never_duplicates_delete(monkeypatch):
+    at = 1800000000
+    with db.Session.begin() as s:
+        s.add(RunnerPosition(id="legacy-split", venue="exness", account="30000149831", symbol="EURUSD",
+              strategy="ema_pullback", side="long", status="open", size=4000, entry=1.1, stop=1.08,
+              risk=80, notional=4400, order_id="legacy-split", broker_order_id="101", opened_at=at,
+              execution_plan={"split_legs": True, "tp1_broker_order_id": "102"}))
+    client = _exness_client()
+    opened, sent, deals = {"101", "102"}, [], []
+    def mutate(method, key, body=None, **kwargs):
+        kwargs["on_submit"]({})
+        sent.append(kwargs["position_id"])
+    monkeypatch.setattr(client, "mutate", mutate)
+    monkeypatch.setattr(client, "snapshot", lambda: {"positions": [{"position_id": p} for p in opened], "orders": []})
+    broker = ExnessDemoBroker(client, None, lambda _a, kind, *_: iter(deals if kind == "deals" else ()))
+    assert runner.close_position("legacy-split", "stop", broker, at)["status"] == "closing"
+    for pid in ("101", "102"):
+        opened.remove(pid)
+        runner.recover("30000149831", broker, at + 1)
+        with db.Session() as s:
+            assert s.get(RunnerPosition, "legacy-split").status == "closing"
+        for kind in ("open", "close"):
+            deals.append({"deal": dict(deal_id=f"{pid}-{kind}", position_id=pid, type=kind, instrument="EURUSD",
+                                       volume="0.02", direction="buy", profit="1")})
+    runner.recover("30000149831", broker, at + 2)
+    with db.Session() as s:
+        assert s.get(RunnerPosition, "legacy-split").status == "closed"
+    assert sorted(sent) == ["101", "102"]
+
+
+def test_mexc_fractional_tp1_replays_command():
+    with symbol_scope("BTC_USDT"):
+        sync_paper_quote(Market(100))
+        from backend.app.db import PaperWallet
+        with db.Session.begin() as s:
+            wallet = s.get(PaperWallet, 1)
+            wallet.contract = {**wallet.contract, "contractSize": 1, "volUnit": 0.1, "minVol": 0.1}
+        broker = MexcPaperBroker()
+        broker.submit("fractional", "BTC_USDT", "long", 0.5, 90, 120)
+        result = broker.partial_close("fractional", "BTC_USDT", "long")
+        assert result["closed_size"] == pytest.approx(0.2)
+        assert result["remaining_size"] == pytest.approx(0.3)
+        assert broker.find_partial("fractional") == result
+        assert broker.partial_close("fractional", "BTC_USDT", "long") == result
+
+
+@pytest.mark.parametrize("attaches", [True, False])
+def test_initial_exness_sl_grace_survives_restart(monkeypatch, attaches):
+    at = 1800000000
+    with db.Session.begin() as s:
+        s.add(RunnerPosition(id="initial-sl", venue="exness", account="30000149831", symbol="EURUSD",
+                             strategy="ema_pullback", side="long", status="pending", size=1000,
+                             entry=1.1, stop=1.08, risk=20, notional=1100, order_id="initial-sl"))
+    client = _exness_client()
+    calls = []
+    orders = []
+    def mutate(method, key, body=None, **kwargs):
+        kwargs["on_submit"]({})
+        calls.append(method)
+        return {"position_id": "101"}
+    monkeypatch.setattr(client, "mutate", mutate)
+    monkeypatch.setattr(client, "snapshot", lambda: {
+        "positions": [{"position_id": "101"}] if calls else [], "orders": orders,
+    })
+    broker = ExnessDemoBroker(client, None, lambda *_: iter(()))
+    ev = {"id": None, "position_id": "initial-sl", "candle_close": at - 10, "timeframe": 14400}
+    assert not runner._submit(ev, broker, at)["stop_on_broker"]
+    runner.recover("30000149831", broker, at + 29)
+    assert calls == ["POST"]
+    if attaches:
+        orders.append(dict(order_id="201", order_type="sltp", position_id="101", stop_loss_price="1.08"))
+    restarted = ExnessDemoBroker(client, None, lambda *_: iter(()))
+    runner.recover("30000149831", restarted, at + 30)
+    with db.Session() as s:
+        pos = s.get(RunnerPosition, "initial-sl")
+        assert pos.stop_on_broker is attaches
+        assert pos.status == ("open" if attaches else "closing")
+    assert calls == (["POST"] if attaches else ["POST", "DELETE"])
+
+
+def test_close_known_not_sent_can_retry_unknown_never_retries(monkeypatch, caplog):
+    at = 1800000000
+    with db.Session.begin() as s:
+        s.add(RunnerPosition(id="close-proof", venue="exness", account="30000149831", symbol="EURUSD",
+              strategy="ema_pullback", side="long", status="open", size=1000, entry=1.1, stop=1.08,
+              risk=20, notional=1100, order_id="close-proof", broker_order_id="101", opened_at=at))
+    client = _exness_client(positions=[{"position_id": "101"}])
+    attempts = []
+    def mutate(method, key, body=None, **kw):
+        kw["on_submit"]({})
+        attempts.append(key)
+        if len(attempts) == 1:
+            kw["on_not_sent"]()
+            raise RuntimeError("known not sent")
+        raise TimeoutError("unknown")
+    monkeypatch.setattr(client, "mutate", mutate)
+    broker = ExnessDemoBroker(client, None, lambda *_: iter(()))
+    runner.close_position("close-proof", "stop", broker, at)
+    runner.recover("30000149831", broker, at + 1)
+    runner.recover("30000149831", broker, at + 2)
+    assert len(attempts) == 2
+    assert "runner_close_reconcile_required position_id=close-proof" in caplog.text
+    assert "broker close outcome unknown" in caplog.text
+    with db.Session() as s:
+        pos = s.get(RunnerPosition, "close-proof")
+        assert pos.status == "closing"
+        assert pos.execution_plan["close_requested_ids"] == ["101"]

@@ -206,8 +206,8 @@ def test_exness_demo_broker_net_pnl_includes_commission_and_swap():
             )
         )
     deals_payload = [
-        {"deal": {"deal_id": "1", "position_id": "777", "type": "open", "commission": {"amount": "-0.35"}, "swap": {"amount": "0"}}},
-        {"deal": {"deal_id": "2", "position_id": "777", "type": "close", "profit": {"amount": "15.0"}, "commission": {"amount": "-0.35"}, "swap": {"amount": "-1.10"}}},
+        {"deal": {"deal_id": "1", "position_id": "777", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.35"}, "swap": {"amount": "0"}}},
+        {"deal": {"deal_id": "2", "position_id": "777", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "15.0"}, "commission": {"amount": "-0.35"}, "swap": {"amount": "-1.10"}}},
     ]
     api = SimpleNamespace(account_id="demo1")
     client = SimpleNamespace(api=api, snapshot=lambda: {"positions": [], "orders": [], "account_state": {"equity": "1000"}})
@@ -244,7 +244,7 @@ def test_brain_and_observed_status_apis():
             evaluation_id="tr-api-1",
         )
         s.add(RunnerHeartbeat(worker="runner:mexc_paper:BTC_USDT", beat_at=now, last_candle_close=now, lag_seconds=5, stop_capable=True, issues=[]))
-        s.add(EquitySnapshot(utc_day=datetime.fromtimestamp(now, timezone.utc).date().isoformat(), equity="10000", as_of=now, source="mexc_paper_wallet"))
+        s.add(EquitySnapshot(venue="mexc", account="mexc_paper", utc_day=datetime.fromtimestamp(now, timezone.utc).date().isoformat(), equity="10000", as_of=now, source="mexc_paper_wallet"))
 
     client = TestClient(app)
     ov = client.get("/api/brain/overview")

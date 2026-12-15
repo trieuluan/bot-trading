@@ -43,6 +43,7 @@ def entries_open(environment, session=None):
 
 
 def require_entry_switch(session, environment):
+    session.get(RuntimeControl, environment, with_for_update=True, populate_existing=True)
     if not entries_open(environment, session):
         raise RuntimeError(f"Runtime switch off or unavailable: {environment}")
 
@@ -303,6 +304,8 @@ def _set_caps_for_env(environment: str, payload: CapsAction, request: Request):
             payload.gross_max, payload.daily_loss, payload.daily_loss_mode))
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    if env == "forex_live" and caps.daily_loss_mode != "halt":
+        raise HTTPException(422, "Live requires daily-loss halt mode")
     above = risk_caps.above_default(caps, risk_caps.defaults_for(env))
     requires_typed = bool(above) or env == "forex_live"
     ph = _payload_hash(payload, env)

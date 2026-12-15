@@ -8,7 +8,7 @@ from .db import Session
 from .risk_halt import latch_halt
 
 
-def evaluate_daily_loss(*, opening_equity, opening_at, equity, equity_at, now=None, limit=0.05):
+def evaluate_daily_loss(*, venue, account, opening_equity, opening_at, equity, equity_at, now=None, limit=0.05):
     """Evaluate net equity, including realized/unrealized P&L and all costs.
 
     Opening snapshot must be exactly UTC midnight. Current snapshot must be at
@@ -47,11 +47,12 @@ def evaluate_daily_loss(*, opening_equity, opening_at, equity, equity_at, now=No
             latch_halt(session, "daily loss equity unavailable or stale")
             return False
         day = midnight.date().isoformat()
-        row = session.execute(text("SELECT opening_equity FROM daily_loss_baselines WHERE utc_day = :day"),
-                              {"day": day}).scalar_one_or_none()
+        key = {"venue": venue, "account": account, "day": day}
+        row = session.execute(text("SELECT opening_equity FROM daily_loss_baselines "
+                                   "WHERE venue = :venue AND account = :account AND utc_day = :day"), key).scalar_one_or_none()
         if row is None:
-            session.execute(text("INSERT INTO daily_loss_baselines (utc_day, opening_equity) VALUES (:day, :equity)"),
-                            {"day": day, "equity": str(start)})
+            session.execute(text("INSERT INTO daily_loss_baselines (venue, account, utc_day, opening_equity) "
+                                 "VALUES (:venue, :account, :day, :equity)"), {**key, "equity": str(start)})
         elif Decimal(str(row)) != start:
             latch_halt(session, "daily loss opening equity mismatch")
             return False

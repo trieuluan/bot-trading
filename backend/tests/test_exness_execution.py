@@ -372,3 +372,27 @@ def test_cached_prepare_still_requires_flat_and_returns_copy():
     assert ExnessDemoClient(api).prepare(require_flat=False)["volume_min"] == "0.01"
     with pytest.raises(ExnessError, match="empty demo account"):
         ExnessDemoClient(api).prepare(require_flat=True)
+
+
+def test_close_signing_failure_proves_no_transport_call(monkeypatch):
+    from backend.app import exness_demo_client
+    api = dummy_api()
+    client = ExnessDemoClient(api)
+    events = []
+    monkeypatch.setattr(exness_demo_client, "signed_mutation_headers", lambda *a: (_ for _ in ()).throw(ValueError("sign")))
+    with pytest.raises(ValueError, match="sign"):
+        client.mutate("DELETE", "key", position_id="1", on_submit=lambda _: events.append("intent"),
+                      on_not_sent=lambda: events.append("not_sent"))
+    assert events == ["intent", "not_sent"]
+    api.client.request.assert_not_called()
+
+
+def test_close_transport_timeout_never_claims_not_sent():
+    import httpx
+    api = dummy_api()
+    api.client.request.side_effect = httpx.ConnectError("unknown")
+    events = []
+    with pytest.raises(ExnessError, match="outcome unknown"):
+        ExnessDemoClient(api).mutate("DELETE", "key", position_id="1", on_submit=lambda _: events.append("intent"),
+                                     on_not_sent=lambda: events.append("not_sent"))
+    assert events == ["intent"]

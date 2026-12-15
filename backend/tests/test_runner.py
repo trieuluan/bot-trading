@@ -50,7 +50,7 @@ def clean():
 
 def baseline(at=CLOSE):
     d = datetime.fromtimestamp(at, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    assert runner.snapshot_opening_equity("10000", d, "broker_statement")
+    assert runner.snapshot_opening_equity("10000", d, "broker_statement", venue="mexc", account="a")
     return d
 
 def test_duplicate_candle_and_trace_and_label():
@@ -172,7 +172,7 @@ def test_daily_loss_needs_midnight_snapshot_and_latches():
     b = Broker()
     assert go(b, symbol="ETH_USDT")["status"] == "blocked"  # no provenance snapshot
     d = datetime.fromtimestamp(CLOSE, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    assert not runner.snapshot_opening_equity("10000", d.replace(hour=1), "x")  # not midnight
+    assert not runner.snapshot_opening_equity("10000", d.replace(hour=1), "x", venue="mexc", account="a")  # not midnight
     baseline()
     assert go(b, equity=9400, symbol="SOL_USDT")["status"] == "blocked"
     with db.Session() as s:
@@ -194,3 +194,30 @@ def test_history_gap_scan_blocks_and_records():
     b = Broker()
     r = go(b, candles=c)
     assert r["status"] == "unavailable" and "gaps=[%d]" % (5 * H4) in r["reason"] and b.submits == 0
+
+
+def test_missing_account_baseline_never_calls_evaluator(monkeypatch):
+    baseline()
+    monkeypatch.setattr(runner, "evaluate_daily_loss", lambda **kw: pytest.fail("missing baseline called evaluator"))
+    result = go(Broker(), account="missing-account")
+    assert result["status"] == "blocked" and "opening equity unavailable" in result["reason"]
+    with db.Session() as s:
+        assert not s.get(db.RiskHaltState, 1).halted
+
+
+def test_close_intent_recovers_after_done_before_broker_call(monkeypatch):
+    baseline()
+    broker = Broker()
+    assert go(broker)["status"] == "opened"
+    original = runner.close_position
+    monkeypatch.setattr(runner, "close_position", lambda *a: (_ for _ in ()).throw(TimeoutError("crash")))
+    nxt = candles() + [Candle(21 * H4, 103, 103, 96.5, 97, 1)]
+    with pytest.raises(TimeoutError):
+        go(broker, candle_close=CLOSE + H4, candles=nxt, now=CLOSE + H4 + 5)
+    with db.Session() as s:
+        assert s.scalar(select(RunnerPosition.status)) == "closing"
+        assert s.scalar(select(db.RunnerEvaluation.outcome).where(db.RunnerEvaluation.candle_close == CLOSE + H4)) == "exit_signal"
+    monkeypatch.setattr(runner, "close_position", original)
+    runner.recover("a", broker, CLOSE + H4 + 6)
+    runner.recover("a", broker, CLOSE + H4 + 7)
+    assert broker.closes == 1

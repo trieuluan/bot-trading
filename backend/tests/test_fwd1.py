@@ -35,7 +35,7 @@ def tgt(**kw):
 def seed(close):
     from datetime import datetime, timezone
     d = datetime.fromtimestamp(close, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    assert runner.snapshot_opening_equity("10000", d, "s")
+    assert runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="a")
 
 def test_start_gate_skips_earlier_close():
     t, close = tgt(start_at=40 * H4 + H4, size=0.001)
@@ -357,8 +357,8 @@ def test_fwd1_targets_carry_caps_and_mode():
 def test_observe_uses_epoch_threshold_and_tags_event():
     t, close = tgt()
     seed(close)
-    runner.observe_daily_loss(9400, close + 5, limit=0.10, epoch_id=2)   # -6% < 10% limit: no event
-    runner.observe_daily_loss(9400, close + 5, limit=0.05, epoch_id=2)   # -6% >= 5%: would_halt tagged epoch 2
+    runner.observe_daily_loss(9400, close + 5, limit=0.10, epoch_id=2, venue="mexc", account="a")   # -6% < 10% limit: no event
+    runner.observe_daily_loss(9400, close + 5, limit=0.05, epoch_id=2, venue="mexc", account="a")   # -6% >= 5%: would_halt tagged epoch 2
     with db.Session() as s:
         assert s.execute(text("SELECT epoch_id FROM events WHERE kind = 'would_halt'")).scalars().all() == [2]
 

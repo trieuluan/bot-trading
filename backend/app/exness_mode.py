@@ -158,8 +158,8 @@ def opening_configured():
     return True
 
 
-def verify_live_account(api):
-    if not live_mode() or api.account_id != active_account_id("real"):
+def verify_live_account(api, *, manage_only=False):
+    if (not manage_only and not live_mode()) or api.account_id != active_account_id("real"):
         raise ExnessError("Live Exness account not configured")
     account = api.account()
     settings = account.get("settings")

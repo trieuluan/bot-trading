@@ -34,8 +34,9 @@ def pg():
     engine = create_engine(url)
     with engine.begin() as c:
         c.execute(text("UPDATE risk_halt_state SET halted = false, reason = NULL"))  # migration seeds HALT; fail-closed by design
+        c.execute(text("UPDATE runtime_controls SET enabled = true, mode = 'open' WHERE environment = 'futures_paper'"))
         d = datetime.fromtimestamp(CLOSE, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        c.execute(text("INSERT INTO equity_snapshots VALUES (:d, '10000', :t, 'broker_statement')"),
+        c.execute(text("INSERT INTO equity_snapshots (venue, account, utc_day, equity, as_of, source) VALUES ('mexc', 'a', :d, '10000', :t, 'broker_statement')"),
                   {"d": d.date().isoformat(), "t": int(d.timestamp())})
     yield engine, url, env
     engine.dispose()
@@ -116,3 +117,55 @@ def test_race_two_processes_different_candles_one_position_per_pair(pg, tmp_path
         assert c.execute(text("SELECT count(*) FROM runner_positions WHERE symbol='ETH_USDT'"
                               " AND status IN ('pending','open','closing')")).scalar() <= 1
     assert sum(r["status"] == "opened" for r in out) <= 1
+
+
+def test_halt_and_switch_commit_while_exness_post_waits(pg, monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.app import db, runner, runner_broker
+
+    engine, *_ = pg
+    session = sessionmaker(bind=engine)
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(db, "Session", session)
+    monkeypatch.setattr(runner_broker, "Session", session)
+    with engine.begin() as c:
+        c.execute(text("UPDATE runtime_controls SET enabled=true, mode='open' WHERE environment='forex_demo'"))
+        c.execute(text("UPDATE risk_halt_state SET halted=false"))
+    with session.begin() as s:
+        s.add(db.RunnerPosition(id="pg-split", venue="exness", account="pg-ex", symbol="EURUSD",
+                                strategy="ema_pullback", side="long", status="pending", size=4000,
+                                entry=1.1, stop=1.08, risk=80, notional=4400, order_id="pg-split",
+                                execution_plan={"partial_enabled": True, "tp1": 1.12, "tp2": 1.13,
+                                                "entry_environment": "forex_demo"}))
+    started, release = Event(), Event()
+    sent = []
+
+    def mutate(method, key, body, *, on_submit, **kwargs):
+        on_submit({})
+        sent.append(key)
+        started.set()
+        assert release.wait(5)
+        return {"position_id": "101"}
+
+    client = SimpleNamespace(api=SimpleNamespace(account_id="pg-ex"), mutate=mutate,
+                             prepare=lambda *a, **kw: dict(volume_step="0.01", volume_min="0.01",
+                                                          volume_max="1", contract_size="100000", point_digits=5),
+                             snapshot=lambda: {"positions": [], "orders": []})
+    broker = runner_broker.ExnessDemoBroker(client, None, lambda *_: iter(()))
+    ev = {"id": None, "position_id": "pg-split", "candle_close": CLOSE, "timeframe": 14400}
+    t = Thread(target=runner._submit, args=(ev, broker, CLOSE + 10))
+    t.start()
+    try:
+        assert started.wait(3)
+        with engine.begin() as c:
+            c.execute(text("SET LOCAL lock_timeout = '1s'"))
+            c.execute(text("UPDATE risk_halt_state SET halted=true"))
+            c.execute(text("UPDATE runtime_controls SET enabled=false WHERE environment='forex_demo'"))
+    finally:
+        release.set()
+        t.join(5)
+    assert not t.is_alive() and sent == ["pg-split:tp1"]

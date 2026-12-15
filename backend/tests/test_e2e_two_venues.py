@@ -252,8 +252,8 @@ def test_shadow_counterfactual_separate_from_executed_pnl():
 
 # --- Exness net PnL reconciliation (profit + commission + swap) ------------------------------------------------------
 DEALS = [
-    {"deal": {"deal_id": "1", "position_id": "777", "type": "open", "commission": {"amount": "-0.35"}, "swap": {"amount": "0"}}},
-    {"deal": {"deal_id": "2", "position_id": "777", "type": "close", "profit": {"amount": "15.0"},
+    {"deal": {"deal_id": "1", "position_id": "777", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.35"}, "swap": {"amount": "0"}}},
+    {"deal": {"deal_id": "2", "position_id": "777", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "15.0"},
               "commission": {"amount": "-0.35"}, "swap": {"amount": "-1.10"}}},
 ]
 
@@ -264,7 +264,7 @@ class ExnessFake(Broker):
         return {"status": "accepted", **self.orders[key]}
 
 def _demo_broker(deals):
-    client = SimpleNamespace(api=SimpleNamespace(account_id="demo1"), snapshot=lambda: {"positions": []})
+    client = SimpleNamespace(api=SimpleNamespace(account_id="e"), snapshot=lambda: {"positions": [], "orders": []})
     return ExnessDemoBroker(client, lambda *_: None, lambda *_a: iter(deals))
 
 def test_exness_net_pnl_is_profit_plus_commission_plus_swap():

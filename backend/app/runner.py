@@ -9,13 +9,14 @@ Entries are gated by health, C6 (demo), daily loss, HALT and admission. Exits ar
 All writers of account exposure take the same account lock as risk_admission.admit.
 """
 import hashlib
+import logging
 import math
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from sqlalchemy import insert, select, text, update
+from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
@@ -38,7 +39,7 @@ from .notifications import (
     notify_runner_partial,
     notify_runner_stop_update,
 )
-from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit
+from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit, check_admission
 from .risk_halt import require_entries_allowed
 
 TIMEFRAMES = (14400, 86400)
@@ -47,10 +48,10 @@ POS = RunnerPosition.__table__
 EV = RunnerEvaluation.__table__
 ACTIVE = ("staging", "pending", "open", "closing")
 
-def entry_environment(venue):
+def entry_environment(venue, mode=None):
     """Runtime switch governing a runner venue (mexc = futures paper, anything else = Exness demo/live)."""
     from .runtime_controls import exness_environment
-    return "futures_paper" if venue == "mexc" else exness_environment()
+    return "futures_paper" if venue == "mexc" else (f"forex_{mode}" if mode in ("demo", "live") else exness_environment())
 
 @contextmanager
 def _locked(account):
@@ -139,47 +140,53 @@ def _trace(conn, ev, evaluation, *, mode, features, blocked, order_id, would_blo
                 s.execute(update(EvaluationTrace).where(EvaluationTrace.id == ev["id"]).values(epoch_id=ev["epoch_id"]))
 
 # --- entry gates ---------------------------------------------------------------------------
-def snapshot_opening_equity(equity, sampled_at, source, tolerance=60):
+def snapshot_opening_equity(equity, sampled_at, source, tolerance=60, *, venue, account):
     """Record the day's baseline only if sampled within `tolerance`s after 00:00 UTC; insert-once."""
     at = sampled_at.astimezone(timezone.utc)
     midnight = at.replace(hour=0, minute=0, second=0, microsecond=0)
-    if not 0 <= (at - midnight).total_seconds() <= tolerance or not source:
+    if not 0 <= (at - midnight).total_seconds() <= tolerance or not source or not venue or not account:
+        return False
+    try:
+        if not math.isfinite(float(equity)) or float(equity) <= 0:
+            return False
+    except (TypeError, ValueError, OverflowError):
         return False
     try:
         with db.Session.begin() as s:
-            s.add(EquitySnapshot(utc_day=midnight.date().isoformat(), equity=str(equity),
+            s.add(EquitySnapshot(venue=venue, account=account, utc_day=midnight.date().isoformat(), equity=str(equity),
                                  as_of=int(at.timestamp()), source=source))
     except IntegrityError:
         return False
     return True
 
-def _daily_loss_blocker(equity, equity_at, now, limit=0.05):
+def _daily_loss_blocker(equity, equity_at, now, limit=0.05, *, venue, account):
     when = datetime.fromtimestamp(now, timezone.utc)
     midnight = when.replace(hour=0, minute=0, second=0, microsecond=0)
     with db.Session() as s:
-        snap = s.get(EquitySnapshot, midnight.date().isoformat())
+        snap = s.get(EquitySnapshot, (venue, account, midnight.date().isoformat()))
     if snap is None:
         return "daily loss opening equity unavailable"
-    if not evaluate_daily_loss(opening_equity=snap.equity, opening_at=midnight, equity=equity,
+    if not evaluate_daily_loss(venue=venue, account=account, opening_equity=snap.equity, opening_at=midnight, equity=equity,
                                equity_at=equity_at, now=when, limit=limit):
         return "daily loss or HALT blocks entries"
     return None
 
-def observe_daily_loss(equity, now, limit=0.05, epoch_id=None):
+def observe_daily_loss(equity, now, limit=0.05, epoch_id=None, *, venue, account):
     """Paper study: never latch HALT or block. Record `would_halt` (equity <= (1-limit) of the UTC-midnight baseline)
     or `daily_loss_nobase` (baseline missing) once per UTC day, with timestamp."""
     when = datetime.fromtimestamp(now, timezone.utc)
     day = when.date().isoformat()
     with db.Session.begin() as s:
-        snap = s.get(EquitySnapshot, day)
+        prefix = f"{day} {venue}/{account} "
+        snap = s.get(EquitySnapshot, (venue, account, day))
         if snap is None:
-            kind, msg = "daily_loss_nobase", f"{day} opening snapshot missing at={when.isoformat()}"
+            kind, msg = "daily_loss_nobase", f"{prefix}opening snapshot missing at={when.isoformat()}"
         elif float(equity) <= float(snap.equity) * (1 - limit):
             kind = "would_halt"
-            msg = f"{day} at={when.isoformat()} equity={float(equity):.2f} opening={float(snap.equity):.2f}"
+            msg = f"{prefix}at={when.isoformat()} equity={float(equity):.2f} opening={float(snap.equity):.2f}"
         else:
             return None
-        if s.scalar(select(Event.id).where(Event.kind == kind, Event.message.like(f"{day} %")).limit(1)) is None:
+        if s.scalar(select(Event.id).where(Event.kind == kind, func.substr(Event.message, 1, len(prefix)) == prefix).limit(1)) is None:
             s.add(Event(kind=kind, message=msg[:500], epoch_id=epoch_id))
     return None
 
@@ -218,7 +225,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
                   equity, equity_at, health_issues=(), c6_passed=False, quote_to_account=1.0, beta_candles=None,
                   config=None, features=None, now=None, lease=60, label=None, daily_loss="halt",
                   pair_policy="one", caps=None, epoch_id=None, entry_from=0, cluster="btc_beta",
-                  would_block=None, gate_mode="observe", execution_policy=None, d1_candles=None):
+                  would_block=None, gate_mode="observe", execution_policy=None, d1_candles=None, entry_context=None):
     """Evaluate one closed candle at most once. Returns {"status": ...}.
 
     caps (risk_caps.RiskCaps) + epoch_id: UI1 epoch caps, None = admission defaults. entry_from: entries on closes
@@ -231,7 +238,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         return {"status": ev}
     ev = {**ev, "epoch_id": epoch_id}
     if ev["position_id"]:  # resumed after a crash between reservation and submit
-        return _submit(ev, broker, now)
+        return _submit(ev, broker, now, entry_context=entry_context)
     with _locked(account) as conn:
         held = _active(conn, account, symbol, strategy if pair_policy == "per_plugin" else None) if mode != "shadow" else None
     if held and held["status"] == "staging":
@@ -274,7 +281,8 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         with _locked(account) as conn:
             _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
                    order_id=held["order_id"], would_block=would_block, planned=planned)
-        _done(ev["id"], "exit_signal")
+            _mark_closing(conn, held, "channel_exit")
+            conn.execute(update(EV).where(EV.c.id == ev["id"]).values(status="done", outcome="exit_signal"))
         close_position(held["id"], "channel_exit", broker, now)
         return {"status": "exit"}
     if own and held["status"] == "open" and execution_policy is not None and not gaps and candles:
@@ -308,7 +316,8 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         with _locked(account) as conn:
             _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
                    order_id=held["order_id"], would_block=would_block, planned=planned)
-        _done(ev["id"], "weekend_flatten")
+            _mark_closing(conn, held, "weekend_flatten")
+            conn.execute(update(EV).where(EV.c.id == ev["id"]).values(status="done", outcome="weekend_flatten"))
         close_position(held["id"], "weekend_flatten", broker, now)
         return {"status": "exit", "reason": "weekend_flatten"}
     plan = None
@@ -346,13 +355,13 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         blocked = (("C6 not passed" if mode in ("demo", "live") and not c6_passed else None)
                    or ("health: " + ",".join(health_issues) if health_issues else None)
                    or (_epoch_blocker(epoch_id, candle_close, entry_from, caps_env=caps_env) if epoch_id is not None else None)
-                   or (_daily_loss_blocker(equity, equity_at, now, caps.daily_loss if caps else 0.05)
-                       if daily_loss == "halt" else None)
+                   or (_daily_loss_blocker(equity, equity_at, now, caps.daily_loss if caps else 0.05, venue=venue, account=account)
+                       if mode == "live" or daily_loss == "halt" else None)
                    or ("brain_gate:" + ",".join(would_block) if gate_mode == "enforce" and would_block else None))
     if entry and not blocked:
         try:
             return _reserve(ev, evaluation, mode, features, equity, quote_to_account, beta_candles, broker, now,
-                            pair_policy, caps, cluster, would_block, planned, execution_plan=plan)
+                            pair_policy, caps, cluster, would_block, planned, execution_plan=plan, entry_context=entry_context)
         except (AdmissionRejected, RuntimeError) as exc:
             blocked = str(exc)
     if blocked and evaluation.get("state") == "ready":
@@ -380,8 +389,10 @@ def _epoch_blocker(epoch_id, candle_close, entry_from, caps_env="futures_paper")
 
 def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, now,
              pair_policy="one", caps=None, cluster="btc_beta", would_block=None, planned=None,
-             execution_plan=None):
+             execution_plan=None, entry_context=None):
     side = evaluation["side"]
+    if execution_plan is not None:
+        execution_plan = {**execution_plan, "signal_timeframe": ev["timeframe"]}
     risk = abs(evaluation["entry"] - evaluation["SL"]) * evaluation["size"] * q
     notional = evaluation["entry"] * evaluation["size"] * q
     key, pid = ev["idempotency_key"], str(uuid.uuid4())
@@ -415,7 +426,7 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
 
     def write(conn, _candidate):
         with OrmSession(bind=conn) as s:
-            require_entries_allowed(s, entry_environment(ev["venue"]))  # HALT, then DB switch, under the account lock
+            require_entries_allowed(s, entry_environment(ev["venue"], mode))  # HALT, then DB switch, under the account lock
         if pair_policy != "per_plugin" and _active(conn, ev["account"], ev["symbol"]) is not None:
             raise AdmissionRejected("pair already occupied")  # one position per pair (account lock held)
         try:
@@ -424,7 +435,7 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
                 side=side, status=initial_status, size=evaluation["size"], entry=evaluation["entry"],
                 stop=evaluation["SL"], target=evaluation["TP"], risk=risk, notional=notional,
                 stop_on_broker=False, order_id=key, trace_id=ev["id"], epoch_id=ev.get("epoch_id"),
-                execution_plan=execution_plan))
+                execution_plan={**(execution_plan or {}), "entry_environment": entry_environment(ev["venue"], mode)} if ev["venue"] == "exness" else execution_plan))
         except IntegrityError:
             raise AdmissionRejected("plugin already holds this pair")
         conn.execute(update(EV).where(EV.c.id == ev["id"]).values(position_id=pid))
@@ -439,10 +450,36 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
     if staged:
         _done(ev["id"], "staging")
         return {"status": "staging", "position_id": pid}
-    return _submit({**ev, "position_id": pid}, broker, now)
+    return _submit({**ev, "position_id": pid}, broker, now, entry_context=entry_context)
 
 
-def _submit(ev, broker, now):
+def _entry_values(pos, context):
+    entry = float(context.get("entry", pos["entry"]))
+    distance = (entry - float(pos["stop"])) * (1 if pos["side"] == "long" else -1)
+    q = context["conversion"]
+    if not math.isfinite(distance) or distance <= 0 or not math.isfinite(q) or q <= 0:
+        raise AdmissionRejected("entry, stop or conversion unavailable")
+    size = float(pos["size"])
+    if distance * size * q > float(pos["risk"]):
+        size = float(pos["risk"]) / (distance * q)
+    if not math.isfinite(size) or size <= 0:
+        raise AdmissionRejected("entry size unavailable")
+    return dict(entry=entry, size=size, risk=distance * size * q, notional=entry * size * q)
+
+
+def _check_entry_exposure(conn, pos, context, values):
+    rows = conn.execute(select(POS).where(POS.c.account == pos["account"], POS.c.id != pos["id"],
+                                         POS.c.status.in_(ACTIVE))).mappings()
+    exposures = [Exposure(p["symbol"], p["side"], 0.0 if _is_be_locked(p) else p["risk"], p["notional"]) for p in rows]
+    caps = context["caps"]
+    limits = {} if caps is None else dict(portfolio_limit=caps.risk_total, order_limit=caps.risk_per_trade,
+                                         beta_limit=caps.beta_max, notional_limit=caps.gross_max, pair_limit=caps.risk_per_pair)
+    check_admission(context["equity"], exposures, Exposure(pos["symbol"], pos["side"], values["risk"], values["notional"]),
+                    context["beta"], context["candle_close"], context["timeframe"],
+                    allow_same_pair=context["allow_same_pair"], cluster=context["cluster"], **limits)
+
+
+def _submit(ev, broker, now, *, entry_context=None):
     """Reconcile by idempotency key BEFORE submitting; unknown broker state keeps the reservation."""
     with db.Session() as s:
         pos = s.execute(select(POS).where(POS.c.id == ev["position_id"])).mappings().one()
@@ -450,29 +487,95 @@ def _submit(ev, broker, now):
         _done(ev["id"], pos["status"])
         return {"status": pos["status"]}
     plan = dict(pos["execution_plan"]) if isinstance(pos.get("execution_plan"), dict) else None
+    exness = getattr(broker, "leg_reconciliation", False)
     try:
         found = broker.find_order(pos["order_id"])
-        if found is None:
-            max_close = ev["candle_close"] + ev["timeframe"]
-            if plan and plan.get("expires_at"):
-                max_close = max(max_close, int(plan["expires_at"]) + 3600)
-            if now >= max_close:  # signal window over: do not enter late
-                return _cancel(ev, pos, "signal window expired")
-            with db.Session.begin() as s:
-                s.execute(update(EV).where(EV.c.id == ev["id"]).values(phase="submitting"))
-            if plan and plan.get("partial_enabled") and hasattr(broker, "submit_dynamic"):
-                found = broker.submit_dynamic(
-                    pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"],
-                    plan.get("tp1"), plan.get("tp2"), split=True,
-                )
-            else:
-                found = broker.submit(pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"], pos["target"])
-    except Exception as exc:  # unknown outcome: keep reservation, retry after lease expiry
+        if found is not None:
+            return _adopt(ev, pos, found, now)
+        max_close = ev["candle_close"] + ev["timeframe"]
+        if plan and plan.get("expires_at"):
+            max_close = max(max_close, int(plan["expires_at"]) + 3600)
+        if now >= max_close:
+            if exness and ev.get("phase") == "submitting":
+                return {"status": "retry", "reason": "legacy submit outcome unknown"}
+            return _cancel(ev, pos, "signal window expired")
+        if exness and ev.get("phase") == "submitting":
+            return {"status": "retry", "reason": "legacy submit outcome unknown"}
+
+        context = entry_context(pos, ev) if entry_context else None
+        sizing = _entry_values(pos, context) if context else None
+        if sizing:
+            pos = {**pos, **sizing}
+
+        def intent(leg=None, stop=None, quote=None):
+            checked_values = sizing
+            if context and quote:
+                actual_ref = float(quote["ask" if pos["side"] == "long" else "bid"])
+                direction = 1 if pos["side"] == "long" else -1
+                actual_risk = (actual_ref - float(stop)) * direction * pos["size"] * context["conversion"]
+                if not math.isfinite(actual_risk) or actual_risk <= 0:
+                    raise AdmissionRejected("dispatch quote crossed stop")
+                checked_values = {**sizing, "risk": max(sizing["risk"], actual_risk),
+                                  "notional": max(sizing["notional"], actual_ref * pos["size"] * context["conversion"])}
+            with _locked(pos["account"]) as conn:
+                current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+                if current["status"] != "pending":
+                    raise RuntimeError("Entry no longer pending")
+                current_plan = dict(current["execution_plan"] or {})
+                with OrmSession(bind=conn) as session:
+                    try:
+                        mode = ("live" if getattr(broker.client, "is_live", False) else "demo") if exness else None
+                        require_entries_allowed(session, current_plan.get("entry_environment") or entry_environment(pos["venue"], mode))
+                    except RuntimeError as exc:
+                        raise AdmissionRejected(str(exc)) from exc
+                if leg:
+                    legs = dict(current_plan.get("exness_legs") or {})
+                    if leg in legs:
+                        raise RuntimeError("Leg already authorized; reconcile first")
+                    legs[leg] = {"state": "submitting", "at": now, "stop": stop}
+                    current_plan["exness_legs"] = legs
+                    conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
+                if context:
+                    _check_entry_exposure(conn, current, context, checked_values)
+                    conn.execute(update(POS).where(POS.c.id == pos["id"]).values(**checked_values))
+                conn.execute(update(EV).where(EV.c.id == ev["id"]).values(phase="submitting"))
+
+        def accepted(leg, pid):
+            with _locked(pos["account"]) as conn:
+                current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+                current_plan = dict(current["execution_plan"] or {})
+                current_plan["exness_legs"][leg].update(state="accepted", pid=pid, at=now)
+                conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
+
+        if not exness:
+            intent()
+        kwargs = dict(intent=intent, accepted=accepted) if exness else {}
+        if plan and plan.get("partial_enabled") and hasattr(broker, "submit_dynamic"):
+            found = broker.submit_dynamic(pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"],
+                                          plan.get("tp1"), plan.get("tp2"), split=True, **kwargs)
+        else:
+            found = broker.submit(pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"], pos["target"], **kwargs)
+        if found.get("status") == "rejected":
+            return _cancel(ev, pos, "broker rejected")
+        if exness:
+            with db.Session() as session:
+                pos = session.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+            found = broker.find_order(pos["order_id"])
+            if found is None:
+                return {"status": "retry", "reason": "awaiting Exness snapshot"}
+    except AdmissionRejected as exc:
+        return _cancel(ev, pos, str(exc))
+    except Exception as exc:
         return {"status": "retry", "reason": type(exc).__name__}
-    if found.get("status") == "rejected":
-        return _cancel(ev, pos, "broker rejected")
+    return _adopt(ev, pos, found, now)
+
+
+def _adopt(ev, pos, found, now):
+    if not found.get("complete", True) and not found.get("open_ids"):
+        return {"status": "retry", "reason": "broker outcome unknown"}
+    plan = dict(pos["execution_plan"]) if isinstance(pos.get("execution_plan"), dict) else None
     values = dict(
-        status="open",
+        status="closing" if found.get("closed") else "open",
         broker_order_id=found.get("broker_order_id"),
         stop_on_broker=bool(found.get("stop_attached")),
         opened_at=now,
@@ -489,6 +592,7 @@ def _submit(ev, broker, now):
     )
     if found.get("fill_price") is not None:
         values["entry"] = entry_px
+        values["notional"] = float(pos["notional"]) * entry_px / float(pos["entry"])
     if stop_px != float(pos["stop"]):
         values["stop"] = stop_px
     if found.get("fill_price") is not None or stop_px != float(pos["stop"]):
@@ -504,6 +608,11 @@ def _submit(ev, broker, now):
             plan["current_stop"] = stop_px
         if "split_legs" in found:
             plan["split_legs"] = bool(found["split_legs"])
+            if plan.get("partial_enabled") and not plan["split_legs"]:
+                plan["single_leg_fallback"] = True
+            for name, pid in found.get("leg_ids", {}).items():
+                if name in plan.get("exness_legs", {}):
+                    plan["exness_legs"][name]["pid"] = pid
         if "single_leg_fallback" in found:
             plan["single_leg_fallback"] = bool(found["single_leg_fallback"])
         tp1_pid = found.get("tp1_broker_order_id")
@@ -515,18 +624,34 @@ def _submit(ev, broker, now):
         if res.rowcount == 1:
             pos_notif = {**pos, **values}
             with OrmSession(bind=conn) as s:
-                notify_runner_open(s, pos_notif, entry_px, stop_px, pos["target"], now)
+                if not found.get("closed"):
+                    notify_runner_open(s, pos_notif, entry_px, stop_px, pos["target"], now)
                 s.flush()
+    if found.get("closed"):
+        _done(ev["id"], "closed")
+        return _finalize(pos, found.get("net_pnl"), "broker_reconcile", now, "broker_exit",
+                         paper_notified=found.get("paper_exit_reason") not in (None, "runner"))
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
 
 def _cancel(ev, pos, reason):
     with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+        if (current["execution_plan"] or {}).get("exness_legs"):
+            return {"status": "retry", "reason": reason}
         conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(status="cancelled"))
     _done(ev["id"], reason)
     return {"status": "cancelled", "reason": reason}
 
 # --- exits, stops, labels --------------------------------------------------------------------
+def _mark_closing(conn, pos, reason):
+    if pos["status"] == "open":
+        plan = {**(pos["execution_plan"] or {}), "notification_close_reason": reason}
+        conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "open")
+                     .values(status="closing", execution_plan=plan))
+    return (pos["execution_plan"] or {}).get("notification_close_reason", reason)
+
+
 def close_position(position_id, reason, broker, now=None):
     """Protective/channel exit. Deliberately ignores HALT and health. Idempotent by close key."""
     now = _now(now)
@@ -536,17 +661,46 @@ def close_position(position_id, reason, broker, now=None):
         return {"status": pos["status"]}
     with _locked(pos["account"]) as conn:
         current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
-        plan = dict(current.get("execution_plan") or {})
-        if current["status"] == "open":
-            plan["notification_close_reason"] = reason
-            conn.execute(update(POS).where(POS.c.id == position_id, POS.c.status == "open")
-                         .values(status="closing", execution_plan=plan))
-        else:
-            reason = plan.get("notification_close_reason", reason)
+        if current["status"] not in ("open", "closing"):
+            return {"status": current["status"]}
+        reason = _mark_closing(conn, current, reason)
+
+    attempt_tokens = {}
+
+    def intent(pid):
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
+            updated = dict(current["execution_plan"] or {})
+            sent = list(updated.get("close_requested_ids") or [])
+            if current["status"] != "closing" or pid in sent:
+                raise RuntimeError("Close already authorized; reconcile first")
+            token = str(uuid.uuid4())
+            attempts = dict(updated.get("close_attempt_tokens") or {})
+            attempts[pid] = token
+            updated["close_attempt_tokens"] = attempts
+            updated["close_requested_ids"] = [*sent, pid]
+            conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=updated))
+            attempt_tokens[pid] = token
+            return True
+
+    def not_sent(pid):
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
+            plan = dict(current["execution_plan"] or {})
+            attempts = dict(plan.get("close_attempt_tokens") or {})
+            if current["status"] == "closing" and attempts.get(pid) == attempt_tokens.get(pid) and pid in attempt_tokens:
+                attempts.pop(pid)
+                plan["close_attempt_tokens"] = attempts
+                plan["close_requested_ids"] = [p for p in plan.get("close_requested_ids", []) if p != pid]
+                conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
+
     try:
-        res = broker.close(pos["order_id"] + ":close", pos["symbol"], pos["side"], pos["size"])
+        kwargs = {"intent": intent, "not_sent": not_sent} if getattr(broker, "leg_reconciliation", False) else {}
+        res = broker.close(pos["order_id"] + ":close", pos["symbol"], pos["side"], pos["size"], **kwargs)
     except Exception as exc:  # stays 'closing' (still counted as exposure); recover() retries
         return {"status": "closing", "reason": type(exc).__name__}
+    if res.get("closed") is False:
+        return {"status": "closing", "reason": "broker close outcome unknown; reconcile before retry"}
     return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason,
                      paper_notified=res.get("paper_exit_reason") not in (None, "runner"))
 
@@ -635,7 +789,9 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
                         if cur:
                             if has_pending:
                                 plan = dict(cur.get("execution_plan") or {})
-                                plan["pending_stop"] = float(req_stop)
+                                # Demo claims persist their own pending target before HTTP.
+                                if "exness_stop_intents" not in plan:
+                                    plan["pending_stop"] = float(req_stop)
                                 conn.execute(
                                     update(POS)
                                     .where(POS.c.id == pos["id"], POS.c.status == "open")
@@ -685,6 +841,8 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
         ):
             return False
         plan = dict(cur.get("execution_plan") or {})
+        if plan.get("exness_stop_intents"):
+            return False
         had_pending = plan.pop("pending_stop", None) is not None
         if plan.get("tp1_be_stop") is not None and abs(float(new_stop) - float(plan["tp1_be_stop"])) <= 1e-9:
             plan.pop("tp1_be_stop", None)
@@ -710,7 +868,8 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
     return True
 
 
-def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, now=None, cost_to_risk=None):
+def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, now=None, cost_to_risk=None,
+                      strategy=None, entry_context=None):
     """Advance M15/H1 staged entries and quote-driven TP1 partial exits with immediate stop ratcheting."""
     now = _now(now)
     with db.Session() as s:
@@ -725,9 +884,16 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
     out = []
     for pos in rows:
         plan = dict(pos.get("execution_plan") or {})
-        if not plan:
+        if not plan or (strategy is not None and pos["strategy"] != strategy):
             continue
         if pos["status"] == "staging":
+            try:
+                with _locked(account) as conn, OrmSession(bind=conn) as session:
+                    require_entries_allowed(session, plan.get("entry_environment") or entry_environment(pos["venue"]))
+            except RuntimeError as exc:
+                _cancel_staging(account, pos["id"], now, f"blocked_during_staging:{exc}")
+                out.append({"status": "cancelled", "reason": str(exc)})
+                continue
             dec = evaluate_staged_entry(plan, pos["side"], sub_candles, now, cost_to_risk=cost_to_risk)
             if dec["action"] == "wait":
                 if dec["bars_waited"] != plan.get("bars_waited"):
@@ -746,27 +912,29 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                 try:
                     with _locked(account) as conn:
                         with OrmSession(bind=conn) as s:
-                            require_entries_allowed(s, entry_environment(pos["venue"]))
+                            require_entries_allowed(s, plan.get("entry_environment") or entry_environment(pos["venue"]))
                         plan["stage"] = "pending"
                         plan["fill_reason"] = dec["reason"]
                         plan["fill_entry"] = dec["ref_price"]
                         plan["bars_waited"] = dec["bars_waited"]
-                        conn.execute(
-                            update(POS)
-                            .where(POS.c.id == pos["id"], POS.c.status == "staging")
+                        if not conn.execute(
+                            update(POS).where(POS.c.id == pos["id"], POS.c.status == "staging")
                             .values(status="pending", entry=dec["ref_price"], execution_plan=plan)
-                        )
+                        ).rowcount:
+                            continue
                 except Exception as exc:
                     _cancel_staging(account, pos["id"], now, f"blocked_during_staging:{exc}")
                     out.append({"status": "cancelled", "reason": str(exc)})
                     continue
+                with db.Session() as session:
+                    event = session.execute(select(EV).where(EV.c.position_id == pos["id"])).mappings().first()
                 ev_stub = {
-                    "id": pos["trace_id"] or pos["id"],
+                    "id": event["id"] if event else None,
                     "position_id": pos["id"],
                     "candle_close": int(plan.get("signal_close") or now),
-                    "timeframe": int(plan.get("entry_timeframe") or 14400) * max(1, int(plan.get("max_wait_bars") or 6)),
+                    "timeframe": int(event["timeframe"] if event else plan.get("signal_timeframe") or 14400),
                 }
-                out.append(_submit(ev_stub, broker, now))
+                out.append(_submit(ev_stub, broker, now, entry_context=entry_context))
         elif pos["status"] == "open":
             if (
                 plan.get("partial_enabled")
@@ -781,33 +949,9 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                 px = float(quote["bid"]) if pos["side"] == "long" else float(quote["ask"])
                 hit = px >= float(plan["tp1"]) if pos["side"] == "long" else px <= float(plan["tp1"])
                 if hit and hasattr(broker, "partial_close"):
-                    p_res = broker.partial_close(pos["order_id"], symbol, pos["side"], plan.get("partial_fraction", 0.5))
-                    if p_res.get("status") == "single_leg_fallback":
-                        plan["single_leg_fallback"] = True
-                        with _locked(account) as conn:
-                            conn.execute(
-                                update(POS).where(POS.c.id == pos["id"], POS.c.status == "open").values(execution_plan=plan)
-                            )
-                    elif p_res.get("status") == "partial_closed":
-                        direction = 1 if pos["side"] == "long" else -1
-                        risk_dist = float(plan.get("risk_dist") or abs(float(pos["entry"]) - float(pos["stop"])))
-                        be_stop = float(pos["entry"]) + direction * 0.10 * risk_dist
-                        plan["tp1_done"] = True
-                        plan["tp1_be_stop"] = be_stop
-                        plan["partial_realized_net"] = p_res.get("realized_net")
-                        with _locked(account) as conn:
-                            upd = conn.execute(
-                                update(POS)
-                                .where(POS.c.id == pos["id"], POS.c.status == "open")
-                                .values(size=float(p_res["remaining_size"]), execution_plan=plan)
-                            )
-                            if upd.rowcount == 1:
-                                with OrmSession(bind=conn) as s:
-                                    notify_runner_partial(s, pos, p_res, be_stop, now)
-                                    s.flush()
-                        pos_copy = {**pos, "execution_plan": plan}
-                        _apply_trailing_stop(pos_copy, be_stop, broker, now=now)
-                        out.append({"status": "partial_closed", "position_id": pos["id"], "realized_net": p_res.get("realized_net")})
+                    result = _partial(pos, broker, now)
+                    if result:
+                        out.append(result)
             elif plan.get("tp1_done") and plan.get("tp1_be_stop") is not None:
                 be_stop = float(plan["tp1_be_stop"])
                 needs_be = (
@@ -819,7 +963,46 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
     return out
 
 
-def recover(account, broker, now=None):
+def _partial(pos, broker, now, *, recover_only=False):
+    # PaperCommand is committed with the wallet mutation, so replay cannot cut twice.
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+        plan = dict(current["execution_plan"] or {})
+        if current["status"] != "open" or plan.get("tp1_done") or plan.get("single_leg_fallback"):
+            return None
+        if recover_only and not plan.get("tp1_pending"):
+            return None
+        plan["tp1_pending"] = True
+        conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
+    result = broker.find_partial(pos["order_id"]) if hasattr(broker, "find_partial") else None
+    if result is None:
+        if recover_only:
+            return None
+        result = broker.partial_close(pos["order_id"], pos["symbol"], pos["side"], plan.get("partial_fraction", 0.5))
+    with _locked(pos["account"]) as conn:
+        cur = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+        plan = dict(cur["execution_plan"] or {})
+        if cur["status"] != "open" or not plan.pop("tp1_pending", False):
+            return None
+        if result["status"] == "single_leg_fallback":
+            plan["single_leg_fallback"] = True
+            conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
+            return None
+        if result["status"] != "partial_closed":
+            return None
+        direction = 1 if cur["side"] == "long" else -1
+        risk_dist = float(plan.get("risk_dist") or abs(float(cur["entry"]) - float(cur["stop"])))
+        be_stop = float(cur["entry"]) + direction * 0.10 * risk_dist
+        plan.update(tp1_done=True, tp1_be_stop=be_stop, partial_realized_net=result.get("realized_net"))
+        conn.execute(update(POS).where(POS.c.id == pos["id"]).values(size=float(result["remaining_size"]), execution_plan=plan))
+        with OrmSession(bind=conn) as session:
+            notify_runner_partial(session, cur, result, be_stop, now)
+            session.flush()
+    _apply_trailing_stop({**cur, "execution_plan": plan}, be_stop, broker, now=now)
+    return {"status": "partial_closed", "position_id": pos["id"], "realized_net": result.get("realized_net")}
+
+
+def recover(account, broker, now=None, *, entry_context=None):
     """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings/stagings."""
     now = _now(now)
     with db.Session() as s:
@@ -831,7 +1014,12 @@ def recover(account, broker, now=None):
                 _cancel_staging(account, p["id"], now, "staging expired on recover")
             continue
         if p["status"] == "closing":
-            close_position(p["id"], "retry", broker, now)
+            result = close_position(p["id"], "retry", broker, now)
+            if result.get("status") == "closing":
+                logging.getLogger(__name__).warning(
+                    "runner_close_reconcile_required position_id=%s venue=%s reason=%s",
+                    p["id"], p["venue"], result.get("reason", "unknown"),
+                )
             continue
         try:
             found = broker.find_order(p["order_id"])
@@ -841,8 +1029,31 @@ def recover(account, broker, now=None):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,
                       paper_notified=found.get("paper_exit_reason") not in (None, "runner"))
-        elif p["status"] == "pending" and found is None:
+        elif p["status"] == "pending":
             with db.Session() as s:
                 ev = s.execute(select(EV).where(EV.c.position_id == p["id"])).mappings().first()
-            if ev and now >= ev["candle_close"] + ev["timeframe"] and ev["lease_until"] <= now:
-                _cancel(dict(ev), p, "signal window expired")
+            if found is not None:
+                _adopt(ev or {"id": p["trace_id"]}, p, found, now)
+            elif ev and ev["lease_until"] <= now:
+                if getattr(broker, "leg_reconciliation", False) and ev["phase"] == "submitting":
+                    continue
+                plan = p["execution_plan"] or {}
+                expires = max(ev["candle_close"] + ev["timeframe"], int(plan.get("expires_at") or 0) + 3600)
+                if now >= expires:
+                    _cancel(dict(ev), p, "signal window expired")
+                elif ev["outcome"] == "staging" and entry_context:
+                    _submit(ev, broker, now, entry_context=entry_context)
+        elif p["status"] == "open" and hasattr(broker, "find_partial") and (p["execution_plan"] or {}).get("tp1_pending"):
+            _partial(p, broker, now, recover_only=True)
+        elif p["status"] == "open" and found and "unprotected" in found:
+            protected = bool(found["stop_attached"])
+            if bool(p["stop_on_broker"]) != protected:
+                with _locked(account) as conn:
+                    conn.execute(update(POS).where(POS.c.id == p["id"], POS.c.status == "open")
+                                 .values(stop_on_broker=protected))
+            plan = p["execution_plan"] or {}
+            if plan.get("pending_stop") is not None:
+                _apply_trailing_stop(p, plan["pending_stop"], broker, now=now)
+            legs = plan.get("exness_legs") or {}
+            if legs and found["unprotected"] and now >= max(leg["at"] for leg in legs.values()) + 30:
+                close_position(p["id"], "initial_sl_unconfirmed", broker, now)

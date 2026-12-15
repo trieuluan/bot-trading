@@ -28,7 +28,7 @@ def target(mode="paper", broker=None, equity=lambda: (10000, CLOSE, "broker_stat
 def seed_baseline():
     d = datetime.fromtimestamp(CLOSE, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     from backend.app import runner
-    assert runner.snapshot_opening_equity("10000", d, "broker_statement")
+    assert runner.snapshot_opening_equity("10000", d, "broker_statement", venue="mexc", account="a")
 
 def test_snapshot_exactly_midnight_utc_with_provenance():
     t = target(equity=lambda: (12345, DAY + 3, "exness_demo_snapshot"))
@@ -72,16 +72,16 @@ def test_retry_not_marked_done_then_recovers_without_double_submit():
     t = target(broker=b)
     assert w.tick([t], now=CLOSE + 10)[0]["status"] == "retry" and H4 not in t.done
     CLOCK[0] = CLOSE + 100
-    assert w.tick([t], now=CLOSE + 100)[0]["status"] == "opened" and b.submits == 0
+    assert w.tick([t], now=CLOSE + 100)[0]["status"] == "duplicate" and b.submits == 0
 
 def test_startup_recovers_pending():
     seed_baseline()
     b = Broker(fail_submit=1)
     t = target(broker=b)
     w.tick([t], now=CLOSE + 10)
-    w.startup([t], now=CLOSE + H4 + 1)  # broker has the order (lost response): still pending, then reconciled by tick
+    w.startup([t], now=CLOSE + H4 + 1)  # broker has the order (lost response): adopted during startup
     with db.Session() as s:
-        assert s.execute(select(RunnerPosition.status)).scalar_one() in ("pending", "cancelled")
+        assert s.execute(select(RunnerPosition.status)).scalar_one() == "open"
 
 def test_no_equity_blocks_entry():
     seed_baseline()
@@ -159,3 +159,16 @@ def test_warmup_exhausted_fails_closed():
     for i in range(120):
         out += tk(t, CLOSE + 10 + 5 * i)
     assert len(out) == 1 and out[0]["status"] != "opened" and t.broker.submits == 0
+
+
+def test_retry_staged_context_rejects_candle_gap():
+    from backend.app import runner
+    seed_baseline()
+    t = target()
+    rows = candles()
+    del rows[5]
+    t.candles = lambda *_: rows
+    context = w._entry_context(t, lambda: True, CLOSE + 10)
+    pos = {"execution_plan": {"signal_timeframe": H4}, "epoch_id": None, "side": "long"}
+    with pytest.raises(runner.AdmissionRejected, match="gap"):
+        context(pos, {"timeframe": H4})

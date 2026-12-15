@@ -108,6 +108,8 @@ class RunnerPosition(Base):
 class EquitySnapshot(Base):
     """UTC-midnight equity with provenance; the daily-loss baseline source."""
     __tablename__ = "equity_snapshots"
+    venue: Mapped[str] = mapped_column(String(30), primary_key=True)
+    account: Mapped[str] = mapped_column(String(64), primary_key=True)
     utc_day: Mapped[str] = mapped_column(String(10), primary_key=True)
     equity: Mapped[str] = mapped_column(String(100))
     as_of: Mapped[int] = mapped_column(BigInteger)

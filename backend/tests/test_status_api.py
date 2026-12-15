@@ -170,3 +170,31 @@ def test_risk_environments_isolates_venues_and_currency_legs(monkeypatch):
     assert live['open_count'] == 0
     assert live['caps']['gross_max'] == 4.0
     assert live['caps']['daily_loss_mode'] == 'halt'
+
+
+def test_current_baseline_is_scoped_to_venue_and_account(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from backend.app.db import EquitySnapshot
+
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo-test")
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "live-test")
+    now = datetime.now(timezone.utc)
+    today, yesterday = now.date().isoformat(), (now.date() - timedelta(days=1)).isoformat()
+    with Session.begin() as s:
+        for venue, account, day, marker in (
+            ("mexc", "mexc_paper", today, "paper-today"),
+            ("exness", "demo-test", today, "demo-today"),
+            ("exness", "live-test", yesterday, "live-yesterday"),
+            ("__legacy__", "__legacy__", today, "legacy-today"),
+        ):
+            s.add(EquitySnapshot(venue=venue, account=account, utc_day=day, equity="10000",
+                                 as_of=int(now.timestamp()), source=marker))
+    api = client()
+    status = api.get("/api/risk/status")
+    assert status.status_code == 200 and status.json()["daily_loss"]["source"] == "paper-today"
+    environments = api.get("/api/risk/environments")
+    assert environments.status_code == 200
+    result = str(environments.json())
+    assert "paper-today" in result and "demo-today" in result
+    assert "live-yesterday" not in result and "legacy-today" not in result

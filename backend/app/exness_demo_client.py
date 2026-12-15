@@ -11,7 +11,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 import httpx
 
 from .exness import CONFIG_TTL, ExnessError, b64url
-from .exness_mode import execution_configured, live_mode, opening_configured, verify_live_account
+from .exness_mode import demo_account_id, execution_configured, live_mode, opening_configured, verify_live_account
 from .forex_symbols import SYMBOLS, checked_symbol
 
 
@@ -55,8 +55,9 @@ PREPARE_TTL = CONFIG_TTL
 class ExnessDemoClient:
     is_live = False
 
-    def __init__(self, api):
+    def __init__(self, api, *, manage_only=False):
         self.api = api
+        self.manage_only = manage_only
         self.last_submission = None
 
     @property
@@ -66,7 +67,7 @@ class ExnessDemoClient:
         return bool(account and account[1])
 
     def verify_demo(self):
-        if live_mode():
+        if (self.manage_only and self.api.account_id != demo_account_id()) or (not self.manage_only and live_mode()):
             raise ExnessError("Demo XAUUSD configuration required")
         account = self.api.account()
         if account.get("is_demo") is not True or str(account.get("account_id")) != self.api.account_id:
@@ -79,6 +80,10 @@ class ExnessDemoClient:
         return self.verify_demo()
 
     def require_mutation_enabled(self, method, build, on_submit):
+        if self.manage_only:
+            if method == "POST":
+                raise ExnessError("Manage-only account cannot open")
+            return
         if os.getenv("EXNESS_DEMO_ORDERS_ENABLED", "").strip().lower() == "false":
             raise ExnessError("Demo execution is disabled")
         if live_mode():
@@ -94,7 +99,7 @@ class ExnessDemoClient:
 
     def prepare(self, symbol="XAUUSD", *, require_flat=True):
         checked_symbol(symbol)
-        if live_mode() != self.is_live:
+        if not self.manage_only and live_mode() != self.is_live:
             raise ExnessError("Live configuration required" if self.is_live else "Demo XAUUSD configuration required")
         identity = (self.api.account_id, self.api.base_url, self.api.api_key, self.is_live)
         account = getattr(self.api, "_prepared_account", None)
@@ -106,8 +111,11 @@ class ExnessDemoClient:
             operations = {row["api_operation_id"] for row in methods}
             if not required <= operations:
                 raise ExnessError("Required trading methods unavailable")
+            tracked = required | {"modifyOrder"}
+            if not self.is_live:
+                tracked.add("getOperationStatus")
             rates = [limits["global_account_rate"], *[row["rate_limit"] for row in methods
-                     if row["api_operation_id"] in required | {"modifyOrder"}]]
+                     if row["api_operation_id"] in tracked]]
             self.api.request_interval = max(1.05, self.api.request_interval, *[
                 float(positive_decimal(rate["window_seconds"]) / positive_decimal(rate["limit"])) + 0.05
                 for rate in rates])
@@ -161,7 +169,8 @@ class ExnessDemoClient:
                 "stop_loss_price": format(stop, "f"), "comment": key[:32]}
 
     def mutate(self, method, key, body=None, position_id=None, quote=None,
-               quote_source=None, condition=None, on_submit=None, build=None, order_id=None):
+               quote_source=None, condition=None, on_submit=None, build=None, order_id=None, on_not_sent=None,
+               expected_position_id=None):
         self.last_submission = None
         self.require_mutation_enabled(method, build, on_submit)
         if method not in ("POST", "DELETE", "PATCH") or not isinstance(key, str) or not key:
@@ -207,7 +216,9 @@ class ExnessDemoClient:
             position = next((row for row in snapshot["positions"] if order
                              and row.get("position_id") == order.get("position_id")
                              ), None)
-            if not order or not position:
+            if not order or not position or (
+                expected_position_id is not None and str(position["position_id"]) != expected_position_id
+            ):
                 raise ExnessError("No active protection to modify")
             stop = positive_decimal(body["stop_loss_price"])
             old = positive_decimal(order.get("stop_loss_price"))
@@ -227,8 +238,15 @@ class ExnessDemoClient:
             on_submit(submission)
         self.last_submission = submission
         try:
+            headers = signed_mutation_headers(self.api, method, path, data, key)
+        except Exception:
+            # No transport call has occurred; do not infer this from a timeout.
+            if on_not_sent:
+                on_not_sent()
+            raise
+        try:
             response = self.api.client.request(method, self.api.base_url + path, content=data,
-                headers=signed_mutation_headers(self.api, method, path, data, key), follow_redirects=False)
+                headers=headers, follow_redirects=False)
         except httpx.HTTPError as exc:
             raise ExnessError("Submission outcome unknown; do not retry or open another position") from exc
         finally:
@@ -242,9 +260,13 @@ class ExnessLiveClient(ExnessDemoClient):
     is_live = True
 
     def verify_account(self):
-        return verify_live_account(self.api)
+        return verify_live_account(self.api, manage_only=True) if self.manage_only else verify_live_account(self.api)
 
     def require_mutation_enabled(self, method, build, on_submit):
+        if self.manage_only:
+            if method == "POST":
+                raise ExnessError("Manage-only account cannot open")
+            return
         if not live_mode() or not execution_configured():
             raise ExnessError("Live execution is disabled")
         if method == "POST" and (not opening_configured() or build is None or on_submit is None):

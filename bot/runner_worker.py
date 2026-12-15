@@ -56,6 +56,7 @@ class Target:
     d1_candles: Callable = None  # (as_of) -> list[Candle] for HTF swing obstacle detection
     done: dict = field(default_factory=dict)
     waits: dict = field(default_factory=dict)  # tf -> (close, attempts, next_try): no-data retry state
+    manage_only: bool = False
     min_bars: int = None  # strategy warmup; default from MIN_BARS by strategy name
 
     def __post_init__(self):
@@ -217,14 +218,23 @@ def snapshot_tick(targets, now):
     at = datetime.fromtimestamp(now, timezone.utc)
     if at.hour or at.minute:
         return False
+    sampled = False
+    seen = set()
     for t in targets:
-        got = t.equity()
-        if got:
-            equity, as_of, source = got
-            if runner.snapshot_opening_equity(equity, datetime.fromtimestamp(as_of, timezone.utc), source):
-                return True
-    return False
-
+        key = (t.venue, t.account)
+        if t.mode == "shadow" or key in seen:
+            continue
+        seen.add(key)
+        try:
+            got = t.equity()
+            if got:
+                equity, as_of, source = got
+                if runner.snapshot_opening_equity(equity, datetime.fromtimestamp(as_of, timezone.utc), source,
+                                                  venue=t.venue, account=t.account):
+                    sampled = True
+        except Exception:
+            log.exception("Opening equity unavailable for %s", t.account)
+    return sampled
 
 def startup(targets, now=None):
     for account in {(t.account, id(t.broker)): t for t in targets}.values():
@@ -300,21 +310,67 @@ def _awaiting_data(t, tf, close, now):
     return True
 
 
+def _entry_context(target, check_c6, now):
+    def load(pos, ev):
+        if target.mode == "shadow" or target.manage_only:
+            raise runner.AdmissionRejected("Entry target is manage-only")
+        timeframe = int((pos["execution_plan"] or {}).get("signal_timeframe") or ev["timeframe"])
+        close = now // timeframe * timeframe
+        rows = target.candles(timeframe, close) or []
+        if runner.find_gaps(rows, timeframe, close):
+            raise runner.AdmissionRejected("Entry candle gap")
+        quote = target.quote()
+        equity = target.equity()
+        issues = runner.check_health(now=now, timeframe=timeframe,
+                                     last_candle_close=rows[-1].time + timeframe if rows else None,
+                                     quote_at=int(quote["time"]) if quote else None,
+                                     stop_capable=bool(getattr(target.broker, "stop_capable", False)))
+        if issues or not quote or not equity or not 0 <= now - equity[1] <= 30 or not 0 <= now - quote["time"] <= 30:
+            raise runner.AdmissionRejected("Entry health, quote or equity unavailable")
+        if target.mode in ("demo", "live") and not check_c6():
+            raise runner.AdmissionRejected("C6 not passed")
+        environment = runner.entry_environment(target.venue, target.mode)
+        if pos["epoch_id"] is not None:
+            if pos["epoch_id"] != target.epoch_id or runner._epoch_blocker(target.epoch_id, close, target.entry_from, environment):
+                raise runner.AdmissionRejected("Risk epoch no longer active")
+        if target.mode == "live" or target.daily_loss == "halt":
+            blocker = runner._daily_loss_blocker(equity[0], datetime.fromtimestamp(equity[1], timezone.utc), now,
+                                                 target.caps.daily_loss if target.caps else 0.05,
+                                                 venue=target.venue, account=target.account)
+            if blocker:
+                raise runner.AdmissionRejected(blocker)
+        conversion = target.quote_to_account() if callable(target.quote_to_account) else target.quote_to_account
+        return dict(equity=equity[0], conversion=float(conversion or 0), caps=target.caps,
+                    beta=(target.beta(timeframe, close) or {}) if target.beta else {},
+                    candle_close=close, timeframe=timeframe, allow_same_pair=target.pair_policy == "per_plugin",
+                    cluster=target.cluster, entry=float(quote["ask" if pos["side"] == "long" else "bid"]))
+    return load
+
+
 def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=None):
     now = int(time.time()) if now is None else int(now)
     snapshot_tick(targets, now)
-    for t in {id(t.broker): t for t in targets if t.daily_loss == "observe"}.values():
+    for t in {(t.venue, t.account): t for t in targets if t.daily_loss == "observe" and t.mode not in ("shadow", "live")}.values():
         got = t.equity()
         if got:
-            runner.observe_daily_loss(got[0], now, t.caps.daily_loss if t.caps else 0.05, t.epoch_id)
+            runner.observe_daily_loss(got[0], now, t.caps.daily_loss if t.caps else 0.05, t.epoch_id, venue=t.venue, account=t.account)
+    current_targets = {(t.venue, t.account, t.symbol, t.strategy): t for t in targets}
+
+    def recovery_context(pos, ev):
+        target = current_targets.get(tuple(pos[k] for k in ("venue", "account", "symbol", "strategy")))
+        if target is None:
+            raise runner.AdmissionRejected("Entry target no longer available")
+        return _entry_context(target, c6_passed, now)(pos, ev)
+
     for t in {(t.account, id(t.broker)): t for t in targets}.values():
         try:
-            runner.recover(t.account, t.broker, now)
+            runner.recover(t.account, t.broker, now, entry_context=recovery_context)
         except Exception:
             log.exception("reconcile failed %s", t.account)
     results = []
     shadow_done: set[tuple[str, str, int, int]] = set()
     for t in targets:
+        context = _entry_context(t, c6_passed, now)
         quote = t.quote()
         quote_at = int(quote["time"]) if quote else None
         if quote:
@@ -339,6 +395,8 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                     quote_at=quote_at,
                     broker=t.broker,
                     now=now,
+                    strategy=t.strategy,
+                    entry_context=context,
                 )
             except Exception:
                 log.exception("advance_execution failed %s %s", t.symbol, t.strategy)
@@ -433,6 +491,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                     candles=rows,
                     mode=t.mode,
                     broker=t.broker,
+                    entry_context=context,
                     size=size,
                     quote_to_account=q2a_val,
                     config=t.config,
@@ -970,7 +1029,7 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
                     risk_pct=caps.risk_per_trade,
                     config=cfg,
                     label=FWD1_LABEL,
-                    daily_loss="observe" if caps.daily_loss_mode == "would_halt" else "halt",
+                    daily_loss="observe" if mode != "live" and caps.daily_loss_mode == "would_halt" else "halt",
                     pair_policy="per_plugin",
                     caps=caps,
                     epoch_id=epoch_id,
@@ -1039,8 +1098,15 @@ class ExnessRuntimeController:
         self.current_epoch_id = None
         self.api = None
         self.targets = []
+        self._manage = {}
 
     def close(self):
+        for api, _ in self._manage.values():
+            api.client.close()
+        self._manage.clear()
+        self._close_entry_client()
+
+    def _close_entry_client(self):
         if self.api is not None:
             try:
                 self.api.client.close()
@@ -1070,7 +1136,7 @@ class ExnessRuntimeController:
 
         if mode_changed or epoch_changed:
             if mode_changed:
-                self.close()
+                self._close_entry_client()
                 if desired_mode == "shadow" or not all(creds[:3]):
                     self.api = None
                     runner_mode = "shadow"
@@ -1084,7 +1150,7 @@ class ExnessRuntimeController:
                         self.current_mode = None
                         self.current_account = None
                         self.current_epoch_id = None
-                        return [], (lambda: False)
+                        return self._management_targets(desired_account=None), (lambda: False)
                     runner_mode = "live" if desired_mode == "real" else "demo"
             else:
                 runner_mode = "shadow" if self.api is None else ("live" if desired_mode == "real" else "demo")
@@ -1114,7 +1180,58 @@ class ExnessRuntimeController:
         def c6_fn(acc=desired_account, em=desired_mode):
             return bool(acc) and em in ("demo", "real") and c6_passed(acc, expected_mode=em)
 
-        return self.targets, c6_fn
+        return self.targets + self._management_targets(desired_account if self.api else None), c6_fn
+
+
+    def _management_targets(self, desired_account):
+        from backend.app.db import RunnerPosition, Session
+        from backend.app.exness_demo_client import ExnessDemoClient, ExnessLiveClient
+        from backend.app.exness_execution import history, live_quote
+        from backend.app.exness_feed import connect_exness
+        from backend.app.exness_mode import active_credentials
+        from backend.app.runner_broker import ExnessDemoBroker
+        from sqlalchemy import select
+
+        with Session() as session:
+            rows = session.execute(select(RunnerPosition.account, RunnerPosition.symbol, RunnerPosition.strategy)
+                                   .where(RunnerPosition.venue == "exness", RunnerPosition.status.in_(runner.ACTIVE))).all()
+        credentials = {mode: active_credentials(mode) for mode in ("demo", "real")}
+        modes = {creds[2]: mode for mode, creds in credentials.items() if all(creds[:3])}
+        accounts = {row.account for row in rows if row.account != desired_account}
+        for account in self._manage.keys() - accounts:
+            api, _ = self._manage.pop(account)
+            api.client.close()
+        targets = []
+        for account in accounts:
+            mode = modes.get(account)
+            if not mode:
+                log.error("Cannot manage inactive Exness position: account credentials unavailable")
+                continue
+            if account not in self._manage:
+                api = None
+                try:
+                    api = connect_exness(mode, manage_only=True)
+                    if api.account_id != account:
+                        raise RuntimeError("Management account mismatch")
+                    client = (ExnessLiveClient if mode == "real" else ExnessDemoClient)(api, manage_only=True)
+                    client.verify_account()
+                    self._manage[account] = (api, ExnessDemoBroker(client, None, history))
+                except Exception:
+                    if api is not None:
+                        api.client.close()
+                    log.exception("Cannot reconnect inactive Exness account")
+                    continue
+            _, broker = self._manage[account]
+            for _, symbol, strategy in set(row for row in rows if row.account == account):
+                # Active SSE is not evidence for another account. Native SL/TP, reconciliation and DELETE remain available.
+                def quote(symbol=symbol, account=account):
+                    try:
+                        return live_quote(symbol, account=account)
+                    except Exception:
+                        return None
+                targets.append(Target("exness", account, symbol, strategy, "live" if mode == "real" else "demo",
+                                      broker, lambda *_: [], quote, lambda: None, 0, timeframes=(), manage_only=True))
+        return targets
 
 
 def run():

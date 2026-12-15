@@ -73,7 +73,9 @@ class ExnessTransport:
         self.direction = "buy" if side == "long" else "sell"
         self.patches = []
         self.history_items = list(history_items or [])
-        self.api = SimpleNamespace(account_id="acc-ex")
+        self.api = SimpleNamespace(account_id="acc-ex", get=lambda path: {
+            "operation_id": path.split("/")[-1], "status": "confirmed",
+        })
         self.fail_on_pids: set[str] = set()
         self.stale_on_pids: set[str] = set()
         self.missing_positions: set[str] = set()
@@ -110,6 +112,8 @@ class ExnessTransport:
         return {"positions": positions, "orders": orders}
 
     def mutate(self, method, key, **kwargs):
+        if method == "PATCH":
+            kwargs["on_submit"]({})
         self.patches.append((method, key, kwargs))
         if method == "PATCH":
             order_id = str(kwargs["order_id"])
@@ -118,6 +122,7 @@ class ExnessTransport:
                 raise ExnessError("simulated leg patch error")
             if pid not in self.stale_on_pids:
                 self.stops[pid] = float(kwargs["body"]["stop_loss_price"])
+            return {"status": "accepted", "operation_id": str(len(self.patches))}
         return {"ok": True}
 
 
@@ -276,11 +281,17 @@ def test_exness_submit_stores_quantized_stop_in_db_and_open_notification():
                 "point_digits": 5,
             }
 
+        submitted = False
+
         def snapshot(self):
-            return {"positions": [], "orders": []}
+            return {"positions": [{"position_id": "267999"}] if self.submitted else [],
+                    "orders": [{"position_id": "267999", "order_id": "42", "order_type": "sltp",
+                                "stop_loss_price": "1.08454"}] if self.submitted else []}
 
         def mutate(self, method, key, body=None, **kwargs):
-            return {"position_id": "267999" if key == "k-quant-1" else "267998"}
+            kwargs["on_submit"]({})
+            self.submitted = True
+            return {"position_id": "267999"}
 
     broker = ExnessDemoBroker(Client(), lambda *_: {"bid": 1.07942, "ask": 1.07950, "time": NOW}, lambda *_: iter([]))
     ev = {"id": "ev-quant-1", "position_id": "sl-test", "candle_close": NOW - 10, "timeframe": 14400}
@@ -559,3 +570,228 @@ def test_notify_runner_close_zero_pnl_renders_breakeven_not_loss():
         _assert_valid_telegram_html(msg)
         assert "➖" in msg and "HÒA" in msg
         assert "LỖ" not in msg and "❌" not in msg
+
+
+def test_trailing_snapshot_exception_recovers_notification(monkeypatch):
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+    original = transport.snapshot
+    raised = False
+    def snapshot():
+        nonlocal raised
+        if transport.patches and not raised:
+            raised = True
+            raise TimeoutError("post-PATCH snapshot")
+        return original()
+    monkeypatch.setattr(transport, "snapshot", snapshot)
+    assert not runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+    assert _state()[1]["pending_stop"] == 95
+    runner.recover("acc-ex", broker, now=NOW + 5)
+    runner.recover("acc-ex", broker, now=NOW + 6)
+    assert len(transport.patches) == 1
+    assert _state()[0] == 95 and len(_state()[2]) == 1
+
+
+def test_pending_patch_unknown_recovery_never_resends_same_leg(monkeypatch):
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+    original_snapshot = transport.snapshot
+    original_mutate = transport.mutate
+    snapshot_failed = False
+
+    def snapshot():
+        nonlocal snapshot_failed
+        if transport.patches and not snapshot_failed:
+            snapshot_failed = True
+            raise TimeoutError("snapshot outcome unknown")
+        return original_snapshot()
+
+    def mutate(method, key, **kwargs):
+        if transport.patches:
+            transport.patches.append((method, key, kwargs))
+            raise TimeoutError("PATCH outcome unknown")
+        transport.stale_on_pids.add("p1")
+        return original_mutate(method, key, **kwargs)
+
+    monkeypatch.setattr(transport, "snapshot", snapshot)
+    monkeypatch.setattr(transport, "mutate", mutate)
+    assert not runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+    assert _state()[1]["pending_stop"] == 95
+    # New adapter, persisted runner row and unchanged broker state model a restart.
+    broker = ExnessDemoBroker(transport, broker.quote_source, broker.history)
+    runner.recover("acc-ex", broker, now=NOW + 5)
+    runner.recover("acc-ex", broker, now=NOW + 6)
+    assert len(transport.patches) == 1
+    assert all(patch[2]["order_id"] == "ord-p1" for patch in transport.patches)
+    assert _state()[1]["pending_stop"] == 95
+
+
+def test_trailing_single_tp1_manifest_confirms():
+    pos = _position(broker_order_id=None, plan={"current_stop": 90.0, "split_legs": True,
+                    "exness_legs": {"tp1": {"pid": "101", "state": "accepted", "at": NOW, "stop": 90.0}}})
+    broker, transport = _exness({"101": 90.0})
+    assert runner._apply_trailing_stop(pos, 95.0, broker, now=NOW)
+    assert transport.stops["101"] == 95.0
+    assert _state()[0] == 95.0
+
+
+def test_concurrent_trailing_can_loosen_broker_stop(monkeypatch):
+    from threading import Event, Thread
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+    weak_waiting, release = Event(), Event()
+    original = transport.mutate
+    def mutate(method, key, **kwargs):
+        if method == "PATCH" and float(kwargs["body"]["stop_loss_price"]) == 95.0:
+            weak_waiting.set()
+            assert release.wait(5)
+        return original(method, key, **kwargs)
+    monkeypatch.setattr(transport, "mutate", mutate)
+    weak = Thread(target=runner._apply_trailing_stop, args=(pos, 95.0, broker), kwargs={"now": NOW})
+    weak.start()
+    try:
+        assert weak_waiting.wait(3)
+        runner._apply_trailing_stop(pos, 97.0, broker, now=NOW)
+    finally:
+        release.set()
+        weak.join(5)
+    assert transport.stops["p1"] == 97.0
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": "pending", "operation_id": "1"},
+    {"status": "confirmed", "operation_id": "2"},
+    {"status": "confirmed", "operation_id": "1", "client_request_id": "other"},
+    {"status": "confirmed", "operation_id": "1", "operation_type": "close_position"},
+    {"status": "failed", "operation_id": "1"},
+    {"status": "rejected", "operation_id": "1"},
+])
+def test_snapshot_alone_never_unlocks_stop(reply):
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+    transport.api.get = lambda path: reply
+    assert not runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+    assert transport.stops["p1"] == 95
+    assert not runner._apply_trailing_stop(pos, 97, broker, now=NOW)
+    assert len(transport.patches) == 1
+    assert _state()[0] == 90 and not _state()[2]
+
+
+def test_ack_lost_after_transport_does_not_retry(monkeypatch):
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+    original = transport.mutate
+
+    def lost(*args, **kwargs):
+        original(*args, **kwargs)
+        raise TimeoutError("lost ACK")
+
+    monkeypatch.setattr(transport, "mutate", lost)
+    assert not runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+    restarted = ExnessDemoBroker(transport, broker.quote_source, broker.history)
+    transport.stops["p1"] = 90
+    runner.recover("acc-ex", restarted, now=NOW + 86401)
+    assert len(transport.patches) == 1
+    assert _state()[1]["exness_stop_intents"]["p1"]["target"] == 95
+    assert _state()[0] == 90 and not _state()[2]
+
+
+def test_definitely_unsent_releases_claim(monkeypatch):
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+
+    def signing_error(*args, **kwargs):
+        kwargs["on_submit"]({})
+        kwargs["on_not_sent"]()
+        raise ValueError("signing failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(transport, "mutate", signing_error)
+        assert not runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+    assert "pending_stop" not in _state()[1]
+    assert runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+    assert len(transport.patches) == 1
+
+
+def test_inflight_claim_blocks_second_worker_until_confirmed(monkeypatch):
+    from threading import Event, Thread
+
+    pos = _position()
+    broker, transport = _exness({"p1": 90.0})
+    original = transport.mutate
+    claimed, release = Event(), Event()
+
+    def delayed(method, key, **kwargs):
+        claim = kwargs["on_submit"]
+
+        def wait_after_claim(submission):
+            claim(submission)
+            claimed.set()
+            assert release.wait(5)
+
+        kwargs["on_submit"] = wait_after_claim
+        return original(method, key, **kwargs)
+
+    monkeypatch.setattr(transport, "mutate", delayed)
+    worker = Thread(target=runner._apply_trailing_stop, args=(pos, 95, broker), kwargs={"now": NOW})
+    worker.start()
+    try:
+        assert claimed.wait(3)
+        assert _state()[1]["pending_stop"] == 95
+        assert not runner._apply_trailing_stop(pos, 97, broker, now=NOW)
+        assert not transport.patches
+    finally:
+        release.set()
+        worker.join(5)
+    assert _state()[0] == 95
+    assert runner._apply_trailing_stop(pos, 97, broker, now=NOW + 1)
+    assert transport.stops["p1"] == 97 and len(transport.patches) == 2
+
+
+def test_demo_client_signed_patch_then_status_and_snapshot(monkeypatch):
+    import time
+
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from backend.app.exness_demo_client import ExnessDemoClient
+
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "123")
+    pos = _position(account="123", broker_order_id="456")
+    sent = []
+    confirmed = False
+
+    def handle(request):
+        assert request.method == "PATCH"
+        assert request.url.path == "/v1/trading/accounts/123/orders/789"
+        assert request.headers["EXN-SIGN"]
+        item = _state()[1]["exness_stop_intents"]["456"]
+        assert item["key"] == request.headers["EXN-IDEMPOTENCY-KEY"]
+        sent.append(item["key"])
+        return httpx.Response(202, json={"operation_id": "999", "status": "accepted",
+                                         "client_request_id": sent[0]})
+
+    def get(path):
+        if path == "/v1/trading/accounts/123/operations/999":
+            return {"operation_id": "999", "status": "confirmed" if confirmed else "pending",
+                    "client_request_id": sent[0]}
+        assert path == "/v1/trading/accounts/123/snapshot"
+        return {"account_state": {}, "positions": [{"position_id": "456", "direction": "buy",
+                "instrument": "XAUUSD"}], "orders": [{"order_type": "sltp", "order_id": "789",
+                "position_id": "456", "stop_loss_price": "95.00" if sent else "90.00"}]}
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        api = SimpleNamespace(account_id="123", client=http, get=get, api_key="test",
+                              account=lambda: {"account_id": "123", "is_demo": True, "settings": {"currency": "USD"}},
+                              key=Ed25519PrivateKey.generate(), base_url="https://example.invalid",
+                              next_request=0, request_interval=0)
+        client = ExnessDemoClient(api, manage_only=True)
+        monkeypatch.setattr(client, "prepare", lambda *a, **kw: {"point_digits": 2})
+        broker = ExnessDemoBroker(client, lambda _: {"bid": 100, "ask": 100.1,
+                                  "time": time.time(), "received_at": time.time()}, None)
+        assert not runner._apply_trailing_stop(pos, 95, broker, now=NOW)
+        assert len(sent) == 1 and _state()[0] == 90
+        confirmed = True
+        runner.recover("123", broker, now=NOW + 5)
+        assert len(sent) == 1 and _state()[0] == 95
+        assert not _state()[1]["exness_stop_intents"]

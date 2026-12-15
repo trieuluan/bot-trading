@@ -86,6 +86,7 @@ def test_forex_live_always_requires_typed_environment(auth_client):
         "daily_loss_mode": "halt",
         "reason": "Extra tight live caps",
     }
+    assert auth_client.post("/api/controls/forex_live/caps", json={**tighter, "daily_loss_mode": "would_halt"}).status_code == 422
     step1 = auth_client.post("/api/controls/forex_live/caps", json=tighter)
     assert step1.status_code == 200
     assert step1.json()["requires_typed_environment"] is True

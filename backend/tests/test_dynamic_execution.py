@@ -157,10 +157,11 @@ def test_staged_entry_pullback_breakout_timeout_and_invalidation():
     assert dec_inv["action"] == "cancel" and dec_inv["reason"] == "staging_stop_invalidated"
 
 
-def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch):
+@pytest.mark.parametrize("crash_after_partial", [False, True])
+def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch, crash_after_partial):
     close_t = BASE + 40 * H4
     d = datetime.fromtimestamp(close_t, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    assert runner.snapshot_opening_equity("10000", d, "s")
+    assert runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="mexc_paper")
 
     htf = _htf_with_pivot_high(110.0, count=40, base=100.0)
     htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
@@ -230,16 +231,27 @@ def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch):
     with symbol_scope("BTC_USDT"):
         paper.sync_paper_quote(Market(tp1_px))
     broker.now = close_t + 3 * M15
-    adv_tp1 = runner.advance_execution(
-        account="mexc_paper",
-        symbol="BTC_USDT",
-        sub_candles=sub,
-        quote={"bid": tp1_px, "ask": tp1_px, "time": close_t + 3 * M15},
-        quote_at=close_t + 3 * M15,
-        broker=broker,
-        now=close_t + 3 * M15,
-    )
-    assert adv_tp1 and adv_tp1[0]["status"] == "partial_closed"
+    def advance_tp1():
+        return runner.advance_execution(
+            account="mexc_paper", symbol="BTC_USDT", sub_candles=sub,
+            quote={"bid": tp1_px, "ask": tp1_px, "time": broker.now},
+            quote_at=broker.now, broker=broker, now=broker.now,
+        )
+    if crash_after_partial:
+        original = broker.partial_close
+        def crash(*args):
+            original(*args)
+            raise TimeoutError("crash after paper commit")
+        monkeypatch.setattr(broker, "partial_close", crash)
+        with pytest.raises(TimeoutError, match="after paper commit"):
+            advance_tp1()
+        with symbol_scope("BTC_USDT"):
+            paper.sync_paper_quote(Market(102.0))  # TP1 no longer hit
+        restarted = MexcPaperBroker(now=broker.now + 1)
+        runner.recover("mexc_paper", restarted, restarted.now)
+        runner.recover("mexc_paper", restarted, restarted.now)
+    else:
+        assert advance_tp1()[0]["status"] == "partial_closed"
 
     with db.Session() as s:
         pos = s.execute(select(RunnerPosition)).scalar_one()
@@ -298,7 +310,7 @@ def test_exness_demo_broker_split_vs_min_lot_fallback_and_patch_stop():
     snap_state = {"positions": [], "orders": []}
 
     class FakeClient:
-        api = SimpleNamespace(account_id="demo-1")
+        api = SimpleNamespace(account_id="demo-1", get=lambda path: {"operation_id": "1", "status": "confirmed"})
 
         def prepare(self, symbol, require_flat=False):
             return {
@@ -313,10 +325,13 @@ def test_exness_demo_broker_split_vs_min_lot_fallback_and_patch_stop():
         def snapshot(self):
             return snap_state
 
-        def mutate(self, method, key, body=None, position_id=None, order_id=None, quote_source=None, build=None):
+        def mutate(self, method, key, body=None, position_id=None, order_id=None, quote_source=None, build=None, **kwargs):
+            if method == "PATCH":
+                kwargs["on_submit"]({})
             mutations.append((method, key, body, position_id, order_id))
             if method == "PATCH":
                 next(order for order in snap_state["orders"] if order["order_id"] == order_id).update(body)
+                return {"operation_id": "1", "status": "accepted"}
             return {"ok": True}
 
     broker = ExnessDemoBroker(FakeClient(), lambda *_: {"bid": 1.1, "ask": 1.1001, "time": 1}, lambda *_: iter([]))
@@ -610,7 +625,7 @@ def test_runner_worker_passes_signal_side_to_compute_brain_features(monkeypatch)
 
     close_t = BASE + 40 * H4
     d = datetime.fromtimestamp(close_t, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    runner.snapshot_opening_equity("10000", d, "s")
+    runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="mexc_paper")
     htf = _htf_with_pivot_high(115.0, count=25, base=100.0)
     htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
 
@@ -655,7 +670,7 @@ def test_runner_reserve_releases_be_risk_only_when_stop_on_broker_and_past_entry
     close_t = BASE + 40 * H4
     for offset in (0, H4, 2 * H4):
         d = datetime.fromtimestamp(close_t + offset, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        runner.snapshot_opening_equity("10000", d, "s")
+        runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="mexc_paper")
     htf = _htf_with_pivot_high(115.0, count=25, base=100.0)
     htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
 
@@ -729,7 +744,7 @@ def test_weekend_flatten_fx_closes_non_be_only_on_exness_friday_20utc(monkeypatc
     fri_16 = int(datetime(2026, 4, 10, 16, 0, tzinfo=timezone.utc).timestamp())
     fri_20 = int(datetime(2026, 4, 10, 20, 0, tzinfo=timezone.utc).timestamp())
     d = datetime(2026, 4, 10, 0, 0, tzinfo=timezone.utc)
-    assert runner.snapshot_opening_equity("10000", d, "s")
+    assert runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="mexc_paper")
 
     htf_16 = [Candle(fri_16 - (20 - i) * H4, 1.1000, 1.1010, 1.0990, 1.1000, 10.0) for i in range(20)]
     htf_20 = [*htf_16, Candle(fri_16, 1.1000, 1.1010, 1.0990, 1.1000, 10.0)]
@@ -822,7 +837,7 @@ def test_active_risk_release_all_four_strategies_and_donchian_2r_trail(monkeypat
     close_t = BASE + 40 * H4
     for offset in (0, H4, 2 * H4):
         d = datetime.fromtimestamp(close_t + offset, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        runner.snapshot_opening_equity("10000", d, "s")
+        runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="mexc_paper")
     htf = _htf_with_pivot_high(115.0, count=25, base=100.0)
     htf = [Candle(close_t - (len(htf) - i) * H4, c.open, c.high, c.low, c.close, c.volume) for i, c in enumerate(htf)]
 

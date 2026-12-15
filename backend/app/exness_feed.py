@@ -19,7 +19,7 @@ FRAMES = {"15m": ("M15", 900), "1h": ("H1", 3600), "4h": ("H4", 14400)}
 HISTORY_FRAMES = {**FRAMES, "1m": ("M1", 60)}
 
 
-def connect_exness(mode=None):
+def connect_exness(mode=None, *, manage_only=False):
     target_mode = mode or active_mode()
     if target_mode not in ("demo", "real"):
         raise ExnessError("Unsupported Exness environment")
@@ -32,8 +32,11 @@ def connect_exness(mode=None):
             api = ExnessReadOnly.from_env()
     try:
         api.use_access_point()
-        if target_mode == "real" or live_mode():
-            verify_live_account(api)
+        if target_mode == "real" or (not manage_only and live_mode()):
+            if manage_only:
+                verify_live_account(api, manage_only=True)
+            else:
+                verify_live_account(api)
         api._mode = target_mode
         limits = api.limits()["limits"]["rest"]
         method = next(row for row in limits["methods"] if row["api_operation_id"] == "getCandleHistory")

@@ -7,13 +7,13 @@ mutation still needs the EXNESS_* env flags). Neither adds or removes any Live g
 import math
 import time
 import uuid
-from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from .db import ExnessDeal, PaperCommand, PaperTrade, RunnerPosition, Session
 from .exness_demo_client import positive_decimal
+from .runner_stop import StopChanges
 
 
 def _cmd_id(key, action="open"):
@@ -32,7 +32,7 @@ class MexcPaperBroker:
             if cmd is None:
                 return None
             trade = s.get(PaperTrade, cmd.result["trade_id"])
-            out = {"broker_order_id": str(trade.id), "stop_attached": True}
+            out = {"broker_order_id": str(trade.id), "stop_attached": True, "fill_price": trade.entry}
             if trade.exit_time is not None:
                 out.update(closed=True, net_pnl=trade.net_pnl, paper_exit_reason=trade.exit_reason)
             return out
@@ -67,6 +67,11 @@ class MexcPaperBroker:
             s.add(PaperCommand(id=_cmd_id(key), payload=payload, result={"trade_id": tid}))
         return {"status": "accepted", "broker_order_id": str(tid), "stop_attached": True, "fill_price": price}
 
+    def find_partial(self, key):
+        with Session() as session:
+            command = session.get(PaperCommand, _cmd_id(key, "tp1"))
+            return dict(command.result) if command else None
+
     def partial_close(self, key, symbol, side, fraction=0.5):
         """Close a fraction of the open MEXC paper trade idempotently without changing remaining entry_fee/funding."""
         from . import paper
@@ -74,10 +79,10 @@ class MexcPaperBroker:
 
         cmd_key = _cmd_id(key, "tp1")
         with symbol_scope(symbol), Session.begin() as s:
+            wallet = paper.lock_wallet(s)
             existing = s.get(PaperCommand, cmd_key)
             if existing is not None:
                 return dict(existing.result)
-            wallet = paper.lock_wallet(s)
             open_cmd = s.get(PaperCommand, _cmd_id(key))
             if open_cmd is None:
                 return {"status": "not_found"}
@@ -86,20 +91,21 @@ class MexcPaperBroker:
                 return {"status": "already_closed"}
 
             info = wallet.contract or {}
-            c_size = float(info.get("contractSize") or 1.0)
-            vol_unit = int(info.get("volUnit") or 1)
-            min_vol = int(info.get("minVol") or 1)
-            if trade.contracts and c_size > 0:
-                cut_contracts = int(trade.contracts * fraction) // vol_unit * vol_unit
-                if cut_contracts < min_vol or (trade.contracts - cut_contracts) < min_vol:
+            if trade.contracts:
+                unit = positive_decimal(info.get("volUnit"))
+                min_vol = positive_decimal(info.get("minVol"))
+                contract_size = positive_decimal(info.get("contractSize"))
+                contracts = positive_decimal(trade.contracts)
+                cut_contracts = (contracts * positive_decimal(fraction) / unit).to_integral_value(ROUND_DOWN) * unit
+                if cut_contracts < min_vol or contracts - cut_contracts < min_vol:
                     return {
                         "status": "single_leg_fallback",
                         "closed_size": 0.0,
                         "remaining_size": float(trade.quantity),
                     }
-                cut_qty = round(cut_contracts * c_size, 8)
-                rem_contracts = trade.contracts - cut_contracts
-                rem_qty = round(rem_contracts * c_size, 8)
+                cut_qty = round(float(cut_contracts * contract_size), 8)
+                rem_contracts = float(contracts - cut_contracts)
+                rem_qty = round(float((contracts - cut_contracts) * contract_size), 8)
             else:
                 cut_qty = round(float(trade.quantity) * fraction, 8)
                 rem_qty = round(float(trade.quantity) - cut_qty, 8)
@@ -214,22 +220,12 @@ def _extract_position_id(resp):
 
 
 class ExnessDemoBroker:
+    leg_reconciliation = True
     stop_capable = True  # SL is sent with the order (stop_loss_price)
 
     def __init__(self, client, quote_source, history):
         """client: ExnessDemoClient; quote_source(): fresh quote dict; history(api, kind, start, end): iterator."""
         self.client, self.quote_source, self.history = client, quote_source, history
-
-    @staticmethod
-    def _parse_ts(raw):
-        if raw is None:
-            return None
-        if isinstance(raw, (int, float)):
-            return int(raw)
-        try:
-            return int(datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp())
-        except (TypeError, ValueError):
-            return None
 
     @staticmethod
     def _expected_direction(side):
@@ -239,93 +235,17 @@ class ExnessDemoBroker:
             return "sell"
         return side
 
-    def _position_id_by_comment(
-        self,
-        comment,
-        start,
-        end,
-        *,
-        symbol=None,
-        side=None,
-        opened_at=None,
-        allow_uncommented=True,
-        exclude_pids=None,
-    ):
-        items = list(self.history(self.client.api, "orders", start, end))
-        for item in items:
-            o = item["order"]
-            if o.get("comment") == comment and o.get("state") == "filled" and o.get("position_id"):
-                return str(o["position_id"])
-        if not allow_uncommented:
+    def _position_id_by_comment(self, comment, start, end, *, symbol, direction):
+        if self.history is None:
             return None
-
-        expected_dir = self._expected_direction(side)
-        excluded = exclude_pids or set()
-        best_pid = None
-        best_score = None
-        for item in items:
-            o = item["order"]
-            pid = o.get("position_id")
-            if not pid or o.get("state") != "filled" or o.get("order_type") == "sltp":
-                continue
-            if o.get("comment"):
-                continue
-            pid_str = str(pid)
-            if pid_str in excluded:
-                continue
-            if symbol and o.get("instrument") and o.get("instrument") != symbol:
-                continue
-            order_dir = o.get("direction") or o.get("side")
-            if expected_dir and order_dir and order_dir != expected_dir:
-                continue
-            ts = self._parse_ts(
-                item.get("event_time") or o.get("event_time") or o.get("create_time") or o.get("open_time")
-            )
-            if opened_at is not None and ts is not None:
-                delta = abs(ts - int(opened_at))
-                if delta > 3600:
-                    continue
-                score = delta
-            else:
-                score = 0
-            if best_score is None or score < best_score:
-                best_score = score
-                best_pid = pid_str
-        return best_pid
-
-    def _position_id_from_deals(self, start, end, *, symbol=None, side=None, opened_at=None, exclude_pids=None):
-        expected_dir = self._expected_direction(side)
-        excluded = exclude_pids or set()
-        best_pid = None
-        best_score = None
-        for item in self.history(self.client.api, "deals", start, end):
-            d = item["deal"]
-            pid = d.get("position_id")
-            if not pid or d.get("type") != "open" or d.get("comment"):
-                continue
-            pid_str = str(pid)
-            if pid_str in excluded:
-                continue
-            if symbol and d.get("instrument") and d.get("instrument") != symbol:
-                continue
-            deal_dir = d.get("direction") or d.get("side")
-            if expected_dir and deal_dir and deal_dir != expected_dir:
-                continue
-            ts = self._parse_ts(item.get("event_time") or d.get("event_time"))
-            if opened_at is not None and ts is not None:
-                delta = abs(ts - int(opened_at))
-                if delta > 3600:
-                    continue
-                score = delta
-            else:
-                score = 0
-            if best_score is None or score < best_score:
-                best_score = score
-                best_pid = pid_str
-        return best_pid
-
-    def _position_id(self, key, start, end, **kw):
-        return self._position_id_by_comment(key[:32], start, end, **kw)
+        ids = set()
+        for item in self.history(self.client.api, "orders", start, end):
+            order = item["order"]
+            if (order.get("comment") == comment and order.get("state") == "filled" and order.get("position_id")
+                    and order.get("order_type") != "sltp" and order.get("instrument", symbol) == symbol
+                    and (order.get("direction") or order.get("side") or direction) == direction):
+                ids.add(str(order["position_id"]))
+        return next(iter(ids)) if len(ids) == 1 else None
 
     @staticmethod
     def _tp1_comment(key: str) -> str:
@@ -354,109 +274,104 @@ class ExnessDemoBroker:
     def find_order(self, key, since=None):
         now = int(time.time())
         with Session() as s:
-            pos = s.scalar(select(RunnerPosition).where(RunnerPosition.order_id == key).limit(1))
-            taken_pids = set()
-            is_split = False
-            cached_tp1 = None
-            if pos is not None:
-                is_split = bool(isinstance(pos.execution_plan, dict) and pos.execution_plan.get("split_legs"))
-                if is_split:
-                    raw_tp1 = pos.execution_plan.get("tp1_broker_order_id")
-                    if raw_tp1 and not str(raw_tp1).startswith("pending:"):
-                        cached_tp1 = str(raw_tp1)
-                other_rows = s.execute(
-                    select(RunnerPosition.broker_order_id, RunnerPosition.execution_plan).where(
-                        RunnerPosition.account == pos.account,
-                        RunnerPosition.id != pos.id,
-                    )
-                ).all()
-                for b_id, ex_plan in other_rows:
-                    if b_id and not str(b_id).startswith("pending:"):
-                        taken_pids.add(str(b_id))
-                    if isinstance(ex_plan, dict):
-                        tp1_other = ex_plan.get("tp1_broker_order_id")
-                        if tp1_other and not str(tp1_other).startswith("pending:"):
-                            taken_pids.add(str(tp1_other))
-        base_since = int(since or (pos.opened_at if pos and pos.opened_at else None) or now)
-        search_start = max(1, base_since - 86400)
-        search_end = max(now + 60, base_since + 14 * 86400)
-
-        pid = None
-        if pos and pos.broker_order_id and not str(pos.broker_order_id).startswith("pending:"):
-            pid = str(pos.broker_order_id)
-        allow_uncommented = (
-            (pos is None)
-            or (pos.status != "pending")
-            or (pos.opened_at is not None)
-            or str(pos.broker_order_id or "").startswith("pending:")
-        )
-        if pid is None:
-            pid = self._position_id(
-                key,
-                search_start,
-                search_end,
-                symbol=pos.symbol if pos else None,
-                side=pos.side if pos else None,
-                opened_at=pos.opened_at if pos else None,
-                allow_uncommented=allow_uncommented,
-                exclude_pids=taken_pids,
-            )
-        if pid is None and allow_uncommented:
-            pid = self._position_id_from_deals(
-                search_start,
-                search_end,
-                symbol=pos.symbol if pos else None,
-                side=pos.side if pos else None,
-                opened_at=pos.opened_at if pos else None,
-                exclude_pids=taken_pids,
-            )
-        if pid is None:
+            pos = s.scalar(select(RunnerPosition).where(RunnerPosition.order_id == key))
+        if pos is None:
             return None
-
-        if pos is not None and (not pos.broker_order_id or str(pos.broker_order_id).startswith("pending:")):
-            with Session.begin() as s:
-                s.execute(
-                    update(RunnerPosition)
-                    .where(RunnerPosition.id == pos.id)
-                    .values(broker_order_id=pid)
-                )
-
-        tp1_pid = cached_tp1
-        if is_split and not tp1_pid:
-            tp1_pid = self._position_id_by_comment(
-                self._tp1_comment(key),
-                search_start,
-                search_end,
-                allow_uncommented=False,
-            )
-            if tp1_pid and pos is not None:
-                with Session.begin() as s:
-                    cur_pos = s.get(RunnerPosition, pos.id)
-                    if cur_pos is not None and isinstance(cur_pos.execution_plan, dict):
-                        cur_plan = dict(cur_pos.execution_plan)
-                        if cur_plan.get("tp1_broker_order_id") != tp1_pid:
-                            cur_plan["tp1_broker_order_id"] = tp1_pid
-                            cur_pos.execution_plan = cur_plan
-
+        account = str(self.client.api.account_id)
+        if pos.account != account:
+            raise RuntimeError("Exness runner account mismatch")
+        plan = pos.execution_plan or {}
+        manifest = plan.get("exness_legs")
+        legs = dict(manifest or {"main": {"pid": pos.broker_order_id}})
+        if not manifest and plan.get("split_legs"):
+            legs["tp1"] = {"pid": plan.get("tp1_broker_order_id")}
+        if manifest:
+            legs = {name: leg for name, leg in legs.items() if leg.get("state") != "unsent"}
+        if not legs:
+            return None
+        started = min([int(leg["at"]) for leg in legs.values() if leg.get("at")] or [now])
+        base = int(since or pos.opened_at or started)
+        start, end = max(1, base - 86400), now + 60
         snap = self.client.snapshot()
-        open_pids = {str(p.get("position_id")) for p in snap["positions"]}
-        out = {"broker_order_id": pid, "stop_attached": True}
-        if tp1_pid:
-            out["tp1_broker_order_id"] = tp1_pid
-        still_open = (pid in open_pids) or (tp1_pid is not None and tp1_pid in open_pids)
-        if not still_open:
-            deals_main = self._position_deals(pid, search_start, max(now + 60, search_start + 86400))
-            pnl_main = _net_pnl_from_deals(deals_main)
-            if tp1_pid:
-                deals_tp1 = self._position_deals(tp1_pid, search_start, max(now + 60, search_start + 86400))
-                pnl_tp1 = _net_pnl_from_deals(deals_tp1)
-                net = (pnl_main + pnl_tp1) if (pnl_main is not None and pnl_tp1 is not None) else None
-            else:
-                net = pnl_main
-            out.update(closed=True, net_pnl=net)
+        if not isinstance(snap.get("positions"), list) or not isinstance(snap.get("orders"), list):
+            raise RuntimeError("Incomplete Exness snapshot")
+        ids, open_ids, closed_ids, protected_ids = {}, set(), set(), set()
+        direction = self._expected_direction(pos.side)
+        fills = []
+        for name, leg in legs.items():
+            pid = str(leg.get("pid") or "")
+            if not pid or pid.startswith("pending:"):
+                comment = self._tp1_comment(key) if name == "tp1" else key[:32]
+                matches = {str(row["position_id"]) for row in snap["positions"]
+                           if row.get("comment") == comment and row.get("position_id")}
+                try:
+                    pid = next(iter(matches)) if len(matches) == 1 else self._position_id_by_comment(
+                        comment, start, end, symbol=pos.symbol, direction=direction)
+                except Exception:
+                    continue
+            if not pid:
+                continue
+            ids[name] = pid
+            row = next((r for r in snap["positions"] if str(r.get("position_id")) == pid), None)
+            if row is None:
+                if self._is_leg_confirmed_closed(pid, symbol=pos.symbol, side=pos.side,
+                                                 search_start=start, search_end=end):
+                    closed_ids.add(pid)
+                continue
+            if row.get("instrument", pos.symbol) != pos.symbol or (row.get("direction") or row.get("side") or direction) != direction:
+                raise RuntimeError("Exness leg identity mismatch")
+            open_ids.add(pid)
+            try:
+                fills.append((float(positive_decimal(row["open_price"])), float(positive_decimal(row["volume"]))))
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                pass
+            for order in snap["orders"]:
+                if (str(order.get("position_id")) != pid or order.get("order_type") != "sltp"
+                        or not str(order.get("order_id") or "").isdigit()):
+                    continue
+                try:
+                    actual = positive_decimal(order.get("stop_loss_price"))
+                    target = positive_decimal(leg.get("stop") or pos.stop)
+                except (ValueError, TypeError, ArithmeticError):
+                    continue
+                if actual >= target if pos.side == "long" else actual <= target:
+                    protected_ids.add(pid)
+        complete = len(set(ids.values())) == len(legs) and len(open_ids | closed_ids) == len(legs)
+        closed = complete and not open_ids
+        out = {"broker_order_id": ids.get("main"), "tp1_broker_order_id": ids.get("tp1"),
+               "leg_ids": ids, "open_ids": open_ids, "closed": closed, "complete": complete,
+               "stop_attached": complete and bool(open_ids) and open_ids == protected_ids,
+               "unprotected": bool(open_ids - protected_ids), "split_legs": "tp1" in legs}
+        if ids.get("tp1") and not manifest and not plan.get("tp1_broker_order_id"):
+            with Session.begin() as session:
+                current = session.get(RunnerPosition, pos.id, with_for_update=True)
+                if current and not (current.execution_plan or {}).get("tp1_broker_order_id"):
+                    current.execution_plan = {**(current.execution_plan or {}), "tp1_broker_order_id": ids["tp1"]}
+        if fills and len(fills) == len(open_ids):
+            out["fill_price"] = sum(price * volume for price, volume in fills) / sum(volume for _, volume in fills)
+        if open_ids:
+            out["stop"] = next((leg["stop"] for leg in legs.values() if leg.get("stop")), pos.stop)
+        if closed:
+            pnls = [_net_pnl_from_deals(self._position_deals(pid, start, end)) for pid in closed_ids]
+            out["net_pnl"] = sum(pnls) if all(p is not None for p in pnls) else None
+        if not manifest and not ids and pos.status == "pending":
+            return None
         return out
 
-    def submit(self, key, symbol, side, size, stop, target):
+    def _quote_source(self, symbol):
+        return (lambda: self.quote_source(symbol)) if self.quote_source else None
+
+    def _submit_leg(self, name, key, body, intent, accepted):
+        kwargs = {"quote_source": self._quote_source(body["instrument"]), "build": lambda _q: body}
+        if intent or getattr(self.client, "is_live", False):
+            kwargs["on_submit"] = lambda submission: intent(name, float(body["stop_loss_price"]), submission.get("quote")) if intent else None
+        response = self.client.mutate("POST", key, body, **kwargs)
+        pid = _extract_position_id(response)
+        if accepted:
+            accepted(name, pid)
+        return pid
+
+    def submit(self, key, symbol, side, size, stop, target, *, intent=None, accepted=None):
         cond = self.client.prepare(symbol, require_flat=False)
         step, vmin = Decimal(str(cond["volume_step"])), Decimal(str(cond["volume_min"]))
         lots = (Decimal(str(size)) / Decimal(str(cond["contract_size"])) / step).to_integral_value(ROUND_DOWN) * step
@@ -473,19 +388,15 @@ class ExnessDemoBroker:
         }
         if target is not None:
             body["take_profit_price"] = format(Decimal(str(target)).quantize(tick), "f")
-        kwargs = {"quote_source": self.quote_source, "build": lambda _q: body}
-        if getattr(self.client, "is_live", False):
-            kwargs["on_submit"] = lambda _s: None
-        resp = self.client.mutate("POST", key, body, **kwargs)
-        pid = _extract_position_id(resp)
+        pid = self._submit_leg("main", key, body, intent, accepted)
         return {
             "status": "accepted",
             "broker_order_id": pid or f"pending:{key[:32]}",
-            "stop_attached": True,
+            "stop_attached": False,
             "stop": float(fmt_sl),
         }
 
-    def submit_dynamic(self, key, symbol, side, size, stop, tp1, tp2, split=False):
+    def submit_dynamic(self, key, symbol, side, size, stop, tp1, tp2, split=False, *, intent=None, accepted=None):
         """Submit 2 split legs when volume >= 2 * volume_min; automatically falls back to 1 leg at min lot."""
         cond = self.client.prepare(symbol, require_flat=False)
         step, vmin = Decimal(str(cond["volume_step"])), Decimal(str(cond["volume_min"]))
@@ -493,13 +404,13 @@ class ExnessDemoBroker:
         if lots < vmin or lots > Decimal(str(cond["volume_max"])):
             return {"status": "rejected"}
         if not (split and tp1 is not None and lots >= vmin * 2):
-            res = self.submit(key, symbol, side, size, stop, tp2)
+            res = self.submit(key, symbol, side, size, stop, tp2, intent=intent, accepted=accepted)
             return {**res, "split_legs": False, "single_leg_fallback": bool(split and lots < vmin * 2)}
 
         leg1 = ((lots / Decimal(2)) / step).to_integral_value(ROUND_DOWN) * step
         leg2 = lots - leg1
         if leg1 < vmin or leg2 < vmin:
-            res = self.submit(key, symbol, side, size, stop, tp2)
+            res = self.submit(key, symbol, side, size, stop, tp2, intent=intent, accepted=accepted)
             return {**res, "split_legs": False, "single_leg_fallback": True}
 
         tick = Decimal(1).scaleb(-cond["point_digits"])
@@ -524,15 +435,12 @@ class ExnessDemoBroker:
         if tp2 is not None:
             body2["take_profit_price"] = format(Decimal(str(tp2)).quantize(tick), "f")
 
-        on_sub = {"on_submit": lambda _s: None} if getattr(self.client, "is_live", False) else {}
-        resp1 = self.client.mutate("POST", f"{key}:tp1", body1, quote_source=self.quote_source, build=lambda _q: body1, **on_sub)
-        resp2 = self.client.mutate("POST", key, body2, quote_source=self.quote_source, build=lambda _q: body2, **on_sub)
-        pid = _extract_position_id(resp2)
-        tp1_pid = _extract_position_id(resp1)
+        tp1_pid = self._submit_leg("tp1", f"{key}:tp1", body1, intent, accepted)
+        pid = self._submit_leg("main", key, body2, intent, accepted)
         out = {
             "status": "accepted",
             "broker_order_id": pid or f"pending:{key[:32]}",
-            "stop_attached": True,
+            "stop_attached": False,
             "stop": float(fmt_sl),
             "split_legs": True,
             "single_leg_fallback": False,
@@ -613,7 +521,7 @@ class ExnessDemoBroker:
         )
 
     def update_stop(self, key, symbol, side, new_stop):
-        """Strictly tighten protective SL on Exness open SL/TP order(s) and confirm via post-PATCH snapshot."""
+        """Tighten open SL/TP orders. Demo also requires terminal operation confirmation."""
         cond = self.client.prepare(symbol, require_flat=False)
         tick = Decimal(1).scaleb(-cond["point_digits"])
         fmt_stop = format(Decimal(str(new_stop)).quantize(tick), "f")
@@ -623,7 +531,9 @@ class ExnessDemoBroker:
 
         with Session() as s:
             pos = s.scalar(select(RunnerPosition).where(RunnerPosition.order_id == key).limit(1))
-            split = bool(pos and isinstance(pos.execution_plan, dict) and pos.execution_plan.get("split_legs"))
+            plan = pos.execution_plan if pos and isinstance(pos.execution_plan, dict) else {}
+            split = bool(plan.get("split_legs"))
+            manifest = plan.get("exness_legs")
             opened_at = pos.opened_at if pos else None
 
         found = self.find_order(key)
@@ -636,21 +546,16 @@ class ExnessDemoBroker:
                 "confirmed_patches": [],
             }
 
-        main_pid = str(found.get("broker_order_id") or "")
-        if not main_pid or main_pid.startswith("pending:"):
-            return {
-                "updated": False,
-                "confirmed": False,
-                "reason": "pending_id",
-                "requested_stop": target_sl,
-                "confirmed_patches": [],
-            }
-
-        pids = [main_pid]
-        tp1_pid = found.get("tp1_broker_order_id")
-        if tp1_pid and not str(tp1_pid).startswith("pending:"):
-            pids.append(str(tp1_pid))
-        incomplete = split and (len(pids) != 2 or pids[0] == pids[1])
+        ids = found.get("leg_ids")
+        pids = list(ids.values()) if ids else [str(pid) for pid in (
+            found.get("broker_order_id"), found.get("tp1_broker_order_id")
+        ) if pid and not str(pid).startswith("pending:")]
+        if not pids:
+            return {"updated": False, "confirmed": False, "reason": "pending_id",
+                    "requested_stop": target_sl, "confirmed_patches": []}
+        # A persisted manifest identifies the legs actually authorized, including a lone TP1.
+        expected = len([leg for leg in manifest.values() if leg.get("state") != "unsent"]) if manifest else (2 if split else 1)
+        incomplete = len(set(pids)) != len(pids) or len(pids) != expected or found.get("complete") is False
 
         expected_dir = self._expected_direction(side)
 
@@ -680,10 +585,14 @@ class ExnessDemoBroker:
                 "confirmed_patches": [],
             }
 
+        changes = None
+        if not getattr(self.client, "is_live", False):
+            changes = StopChanges(pos.id, str(self.client.api.account_id), key, symbol, side)
+        held = changes.pending() if changes else {}
         updated_cnt = 0
         patched_old_sl: dict[str, float] = {}
         for pid in pids:
-            if pid not in open_map:
+            if pid in held or pid not in open_map:
                 continue
             sltps = [
                 row
@@ -705,22 +614,33 @@ class ExnessDemoBroker:
                 side == "short" and target_sl >= old_sl - 1e-9
             ):
                 continue
+            request_key = f"{key}:{pid}:sl:{fmt_stop}"
+            options = {}
+            if changes:
+                claim, cancel, acknowledge = changes.callbacks(pid, str(sltp["order_id"]), target_sl, request_key)
+                options = dict(on_submit=claim, on_not_sent=cancel, expected_position_id=pid)
             try:
-                self.client.mutate(
-                    "PATCH",
-                    f"{key}:{pid}:sl:{fmt_stop}",
+                response = self.client.mutate(
+                    "PATCH", request_key, **options,
                     body={"stop_loss_price": fmt_stop},
                     order_id=str(sltp["order_id"]),
-                    quote_source=self.quote_source,
+                    quote_source=self._quote_source(symbol),
                 )
+                if changes:
+                    acknowledge(response)
             except Exception:
                 continue
             updated_cnt += 1
             patched_old_sl[pid] = old_sl
 
-        if updated_cnt > 0:
-            snap = self.client.snapshot()
-            open_map = _open_map(snap)
+        active = changes.pending() if changes else {}
+        completed = changes.completed(self.client.api, active) if active else {}
+        if updated_cnt > 0 or active:
+            try:
+                snap = self.client.snapshot()
+                open_map = _open_map(snap)
+            except Exception:
+                open_map = None
             if open_map is None:
                 return {
                     "updated": False,
@@ -763,6 +683,10 @@ class ExnessDemoBroker:
                 continue
             if not math.isfinite(stop_val) or stop_val <= 0:
                 continue
+            if pid in active and (pid not in completed or not changes.settle(
+                pid, completed[pid], sltp.get("order_id"), stop_val
+            )):
+                continue
             if (side == "long" and stop_val < target_sl - 1e-9) or (
                 side == "short" and stop_val > target_sl + 1e-9
             ):
@@ -791,18 +715,21 @@ class ExnessDemoBroker:
             result["stop"] = min(stops) if side == "long" else max(stops)
         return result
 
-    def close(self, key, symbol, side, size):
+    def close(self, key, symbol, side, size, *, intent=None, not_sent=None):
         order_key = key.removesuffix(":close")
         found = self.find_order(order_key)
         if found is None:
-            raise RuntimeError("position not found; reconcile before close")
-        if not found.get("closed"):
-            snap = self.client.snapshot()
-            open_pids = {str(p.get("position_id")) for p in snap["positions"]}
-            if str(found["broker_order_id"]) in open_pids:
-                self.client.mutate("DELETE", key, position_id=found["broker_order_id"], quote_source=self.quote_source)
-            tp1_pid = found.get("tp1_broker_order_id")
-            if tp1_pid and str(tp1_pid) in open_pids:
-                self.client.mutate("DELETE", f"{key}:tp1", position_id=str(tp1_pid), quote_source=self.quote_source)
-            found = self.find_order(order_key) or found
-        return {"net_pnl": found.get("net_pnl"), "source": "exness_demo"}
+            return {"closed": False}
+        for name, pid in found["leg_ids"].items():
+            if pid in found["open_ids"]:
+                kwargs = {"on_submit": lambda _s, pid=pid: intent(pid)} if intent else {}
+                if not_sent:
+                    kwargs["on_not_sent"] = lambda pid=pid: not_sent(pid)
+                try:
+                    self.client.mutate("DELETE", key if name == "main" else f"{key}:tp1",
+                                       position_id=pid, quote_source=self._quote_source(symbol), **kwargs)
+                except Exception:
+                    # A failed leg must not prevent a protective close attempt on the other leg.
+                    continue
+        found = self.find_order(order_key) or found
+        return {"closed": found["closed"], "net_pnl": found.get("net_pnl"), "source": "exness_demo"}

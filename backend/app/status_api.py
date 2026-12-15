@@ -46,9 +46,7 @@ def risk_status():
     today = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
     with Session() as session:
         has_beat = session.scalar(select(func.count()).select_from(RunnerHeartbeat)) > 0
-        snap = session.get(EquitySnapshot, today) or session.scalar(
-            select(EquitySnapshot).order_by(EquitySnapshot.as_of.desc()).limit(1)
-        )
+        snap = session.get(EquitySnapshot, ("mexc", "mexc_paper", today))
         active = session.scalars(
             select(RunnerPosition).where(
                 RunnerPosition.venue == "mexc",
@@ -149,9 +147,6 @@ def risk_environments():
                 RunnerPosition.status.in_(("staging", "pending", "open", "closing"))
             )
         ).all()
-        snap = session.get(EquitySnapshot, today) or session.scalar(
-            select(EquitySnapshot).order_by(EquitySnapshot.as_of.desc()).limit(1)
-        )
         halt = session.get(RiskHaltState, 1)
         exness_states = session.scalars(select(ExnessExecutionState)).all()
         demo_snapshot = next(
@@ -241,11 +236,15 @@ def risk_environments():
             pair_breakdown.sort(key=lambda item: (-item["risk_pct"], item["symbol"]))
 
             # Daily loss & baseline per environment
-            if env_id == "futures_paper":
-                if snap is not None and float(snap.equity) > 0:
-                    baseline_eq = float(snap.equity)
-                    baseline_source = f"Snapshot {snap.utc_day} ({snap.source})"
-                elif cap_info.get("initial_balance") is not None:
+            scope = ("mexc", "mexc_paper") if env_id == "futures_paper" else (
+                "exness", demo_acct if env_id == "forex_demo" else live_acct
+            )
+            snap = session.get(EquitySnapshot, (*scope, today)) if scope[1] else None
+            if snap is not None and float(snap.equity) > 0:
+                baseline_eq = float(snap.equity)
+                baseline_source = f"Snapshot {snap.utc_day} ({snap.source})"
+            elif env_id == "futures_paper":
+                if cap_info.get("initial_balance") is not None:
                     baseline_eq = float(cap_info["initial_balance"])
                     baseline_source = "Mốc khởi tạo phiên (chưa có snapshot 00:00 UTC)"
                 else:
