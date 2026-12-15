@@ -1,0 +1,749 @@
+//! One bounded broker rehearsal. Only the server chooses accounts and effects.
+use super::*;
+mod api;
+use api::Api;
+enum Effect<'a> {
+    Open(&'a str),
+    Patch(&'a str, &'a str),
+    Close(&'a str),
+}
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit())
+}
+fn flat(v: &Value) -> bool {
+    v["positions"] == json!([]) && v["orders"] == json!([])
+}
+type Ticks = tokio::sync::watch::Receiver<Option<(f64, f64, i64)>>;
+async fn fresh(rx: &mut Ticks) -> Result<(f64, f64, i64)> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            rx.changed().await?;
+            if let Ok(tick) = quote(rx) {
+                return Ok(tick);
+            }
+        }
+    })
+    .await
+    .context("no_fresh_tick")?
+}
+fn quote(rx: &Ticks) -> Result<(f64, f64, i64)> {
+    let (b, a, t) = (*rx.borrow()).context("no_tick")?;
+    ensure!(
+        b > 5.0
+            && a >= b
+            && a - b <= 1.0
+            && a < 10000.0
+            && (0..=1500).contains(&(chrono::Utc::now().timestamp_millis() - t)),
+        "stale_quote"
+    );
+    Ok((b, a, t))
+}
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Read-only Demo preflight"]
+async fn demo_readonly() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut api = Api::load(&dirs::home_dir().unwrap().join("Development/bot-trading"))?;
+    api.connect().await?;
+    api.conditions().await?;
+    let mut rx = api.ticks().await?;
+    ensure!(flat(&api.snapshot().await?), "not_flat");
+    tokio::time::timeout(Duration::from_secs(12), rx.changed()).await??;
+    fresh(&mut rx).await?;
+    api.history(chrono::Utc::now().timestamp(), "orders")
+        .await?;
+    Ok(())
+}
+mod runner;
+use runner::Runner;
+fn intent(
+    position: &str,
+    order: &str,
+    key: &str,
+    old: &str,
+    stop: &str,
+    (bid, ask, t): (f64, f64, i64),
+) -> Value {
+    let ts = t as f64 / 1000.;
+    json!({"position":position,"order":order,"key":key,"old":old,"stop":stop,
+           "quote":{"bid":bid,"ask":ask,"time":ts,"received_at":ts}})
+}
+#[cfg(test)]
+async fn board() -> Result<(SqlitePool, Prepared, tempfile::TempDir)> {
+    let source = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(std::env::var("HD_BOARD_READONLY")?)
+                .read_only(true),
+        )
+        .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("probe.sqlite");
+    sqlx::query("VACUUM INTO ?")
+        .bind(path.to_str().unwrap())
+        .execute(&source)
+        .await?;
+    source.close().await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(3)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
+        .await?;
+    sqlx::migrate!("../db/migrations").run(&pool).await?;
+    let (project,parent):(Uuid,Uuid)=sqlx::query_as("SELECT p.project_id,p.id FROM issues p JOIN issues c ON c.parent_issue_id=p.id WHERE c.simple_id='BOTT-133' AND p.simple_id='BOTT-132'").fetch_one(&pool).await?;
+    let job = child_job(&pool, project, parent, Uuid::new_v4()).await?;
+    ensure!(
+        job.j.target.revision == "b71c89988e47bdcb773caaac730fa124d5156509"
+            && job.j.target.migration == "0039",
+        "wrong_checkout"
+    );
+    Ok((pool, job, tmp))
+}
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Isolated DB with synthetic broker responses"]
+async fn demo_rehearsal() -> Result<()> {
+    let (_pool, job, _tmp) = board().await?;
+    let id = Uuid::new_v4();
+    let result = async {
+        let mut r = Runner::start(&job, id).await?;
+        r.arm().await?;
+        let key = id.to_string();
+        r.send(intent(
+            "1",
+            "2",
+            &key,
+            "4000.000",
+            "4000.500",
+            (4004., 4004.1, chrono::Utc::now().timestamp_millis() - 700),
+        ))
+        .await?;
+        ensure!(
+            r.receive().await? == json!({"order":"2","patch":{"stop_loss_price":"4000.500"}}),
+            "wrong patch"
+        );
+        r.settle(
+            &key,
+            "312",
+            json!({"position":"1","order":"2","stop":"4000.500"}),
+            &job.j,
+        )
+        .await
+    }
+    .await;
+    runtime::cleanup(&job.d, id).await?;
+    result
+}
+
+fn stop(v: &Value) -> Result<i64> {
+    let n = v.as_str().context("missing stop")?.parse::<f64>()? * 1000.;
+    ensure!(
+        n.is_finite() && (1.0..10_000_000.0).contains(&n) && (n - n.round()).abs() < 0.00001,
+        "stop_precision"
+    );
+    Ok(n.round() as i64)
+}
+fn price(n: i64) -> String {
+    format!("{}.{:03}", n / 1000, n % 1000)
+}
+fn matches_position(p: &Value, pid: &str) -> bool {
+    digits(pid)
+        && p["position_id"] == pid
+        && p["instrument"] == "XAUUSD"
+        && p["direction"] == "buy"
+        && p["volume"].as_str().and_then(|s| s.parse::<f64>().ok()) == Some(0.01)
+}
+fn protection(snapshot: &Value, pid: &str, expected: i64) -> Result<String> {
+    let pos = snapshot["positions"].as_array().context("positions")?;
+    let orders = snapshot["orders"].as_array().context("orders")?;
+    ensure!(
+        pos.len() == 1 && matches_position(&pos[0], pid) && orders.len() == 1,
+        "snapshot_changed"
+    );
+    let o = &orders[0];
+    let id = o["order_id"].as_str().context("order")?;
+    ensure!(
+        digits(id)
+            && o["position_id"] == pid
+            && o["order_type"] == "sltp"
+            && stop(&o["stop_loss_price"])? == expected,
+        "protection_mismatch"
+    );
+    Ok(id.into())
+}
+#[derive(sqlx::FromRow)]
+struct Run {
+    id: Uuid,
+    issue: Uuid,
+    account: String,
+    started: i64,
+    phase: String,
+    position: Option<String>,
+    open_ack: Option<String>,
+    close_sent: bool,
+    close_ack: Option<String>,
+}
+impl Run {
+    fn key(&self, step: &str) -> String {
+        // A short unguessable comment also identifies the filled opening order.
+        format!("{}{}", step, &self.id.simple().to_string()[..24])
+    }
+}
+async fn record(pool: &SqlitePool, id: Uuid) -> Result<Run> {
+    Ok(sqlx::query_as("SELECT * FROM demo_runs WHERE id=?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?)
+}
+async fn transition(pool: &SqlitePool, id: Uuid, from: &str, to: &str) -> Result<()> {
+    let result=sqlx::query("UPDATE demo_runs SET phase=?1,close_sent=CASE WHEN ?1='closing' THEN 1 ELSE close_sent END WHERE id=?2 AND phase=?3 AND ((revoked=0 AND ?1<>'closing') OR (?1='closing' AND close_sent=0))")
+        .bind(to).bind(id).bind(from).execute(pool).await?;
+    ensure!(result.rows_affected() == 1, "already_claimed_or_revoked");
+    Ok(())
+}
+async fn ack(pool: &SqlitePool, id: Uuid, kind: &str, op: &str) -> Result<()> {
+    let sql = match kind {
+        "open_position" => {
+            "UPDATE demo_runs SET open_ack=? WHERE id=? AND phase='opening' AND open_ack IS NULL"
+        }
+        "modify_order" => {
+            "UPDATE demo_runs SET patch_ack=? WHERE id=? AND phase='patching' AND patch_ack IS NULL"
+        }
+        "close_position" => {
+            "UPDATE demo_runs SET close_ack=? WHERE id=? AND phase='closing' AND close_ack IS NULL"
+        }
+        _ => anyhow::bail!("invalid_effect"),
+    };
+    ensure!(
+        sqlx::query(sql)
+            .bind(op)
+            .bind(id)
+            .execute(pool)
+            .await?
+            .rows_affected()
+            == 1,
+        "ack_changed"
+    );
+    Ok(())
+}
+fn instant(v: &Value) -> Result<i64> {
+    Ok(
+        chrono::DateTime::parse_from_rfc3339(v.as_str().context("missing_timestamp")?)?
+            .timestamp_micros(),
+    )
+}
+fn matched_fill(op: &Value, orders: &Value, deals: &Value) -> Result<String> {
+    let begin = instant(&op["created_at"])?;
+    let end = instant(&op["updated_at"])?;
+    ensure!((0..=5_000_000).contains(&(end - begin)), "invalid_window");
+    let one = |v: &Value| -> Result<Value> {
+        let rows = v["items"].as_array().context("history")?;
+        ensure!(rows.len() == 1 && v["has_more"] != true, "ambiguous_fill");
+        Ok(rows[0].clone())
+    };
+    let o = &one(orders)?["order"];
+    let d = &one(deals)?["deal"];
+    ensure!(
+        o["comment"].is_null() || o["comment"] == "" || o["comment"] == op["client_request_id"],
+        "foreign_comment"
+    );
+    let pid = o["position_id"].as_str().context("position")?;
+    ensure!(
+        digits(pid)
+            && o["state"] == "filled"
+            && o["order_type"] == "market"
+            && d["type"] == "open"
+            && o["order_id"].as_str().is_some_and(digits)
+            && d["order_id"] == o["order_id"]
+            && d["position_id"] == pid,
+        "fill_link"
+    );
+    for row in [o, d] {
+        ensure!(
+            row["direction"] == "buy"
+                && row["instrument"] == "XAUUSD"
+                && row["volume"] == "0.01"
+                && (begin..=end).contains(&instant(&row["create_time"])?),
+            "fill_shape"
+        );
+    }
+    Ok(pid.into())
+}
+async fn resolve_position(api: &mut Api, run: &Run) -> Result<String> {
+    let key = run.key("o");
+    let op = api
+        .confirmed(
+            run.open_ack.as_deref().context("missing_ack")?,
+            &key,
+            "open_position",
+        )
+        .await?;
+    let orders = api.history(run.started, "orders").await?;
+    let pid = matched_fill(&op, &orders, &api.history(run.started, "deals").await?)?;
+    ensure!(
+        run.position.as_ref().is_none_or(|s| s == &pid),
+        "wrong_position"
+    );
+    Ok(pid)
+}
+// Protective close is the only permitted write after interruption or revocation.
+// An uncertain close is reconciled by reads only, never submitted twice.
+async fn cleanup(pool: &SqlitePool, run: &Run, api: &mut Api) -> Result<bool> {
+    if run.phase == "preflight" {
+        return Ok(false);
+    }
+    ensure!(api.identity() == run.account, "account_changed");
+    api.verify().await?;
+    let pid = if let Some(id) = &run.position {
+        ensure!(digits(id), "bad_position");
+        id.clone()
+    } else {
+        resolve_position(api, run).await?
+    };
+    let key = run.key("c");
+    let mut op = run.close_ack.clone();
+    let snap = api.snapshot().await?;
+    let positions = snap["positions"].as_array().context("positions")?;
+    let rows: Vec<_> = positions
+        .iter()
+        .filter(|p| p["position_id"] == pid)
+        .collect();
+    if !rows.is_empty() && !run.close_sent && op.is_none() {
+        ensure!(
+            rows.len() == 1 && matches_position(rows[0], &pid),
+            "position_changed"
+        );
+        transition(pool, run.id, &run.phase, "closing").await?;
+        let oid = api.submit(Effect::Close(&pid), &key).await?;
+        ack(pool, run.id, "close_position", &oid).await?;
+        op = Some(oid);
+    }
+    let confirmed = if let Some(op) = op {
+        api.confirmed(&op, &key, "close_position").await?;
+        true
+    } else {
+        false
+    };
+    let after = api.snapshot().await?;
+    ensure!(
+        after["positions"]
+            .as_array()
+            .context("positions")?
+            .iter()
+            .chain(after["orders"].as_array().context("orders")?)
+            .all(|p| p["position_id"] != pid),
+        "cleanup_pending"
+    );
+    Ok(confirmed && flat(&after))
+}
+
+async fn exercise(pool: &SqlitePool, run: &Run, job: &Prepared, api: &mut Api) -> Result<()> {
+    let Prepared { j, s, .. } = job;
+    let id = run.id;
+    let b = &j.binding;
+    guard(pool, b, j).await?;
+    api.connect().await.context("demo_account")?;
+    api.conditions().await.context("conditions")?;
+    ensure!(flat(&api.snapshot().await?), "account_busy");
+    let mut runner = Runner::start(job, id).await.context("disposable_runtime")?;
+    let mut ticks = api.ticks().await?;
+    ensure!(flat(&api.snapshot().await?), "account_busy");
+    guard(pool, b, j).await?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT revoked=0 AND phase='preflight' FROM demo_runs WHERE id=?"
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?,
+        "revoked"
+    );
+    runner.arm().await?;
+    tokio::time::timeout(Duration::from_secs(10), ticks.changed()).await??;
+    api.verify().await?;
+    ensure!(
+        flat(&api.snapshot().await?) && offline::snapshot(pool, s).await?.0 == j.target.revision,
+        "preflight_changed"
+    );
+    guard(pool, b, j).await?;
+    api.ready().await;
+    let (bid, ask, _) = fresh(&mut ticks).await?;
+    let initial = (ask * 1000.).ceil() as i64 - 5000;
+    ensure!(initial > 0 && (initial as f64) < bid * 1000., "bad_stop");
+    let open = run.key("o");
+    transition(pool, id, "preflight", "opening").await?;
+    let op = api
+        .submit(Effect::Open(&price(initial)), &open)
+        .await
+        .context("open_unknown")?;
+    ack(pool, id, "open_position", &op).await?;
+
+    let current = record(pool, id).await?;
+    patch_owned(pool, &current, job, api, &mut runner, &mut ticks, initial).await
+}
+async fn patch_owned(
+    pool: &SqlitePool,
+    run: &Run,
+    job: &Prepared,
+    api: &mut Api,
+    runner: &mut Runner,
+    ticks: &mut Ticks,
+    initial: i64,
+) -> Result<()> {
+    let id = run.id;
+    let j = &job.j;
+    let b = &j.binding;
+    let pid = resolve_position(api, run).await?;
+    ensure!(sqlx::query("UPDATE demo_runs SET position=?, phase='owned' WHERE id=? AND phase='opening' AND revoked=0")
+      .bind(&pid).bind(id).execute(pool).await?.rows_affected()==1,"revoked");
+    let oid = protection(&api.snapshot().await?, &pid, initial)?;
+    let tighter = initial + 500;
+    let target = price(tighter);
+    let patch = run.key("p");
+    let tick = fresh(ticks).await?;
+    ensure!(tick.0 * 1000. > tighter as f64, "market_changed");
+    runner
+        .send(intent(&pid, &oid, &patch, &price(initial), &target, tick))
+        .await?;
+    ensure!(
+        runner.receive().await? == json!({"patch":{"stop_loss_price":target},"order":oid}),
+        "intent_changed"
+    );
+    api.verify().await?;
+    ensure!(
+        protection(&api.snapshot().await?, &pid, initial)? == oid,
+        "order_changed"
+    );
+    guard(pool, b, j).await?;
+    api.ready().await;
+    ensure!(
+        fresh(ticks).await?.0 * 1000. > tighter as f64,
+        "market_changed"
+    );
+    transition(pool, id, "owned", "patching").await?;
+    let op = api
+        .submit(Effect::Patch(&oid, &target), &patch)
+        .await
+        .context("patch_unknown")?;
+    ack(pool, id, "modify_order", &op).await?;
+    api.confirmed(&op, &patch, "modify_order")
+        .await
+        .context("patch_status")?;
+    ensure!(
+        protection(&api.snapshot().await?, &pid, tighter)? == oid,
+        "patch_snapshot"
+    );
+    runner
+        .settle(
+            &patch,
+            &op,
+            json!({"position":pid,"order":oid,"stop":target}),
+            j,
+        )
+        .await?;
+    guard(pool, b, j).await?;
+    transition(pool, id, "patching", "settled").await
+}
+
+fn root(path: &str) -> Result<std::path::PathBuf> {
+    let dir = Path::new(path);
+    ensure!(
+        dir.is_absolute() && dir.canonicalize()? == dir,
+        "Untrusted checkout"
+    );
+    Ok(dir.to_owned())
+}
+pub(in crate::services::remediation) struct Task {
+    job: Prepared,
+    api: Api,
+    id: Uuid,
+    receipt: Uuid,
+    parent: Uuid,
+    turn: Uuid,
+}
+pub(in crate::services::remediation) async fn prepare_task(
+    pool: &SqlitePool,
+    project: Uuid,
+    parent: Uuid,
+    turn: Uuid,
+) -> Result<Task> {
+    let job = child_job(pool, project, parent, turn).await?;
+    let b = &job.j.binding;
+    let receipt:Uuid=sqlx::query_scalar("SELECT id FROM current_plan_targets WHERE project=? AND issue=? AND parent=? AND revision=? AND migration=? AND digest=? AND state='verified' AND image=? AND postgres_image=? AND crew=?")
+       .bind(project).bind(b.issue).bind(parent).bind(&job.j.target.revision).bind(&job.j.target.migration).bind(&job.j.hash).bind(&job.j.target.image).bind(&job.j.target.postgres).bind(b.crew)
+       .fetch_optional(pool).await?.context("Need matching verified local target")?;
+    let path: String = sqlx::query_scalar("SELECT path FROM repos WHERE id=?")
+        .bind(b.repo)
+        .fetch_one(pool)
+        .await?;
+    let api = Api::load(&root(&path)?)?;
+    Ok(Task {
+        job,
+        api,
+        id: Uuid::new_v4(),
+        receipt,
+        parent,
+        turn,
+    })
+}
+impl Task {
+    pub(in crate::services::remediation) async fn reserve(
+        &self,
+        c: &mut SqliteConnection,
+    ) -> Result<()> {
+        let j = &self.job.j;
+        let b = &j.binding;
+        ensure!(
+            Policy::read()?.remediation.enabled
+                && self.job.consent.expires >= chrono::Utc::now().timestamp()
+                && binding(c, b.crew).await? == *b
+                && child_session(c, b.project, self.parent).await? == b.crew,
+            "Stale demo assignment"
+        );
+        let n=sqlx::query("INSERT INTO demo_runs(id,issue,project,target,turn,account,revision)
+          SELECT ?,parent,project,id,?,?,revision FROM current_plan_targets WHERE id=? AND parent=? AND state='verified'
+          AND NOT EXISTS(SELECT 1 FROM plan_runs p WHERE p.parent=? AND p.state='running')")
+          .bind(self.id).bind(self.turn).bind(self.api.identity()).bind(self.receipt).bind(self.parent).bind(self.parent).execute(&mut *c).await?;
+        ensure!(n.rows_affected() == 1, "Target changed");
+        ensure!(sqlx::query_scalar::<_,bool>("SELECT NOT EXISTS(SELECT 1 FROM remediation_findings WHERE issue=? AND kind!='PASS') OR EXISTS(SELECT 1 FROM demo_reviews WHERE id=?)")
+            .bind(self.parent).bind(self.id).fetch_one(&mut *c).await?,"Unrelated or unresolved finding");
+        sqlx::query("INSERT INTO isolated_cleanup(id) VALUES(?)")
+            .bind(self.id)
+            .execute(c)
+            .await?;
+        Ok(())
+    }
+    pub(in crate::services::remediation) async fn launch(self, pool: SqlitePool) -> Result<Value> {
+        // A disconnected MCP client must not cancel protective cleanup.
+        tokio::spawn(self.execute(pool)).await?
+    }
+
+    async fn execute(mut self, pool: SqlitePool) -> Result<Value> {
+        let id = self.id;
+        let run = record(&pool, id).await?;
+        changed_card(run.issue);
+        let result = tokio::time::timeout(
+            Duration::from_secs(145),
+            exercise(&pool, &run, &self.job, &mut self.api),
+        )
+        .await
+        .context("deadline")
+        .and_then(|r| r);
+        let run = record(&pool, id).await?;
+        let closed = cleanup(&pool, &run, &mut self.api).await;
+        let removed = runtime::cleanup(&self.job.d, id).await.is_ok();
+        if removed {
+            runtime::forget(&pool, id).await?;
+        }
+        let (phase, failure) = if !removed {
+            ("uncertain", Some("docker_cleanup"))
+        } else if closed.is_err() {
+            ("uncertain", Some("broker_reconciliation"))
+        } else if result.is_err() {
+            ("failed", Some(run.phase.as_str()))
+        } else if !matches!(closed, Ok(true)) {
+            ("failed", Some("close_unverified"))
+        } else if guard(&pool, &self.job.j.binding, &self.job.j)
+            .await
+            .is_err()
+        {
+            ("failed", Some("scope_changed"))
+        } else {
+            ("verified", None)
+        };
+        sqlx::query("UPDATE demo_runs SET phase=CASE WHEN revoked AND ?1='verified' THEN 'failed' ELSE ?1 END,
+            failure=CASE WHEN revoked AND ?1='verified' THEN 'revoked' ELSE ?2 END,
+            lease=unixepoch()+30 WHERE id=?3 AND retries=0")
+            .bind(phase).bind(failure).bind(id).execute(&pool).await?;
+        changed_card(run.issue);
+        facts(&pool, run.issue).await
+    }
+}
+
+pub async fn facts(pool: &SqlitePool, issue: Uuid) -> Result<Value> {
+    let row:Option<(Uuid,String,Option<String>,bool)>=sqlx::query_as(
+        "SELECT r.id,r.phase,r.failure,EXISTS(SELECT 1 FROM verified_demo_receipts v WHERE v.id=r.id)
+        FROM demo_runs r JOIN issues i ON i.id=r.issue AND i.project_id=r.project WHERE r.issue=? ORDER BY r.rowid DESC LIMIT 1")
+        .bind(issue).fetch_optional(pool).await?;
+    Ok(row.map(|(id,phase,failure,current)|json!({"run":id,"phase":phase,"failure":failure,"current":current,"broker_verified":phase=="verified"&&current,"grants_authority":false})).unwrap_or(Value::Null))
+}
+
+// A restart can only reconcile or close an owned position. Never reopen or re-PATCH.
+async fn recover_one(pool: &SqlitePool, id: Uuid) -> Result<bool> {
+    let mut closed = false;
+    let run = record(pool, id).await?;
+    if run.phase != "preflight" {
+        let path:String=sqlx::query_scalar("SELECT r.path FROM demo_runs d JOIN plan_runs t ON t.id=d.target JOIN sessions s ON s.id=t.crew JOIN workspace_repos w ON w.workspace_id=s.workspace_id JOIN repos r ON r.id=w.repo_id WHERE d.id=?").bind(id).fetch_one(pool).await?;
+        let mut api = Api::load(&root(&path)?)?;
+        ensure!(api.identity() == run.account, "account_changed");
+        api.connect().await?;
+        closed = cleanup(pool, &run, &mut api).await?;
+    }
+    let d = offline::Docker(tempfile::tempdir()?);
+    runtime::cleanup(&d, id).await?;
+    runtime::forget(pool, id).await?;
+    Ok(closed && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM demo_settlements s JOIN demo_runs r ON r.id=s.run JOIN current_plan_targets t ON t.id=r.target AND t.parent=r.issue AND t.revision=r.revision WHERE s.run=? AND r.revoked=0 AND t.state='verified')").bind(id).fetch_one(pool).await?)
+}
+pub async fn recover(pool: SqlitePool) {
+    loop {
+        let next:Result<Option<(Uuid,Uuid)>,_>=sqlx::query_as("UPDATE demo_runs SET lease=unixepoch()+240,retries=retries+1 WHERE id=(SELECT id FROM demo_runs WHERE phase NOT IN ('verified','failed') AND retries<3 AND lease<unixepoch() ORDER BY lease LIMIT 1) RETURNING id,issue").fetch_optional(&pool).await;
+        if let Ok(Some((id, issue))) = next {
+            let phase = match recover_one(&pool, id).await {
+                Ok(true) => "verified",
+                Ok(false) => "failed",
+                Err(_) => "uncertain",
+            };
+            let _=sqlx::query("UPDATE demo_runs SET phase=CASE WHEN revoked=1 AND ?1='verified' THEN 'failed' ELSE ?1 END,failure=CASE WHEN ?1='verified' AND revoked=0 THEN NULL ELSE 'interrupted' END,lease=unixepoch()+60 WHERE id=?2").bind(phase).bind(id).execute(&pool).await;
+            changed_card(issue);
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quote_requires_fresh_ordered_prices() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let now = chrono::Utc::now().timestamp_millis();
+        for tick in [
+            (4000., 4000.1, now - 2000),
+            (4000., 4000.1, now + 2000),
+            (4000., 3999., now),
+            (4000., 4002., now),
+        ] {
+            tx.send_replace(Some(tick));
+            assert!(quote(&rx).is_err());
+        }
+        tx.send_replace(Some((4000., 4000.1, now)));
+        assert!(quote(&rx).is_ok());
+    }
+    #[test]
+    fn no_foreign_position_or_ambiguous_order() {
+        let t = "2026-12-15T10:00:01.002Z";
+        let op = json!({"created_at":t,"updated_at":t,"client_request_id":"test"});
+        let mut row = json!({"direction":"buy","instrument":"XAUUSD","volume":"0.01","create_time":t,"position_id":"17","order_id":"23","state":"filled","order_type":"market","type":"open"});
+        let orders = json!({"items":[{"order":row}]});
+        let deals = |r: &Value| json!({"items":[{"deal":r}]});
+        assert_eq!(matched_fill(&op, &orders, &deals(&row)).unwrap(), "17");
+        assert!(
+            matched_fill(
+                &op,
+                &json!({"items":[orders["items"][0],orders["items"][0]]}),
+                &deals(&row)
+            )
+            .is_err()
+        );
+        for (key, bad) in [
+            ("position_id", "18"),
+            ("create_time", "2026-12-15T10:00:01.003Z"),
+            ("order_id", "24"),
+            ("volume", "0.02"),
+        ] {
+            let mut other = row.clone();
+            other[key] = json!(bad);
+            assert!(matched_fill(&op, &orders, &deals(&other)).is_err());
+        }
+        row["comment"] = json!("foreign");
+        assert!(matched_fill(&op, &json!({"items":[{"order":row}]}), &deals(&row)).is_err());
+        let v = json!({"positions":[{"position_id":"17","instrument":"XAUUSD","direction":"buy","volume":"0.01"}],"orders":[{"order_id":"23","position_id":"17","order_type":"sltp","stop_loss_price":"4001.234"}]});
+        assert_eq!(protection(&v, "17", 4001234).unwrap(), "23");
+        assert!(!flat(&v));
+        assert!(!flat(&json!({})));
+        assert!(protection(&v, "21", 4001234).is_err());
+        assert!(protection(&v, "17", 4001235).is_err());
+        for (field, value) in [
+            ("volume", "0.1"),
+            ("direction", "sell"),
+            ("instrument", "EURUSD"),
+        ] {
+            let mut changed = v.clone();
+            changed["positions"][0][field] = json!(value);
+            assert!(protection(&changed, "17", 4001234).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn crash_or_revocation_can_never_replay_a_write() -> Result<()> {
+        let (p, id) = crate::services::remediation::tests::fixture().await;
+        let insert = "INSERT INTO demo_runs(id,issue,project,target,turn,account,revision) VALUES(?1,?1,?1,?1,?1,'demo','test')";
+        sqlx::query(insert).bind(id).execute(&p).await?;
+        assert!(
+            sqlx::query(insert)
+                .bind(Uuid::new_v4())
+                .execute(&p)
+                .await
+                .is_err()
+        );
+        let (a, b) = tokio::join!(
+            transition(&p, id, "preflight", "opening"),
+            transition(&p, id, "preflight", "opening")
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        ack(&p, id, "open_position", "1").await?;
+        assert!(ack(&p, id, "open_position", "2").await.is_err());
+        sqlx::query("UPDATE demo_runs SET phase='owned',revoked=1")
+            .execute(&p)
+            .await?;
+        assert!(transition(&p, id, "owned", "patching").await.is_err());
+        transition(&p, id, "owned", "closing").await?;
+        sqlx::query("UPDATE demo_runs SET phase='uncertain'")
+            .execute(&p)
+            .await?;
+        assert!(transition(&p, id, "uncertain", "closing").await.is_err());
+        assert!(record(&p, id).await?.close_sent);
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM demo_settlements)")
+                .fetch_one(&p)
+                .await?
+        );
+        sqlx::query("UPDATE demo_runs SET phase='failed'")
+            .execute(&p)
+            .await?;
+        let second = Uuid::new_v4();
+        sqlx::query(insert).bind(second).execute(&p).await?;
+        sqlx::query("UPDATE demo_runs SET phase='patching',position='42',open_ack='3' WHERE id=?")
+            .bind(second)
+            .execute(&p)
+            .await?;
+        ack(&p, second, "modify_order", "4").await?;
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM demo_settlements)")
+                .fetch_one(&p)
+                .await?
+        );
+        transition(&p, second, "patching", "settled").await?;
+        assert_eq!(
+            second,
+            sqlx::query_scalar::<_, Uuid>("SELECT run FROM demo_settlements")
+                .fetch_one(&p)
+                .await?
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "Real linked receipts, read-only broker, rollback on private snapshot"]
+    async fn demo_reservation() -> Result<()> {
+        let (pool, job, _tmp) = board().await?;
+        let parent = job.j.binding.parent.unwrap();
+        let task = prepare_task(&pool, job.j.binding.project, parent, Uuid::new_v4()).await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM demo_runs WHERE phase='verified' AND issue=?)",
+        )
+        .bind(parent)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            assert!(task.reserve(&mut tx).await.is_err());
+            sqlx::query("DELETE FROM demo_runs WHERE issue=?")
+                .bind(parent)
+                .execute(&mut *tx)
+                .await?;
+        }
+        task.reserve(&mut tx).await?;
+        assert!(task.reserve(&mut tx).await.is_err());
+        tx.rollback().await?;
+        Ok(())
+    }
+}

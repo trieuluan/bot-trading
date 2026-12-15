@@ -1,0 +1,401 @@
+//! Scoped Exness Demo proof.
+// The checkout never receives secrets, account identifiers, hosts or a network.
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ed25519_dalek::{Signer, SigningKey};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, Method, header::HeaderMap};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+const ROOT: &str = "https://api.exness.com";
+pub(super) struct Api {
+    client: Client,
+    account: String,
+    secret: SigningKey,
+    key: String,
+    base: String,
+    next: tokio::time::Instant,
+}
+fn host(s: &str) -> Result<String> {
+    let u = url::Url::parse(s)?;
+    ensure!(
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h.ends_with(".exness.com") || h.ends_with(".exness-api.com"))
+            && s.trim_end_matches('/') == format!("https://{}", u.host_str().unwrap_or_default()),
+        "Invalid Demo host"
+    );
+    Ok(s.trim_end_matches('/').to_owned())
+}
+impl Api {
+    pub(super) fn load(root: &Path) -> Result<Self> {
+        let file = root.join(".env");
+        ensure!(
+            file.symlink_metadata()?.is_file() && file.metadata()?.len() < 65536,
+            "Invalid demo configuration"
+        );
+        let raw = std::fs::read_to_string(file)?;
+        let get = |name: &str| -> Result<String> {
+            let mut it = raw
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .filter(|(n, _)| *n == name);
+            let (_, s) = it.next().context("Missing Demo configuration")?;
+            ensure!(
+                it.next().is_none() && !s.is_empty() && s == s.trim(),
+                "Ambiguous Demo configuration"
+            );
+            Ok(s.into())
+        };
+        ensure!(
+            get("EXNESS_ENVIRONMENT")? == "demo"
+                && get("EXNESS_API_BASE_URL")? == ROOT
+                && !raw.lines().any(|l| l.starts_with("EXNESS_LIVE_")
+                    || l.starts_with("EXNESS_DEMO_ACCOUNT_ID=")
+                    || l.starts_with("EXNESS_DEMO_ORDERS_ENABLED=false")),
+            "Only dedicated Demo configuration supported"
+        );
+        let account = get("EXNESS_ACCOUNT_ID")?;
+        ensure!(digits(&account), "Invalid Demo account");
+        let seed = get("EXNESS_PRIVATE_KEY")?;
+        ensure!(
+            matches!(seed.len(), 64 | 128) && seed.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Demo credentials"
+        );
+        let mut bytes = [0; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&seed[i * 2..i * 2 + 2], 16)?;
+        }
+        let client = Client::builder()
+            .user_agent("HiveKanban-Demo/1.0")
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        Ok(Self {
+            client,
+            account,
+            secret: SigningKey::from_bytes(&bytes),
+            key: get("EXNESS_API_KEY")?,
+            base: ROOT.into(),
+            next: tokio::time::Instant::now(),
+        })
+    }
+    pub(super) fn identity(&self) -> String {
+        digest(format!("demo:{}", self.account))
+    }
+    fn headers(&self, method: &str, path: &str, key: &str, body: &[u8]) -> Result<HeaderMap> {
+        let now = chrono::Utc::now().timestamp_millis().to_string();
+        let data = serde_json::to_vec(
+            &json!({"api_key":self.key,"idempotency_key":key,"timestamp":now.parse::<i64>()?,"sign_version":1,"method":method,"path":path,"body_hash":B64.encode(Sha256::digest(body))}),
+        )?;
+        let mut h = HeaderMap::new();
+        for (n, v) in [
+            ("exn-api-key", self.key.clone()),
+            ("exn-idempotency-key", key.into()),
+            ("exn-timestamp", now),
+            ("exn-sign-version", "1".into()),
+            ("exn-data", B64.encode(&data)),
+            ("exn-sign", B64.encode(self.secret.sign(&data).to_bytes())),
+        ] {
+            let mut header = reqwest::header::HeaderValue::from_str(&v)?;
+            header.set_sensitive(true);
+            h.insert(n, header);
+        }
+        Ok(h)
+    }
+    async fn call(
+        &mut self,
+        method: Method,
+        path: &str,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<Value> {
+        tokio::time::sleep_until(self.next).await;
+        let code = if method == Method::GET { 200 } else { 202 };
+        let h = self.headers(method.as_str(), path, key, &body)?;
+        let res = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .headers(h)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("transport"))?;
+        self.next = tokio::time::Instant::now() + Duration::from_millis(1050);
+        if res.status().as_u16() != code {
+            let status = res.status();
+            let v = res.json::<Value>().await.unwrap_or_default();
+            let reason = v["code"]
+                .as_str()
+                .filter(|s| s.len() < 48 && s.bytes().all(|b| b.is_ascii_uppercase() || b == 95))
+                .unwrap_or("unknown");
+            anyhow::bail!("HTTP {status} {reason}");
+        }
+        res.json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid_response"))
+    }
+    async fn get(&mut self, path: String) -> Result<Value> {
+        self.call(Method::GET, &path, "", vec![]).await
+    }
+    pub(super) async fn connect(&mut self) -> Result<()> {
+        let v = self
+            .get(format!(
+                "/v1/trading/access-point?account_id={}",
+                self.account
+            ))
+            .await?;
+        self.base = host(v["access_point"].as_str().context("discovery")?)?;
+        self.verify().await
+    }
+    pub(super) async fn verify(&mut self) -> Result<()> {
+        let v = self
+            .get(format!(
+                "/v1/configuration/accounts/{}/account",
+                self.account
+            ))
+            .await?;
+        ensure!(
+            v["is_demo"] == true
+                && v["account_id"] == self.account
+                && v["settings"]["currency"] == "USD",
+            "demo_mismatch"
+        );
+        Ok(())
+    }
+    pub(super) async fn conditions(&mut self) -> Result<()> {
+        let v = self
+            .get(format!(
+                "/v1/configuration/accounts/{}/limits",
+                self.account
+            ))
+            .await?;
+        let rest = &v["limits"]["rest"];
+        let rate = |r: &Value| {
+            r["limit"]
+                .as_u64()
+                .is_some_and(|n| n > 0 && r["window_seconds"].as_u64().is_some_and(|s| s <= n))
+        };
+        ensure!(rate(&rest["global_account_rate"]), "rate_limit");
+        for op in [
+            "openPosition",
+            "modifyOrder",
+            "closePosition",
+            "getOperationStatus",
+            "getTradingStateSnapshot",
+            "getOrdersHistory",
+            "getAccountDetails",
+        ] {
+            ensure!(
+                rest["methods"]
+                    .as_array()
+                    .context("limits")?
+                    .iter()
+                    .any(|m| m["api_operation_id"] == op && rate(&m["rate_limit"])),
+                "missing method or rate: {op}"
+            );
+        }
+        let c = self
+            .get(format!(
+                "/v1/configuration/accounts/{}/instruments/XAUUSD/conditions",
+                self.account
+            ))
+            .await?;
+        ensure!(
+            c["instrument"] == "XAUUSD"
+                && c["trade_mode"] == "enabled"
+                && c["exec_mode"] == "market"
+                && c["point_digits"] == 3
+                && c["volume_min"] == "0.01"
+                && c["volume_step"] == "0.01"
+                && c["contract_size"] == "100"
+                && c["quote_currency"] == "USD",
+            "instrument"
+        );
+        Ok(())
+    }
+    pub(super) async fn snapshot(&mut self) -> Result<Value> {
+        let v = self
+            .get(format!("/v1/trading/accounts/{}/snapshot", self.account))
+            .await?;
+        ensure!(
+            v["positions"].is_array() && v["orders"].is_array() && v["account_state"].is_object(),
+            "snapshot"
+        );
+        Ok(v)
+    }
+    pub(super) async fn history(&mut self, start: i64, kind: &str) -> Result<Value> {
+        let stamp = |t| chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339();
+        let q = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("from", &stamp(start - 60))
+            .append_pair("to", &stamp(chrono::Utc::now().timestamp()))
+            .append_pair("limit", "200")
+            .finish();
+        let v = self
+            .get(format!("/v1/history/accounts/{}/{kind}?{q}", self.account))
+            .await?;
+        ensure!(v["has_more"] != true, "ambiguous_history");
+        Ok(v)
+    }
+    pub(super) async fn ready(&self) {
+        tokio::time::sleep_until(self.next).await;
+    }
+    pub(super) async fn submit(&mut self, e: Effect<'_>, key: &str) -> Result<String> {
+        let (method, suffix, body) = match e {
+            Effect::Open(stop) => (
+                Method::POST,
+                "positions".into(),
+                serde_json::to_vec(
+                    &json!({"instrument":"XAUUSD","side":"buy","volume":"0.01","stop_loss_price":stop,"comment":key}),
+                )?,
+            ),
+            Effect::Patch(id, stop) => {
+                ensure!(digits(id), "order");
+                (
+                    Method::PATCH,
+                    format!("orders/{id}"),
+                    serde_json::to_vec(&json!({"stop_loss_price":stop}))?,
+                )
+            }
+            Effect::Close(id) => {
+                ensure!(digits(id), "position");
+                (Method::DELETE, format!("positions/{id}"), vec![])
+            }
+        };
+        let v = self
+            .call(
+                method,
+                &format!("/v1/trading/accounts/{}/{suffix}", self.account),
+                key,
+                body,
+            )
+            .await?;
+        let id = v["operation_id"].as_str().context("ack")?;
+        ensure!(
+            digits(id)
+                && v["status"] == "accepted"
+                && v.get("client_request_id").is_none_or(|s| s == key),
+            "ack_mismatch"
+        );
+        Ok(id.into())
+    }
+    pub(super) async fn confirmed(&mut self, id: &str, key: &str, kind: &str) -> Result<Value> {
+        ensure!(digits(id), "operation");
+        for _ in 0..5 {
+            let v = self
+                .get(format!(
+                    "/v1/trading/accounts/{}/operations/{id}",
+                    self.account
+                ))
+                .await?;
+            ensure!(correlated(&v, id, key, kind), "operation_mismatch");
+            if v["status"] == "confirmed" {
+                return Ok(v);
+            }
+            ensure!(v["status"] == "pending", "operation_rejected");
+        }
+        anyhow::bail!("pending")
+    }
+    pub(super) async fn ticks(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Option<(f64, f64, i64)>>> {
+        let path = format!("/v1/server-events/accounts/{}/ws/ticks", self.account);
+        let mut req =
+            format!("{}{path}", self.base.replace("https://", "wss://")).into_client_request()?;
+        req.headers_mut()
+            .extend(self.headers("GET", &path, "", &[])?);
+        req.headers_mut()
+            .insert("user-agent", "HiveKanban-Demo/1.0".parse()?);
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", "exness-ws-protocol".parse()?);
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(9), connect_async(req))
+            .await?
+            .map_err(|_| anyhow::anyhow!("ws"))?;
+        ws.send(Message::Text(
+            r#"{"id":"probe","subscribe":{"event":"ticks","instruments":["XAUUSD"]}}"#.into(),
+        ))
+        .await?;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {_=tx.closed()=>break,m=ws.next()=>m};
+                let Some(Ok(m)) = msg else { break };
+                let Ok(v) = serde_json::from_slice::<Value>(&m.into_data()) else {
+                    continue;
+                };
+                if v["instrument"] != "XAUUSD" {
+                    continue;
+                }
+                let price = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
+                if let (Some(b), Some(a), Ok(t)) = (
+                    price(&v["bid"]),
+                    price(&v["ask"]),
+                    chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str().unwrap_or("")),
+                ) {
+                    tx.send_replace(Some((b, a, t.timestamp_millis())));
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+fn correlated(v: &Value, id: &str, key: &str, kind: &str) -> bool {
+    v["operation_id"] == id
+        && v["request_type"] == kind
+        && v.get("operation_type").is_none_or(|s| s == kind)
+        && v["client_request_id"] == key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn requires_broker_request_type_and_exact_key() {
+        let status = json!({"operation_id":"1","client_request_id":"p","request_type":"modify_order","status":"confirmed"});
+        let matches = |v: &Value| correlated(v, "1", "p", "modify_order");
+        assert!(matches(&status));
+        for field in [
+            "operation_id",
+            "client_request_id",
+            "request_type",
+            "operation_type",
+        ] {
+            let mut changed = status.clone();
+            changed[field] = json!("different");
+            assert!(!matches(&changed));
+        }
+    }
+    #[test]
+    fn rejects_untrusted_discovery_and_mixed_configuration() {
+        for s in [
+            "https://notexness.com",
+            "https://api.exness.com.evil.test",
+            "https://user@api.exness.com",
+            "http://api.exness.com",
+            "https://api.exness.com/path",
+        ] {
+            assert!(host(s).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for extra in [
+            "EXNESS_ENVIRONMENT=live",
+            "EXNESS_LIVE_ACCOUNT_ID=7",
+            "EXNESS_ACCOUNT_ID=2",
+            "EXNESS_DEMO_ORDERS_ENABLED=false",
+        ] {
+            let raw = format!(
+                "EXNESS_ENVIRONMENT=demo\nEXNESS_ACCOUNT_ID=1\nEXNESS_API_BASE_URL={ROOT}\nEXNESS_API_KEY=test\nEXNESS_PRIVATE_KEY={}\n{extra}",
+                "0".repeat(64)
+            );
+            std::fs::write(dir.path().join(".env"), raw).unwrap();
+            assert!(Api::load(dir.path()).is_err());
+        }
+    }
+}

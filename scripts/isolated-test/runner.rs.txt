@@ -1,0 +1,76 @@
+use super::*;
+use tokio::io::{AsyncBufReadExt, BufReader};
+pub(super) struct Runner {
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: BufReader<tokio::io::Take<tokio::process::ChildStdout>>,
+}
+impl Runner {
+    pub(super) async fn start(job: &Prepared, id: Uuid) -> Result<Self> {
+        let Prepared { d, j, .. } = job;
+        let pg = runtime::create(d, id, &j.target, None, &j.hash, false).await?;
+        d.call(&["start", &pg], 12).await?;
+        let cid = runtime::create(d, id, &j.target, Some(&pg), &j.hash, true).await?;
+        let mut child = d
+            .command(&["start", "-ai", &cid])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().context("input")?;
+        let output = BufReader::new(child.stdout.take().context("output")?.take(2048));
+        input
+            .write_all(format!("{}\n", j.archive.len()).as_bytes())
+            .await?;
+        input.write_all(&j.archive).await?;
+        let mut runner = Self {
+            child,
+            input,
+            output,
+        };
+        ensure!(runner.receive().await? == json!({"ready":true}), "schema");
+        Ok(runner)
+    }
+    pub(super) async fn send(&mut self, v: Value) -> Result<()> {
+        self.input.write_all(format!("{v}\n").as_bytes()).await?;
+        self.input.flush().await?;
+        Ok(())
+    }
+    pub(super) async fn receive(&mut self) -> Result<Value> {
+        let mut s = String::new();
+        self.output.read_line(&mut s).await?;
+        ensure!(!s.is_empty(), "probe_stopped");
+        Ok(serde_json::from_str(&s)?)
+    }
+    pub(super) async fn arm(&mut self) -> Result<()> {
+        self.send(json!({"reconciled":true})).await?;
+        ensure!(
+            self.receive().await? == json!({"armed":true}),
+            "demo_disabled"
+        );
+        Ok(())
+    }
+    pub(super) async fn settle(
+        &mut self,
+        key: &str,
+        op: &str,
+        snapshot: Value,
+        j: &Job,
+    ) -> Result<()> {
+        self.send(json!({"operation_id":op,"status":"accepted","client_request_id":key}))
+            .await?;
+        self.send(json!({"operation_id":op,"status":"confirmed","operation_type":"modify_order","client_request_id":key})).await?;
+        self.send(snapshot).await?;
+        ensure!(
+            self.receive().await? == json!({"settled":true}),
+            "stop_unsettled"
+        );
+        let mut s = String::new();
+        self.output.read_to_string(&mut s).await?;
+        ensure!(
+            s == format!("verified {} {}\n", j.hash, j.target.migration)
+                && self.child.wait().await?.success(),
+            "runner_failed"
+        );
+        Ok(())
+    }
+}

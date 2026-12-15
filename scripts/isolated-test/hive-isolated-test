@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Backend-owned runner for a disposable loopback-only PostgreSQL pair."""
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+LIMIT = 32 * 1024 * 1024
+
+
+def unpack(raw, digest, dest):
+    if len(raw) > LIMIT or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Invalid archive")
+    total = 0
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        for item in archive:
+            path = Path(item.name)
+            total += item.size
+            if (not (item.isdir() or item.isfile()) or total > LIMIT or
+                    path.is_absolute() or not path.parts or ".." in path.parts or
+                    any(p.startswith(".") for p in path.parts)):
+                raise ValueError("Unsafe package member")
+            target = dest / path
+            if item.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as out:
+                    out.write(archive.extractfile(item).read())
+
+
+def main(digest, revision, demo=None):
+    if os.getuid() != 65534 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", revision):
+        raise ValueError("Invalid runner")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        src = Path(tmp) / "src"
+        src.mkdir()
+        size = int(sys.stdin.buffer.readline(12)) if demo else LIMIT + 1
+        if not 0 < size <= LIMIT + 1:
+            raise ValueError("Archive size")
+        unpack(sys.stdin.buffer.read(size), digest, src)
+        import time
+        import importlib.metadata
+        import psycopg
+        for line in (src / "backend/requirements.txt").read_text().splitlines():
+            name, pin = line.split("==")
+            if importlib.metadata.version(name.split("[")[0]) != pin:
+                raise ValueError("Dependency mismatch")
+        if {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
+            raise ValueError("Unexpected network")
+        if revision == "offline":
+            for path in src.rglob("*.py"):
+                compile(path.read_bytes(), str(path), "exec")
+            return
+        url = "postgresql+psycopg://probe@127.0.0.1:5432/postgres"
+        for attempt in range(60):
+            try:
+                conn = psycopg.connect(host="127.0.0.1", user="probe", dbname="postgres", connect_timeout=2)
+                break
+            except psycopg.OperationalError:
+                if attempt == 59:
+                    raise
+                time.sleep(.25)
+        with conn:
+            if conn.execute("select 1 from pg_tables where schemaname='public'").fetchone():
+                raise ValueError("Database not empty")
+        env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=tmp, PYTHONPATH=str(src),
+                   PYTHONDONTWRITEBYTECODE="1", DATABASE_URL=url)
+        check = """
+import sys
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import inspect, text
+from backend.app.db import Base, engine
+rev = sys.argv[1]
+if ScriptDirectory.from_config(Config("alembic.ini")).get_heads() != [rev]:
+    raise ValueError("Unexpected migration head")
+with engine.connect() as db:
+    db.execute(text("SET TRANSACTION READ ONLY"))
+    if db.execute(text("select version_num from public.alembic_version")).scalars().all() != [rev]:
+        raise ValueError("Wrong revision")
+    schema = inspect(db)
+    if not Base.metadata.tables:
+        raise ValueError("Missing models")
+    for table in Base.metadata.tables.values():
+        if schema.get_pk_constraint(table.name)["constrained_columns"] != list(table.primary_key.columns.keys()):
+            raise ValueError("Primary key mismatch")
+        if not set(table.columns.keys()) <= {c["name"] for c in schema.get_columns(table.name)}:
+            raise ValueError("Missing columns")
+"""
+        for cmd in (["-m", "alembic", "upgrade", revision], ["-c", check, revision]):
+            subprocess.run([sys.executable, *cmd], cwd=src, env=env, check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120)
+        if demo:
+            subprocess.run([sys.executable, "-c", demo], cwd=src, env=env,
+                           check=True, timeout=100)
+
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
+    print("verified", *sys.argv[1:3])
