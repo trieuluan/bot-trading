@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, Clock, ShieldAlert, XCircle } from 'lucide-react';
 import type { DemoHealthResponse } from '../../lib/c7-api';
 import { useTimezone } from '../../lib/timezone-context';
+import { entryAuthorizationLabel } from './EffectiveEntryStatus';
 
 interface DemoHealthCardProps {
   demoHealth: DemoHealthResponse | null;
@@ -54,7 +55,7 @@ export function DemoHealthCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="font-display text-sm font-bold text-text-primary">
-            Sức khỏe Exness Demo (#30000149831)
+            Sức khỏe Exness Demo
           </h2>
           {!compact && (
             <p className="mt-0.5 text-[11px] text-text-muted">
@@ -92,13 +93,13 @@ export function DemoHealthCard({
               demoHealth?.entry_authorized ? 'text-bull' : 'text-[var(--warn-text)]'
             }`}
           >
-            {demoHealth?.entry_authorized ? 'Được phép' : 'Bị chặn (fail-closed)'}
+            {entryAuthorizationLabel(demoHealth)}
           </span>
         </div>
 
         {asOfLabel && (
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-text-secondary">Quan sát lúc</span>
+            <span className="text-text-secondary">Quan sát stop management lúc</span>
             <span className="font-mono text-[11px] text-text-muted tabular-nums">{asOfLabel}</span>
           </div>
         )}
@@ -107,8 +108,8 @@ export function DemoHealthCard({
       <div className="mt-auto flex items-start gap-2 rounded-lg border border-warn-border/60 bg-warn-bg/50 px-3 py-2 text-[11px] leading-relaxed text-[var(--warn-text)]">
         <ShieldAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
         <span>
-          {demoHealth?.entry_authorization_reason ??
-            'Nếu stop_management_available = false hoặc không đặt/sửa được SL, chặn mở mới và không dùng dữ liệu Demo để kết luận.'}
+          {demoHealth?.entry_authorization_reason ||
+            'Không có dữ liệu quyền hiệu lực từ API Demo.'}
         </span>
       </div>
     </article>

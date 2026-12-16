@@ -1,6 +1,7 @@
 """Operational status; returns `unavailable` until runner/C3 telemetry exists."""
 
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -476,7 +477,7 @@ def runner_status():
         if not beats:
             return {
                 key: unavailable("R runner", "R telemetry not available")
-                for key in ("heartbeat", "candle_lag", "stale_quote", "missing_candle", "queue", "worker_status")
+                for key in ("heartbeat", "candle_lag", "stale_quote", "missing_candle", "missing_candle_details", "queue", "worker_status")
             }
         max_beat = max(int(b.beat_at) for b in beats)
         lags = [int(b.lag_seconds) for b in beats if b.lag_seconds is not None]
@@ -490,12 +491,28 @@ def runner_status():
             .select_from(RunnerEvaluation)
             .where(RunnerEvaluation.outcome.like("missing_candle%"))
         )
+        missing_rows = session.scalars(
+            select(RunnerEvaluation).where(
+                RunnerEvaluation.outcome.like("missing_candle%"),
+                RunnerEvaluation.candle_close >= now - 86400,
+                RunnerEvaluation.candle_close <= now,
+            ).order_by(RunnerEvaluation.candle_close.desc())
+        ).all()
+        details = []
+        for row in missing_rows:
+            outcome = row.outcome or ""
+            reason = outcome.partition(":")[2].partition(" ")[0] or "unknown"
+            gap_match = re.search(r"gaps=\[([\d, ]*)\]", outcome)
+            gaps = [int(value) for value in re.findall(r"\d+", gap_match.group(1))] if gap_match else []
+            details.append({"symbol": row.symbol, "timeframe": row.timeframe, "reason": reason,
+                            "candle_close": row.candle_close, "missing_candles": gaps})
         online = now - max_beat <= 120
         return {
             "heartbeat": _observed(max_beat, "runner_heartbeats", max_beat, f"{len(beats)} targets"),
             "candle_lag": _observed(max_lag, "runner_heartbeats", max_beat, "max lag seconds"),
             "stale_quote": _observed(stale_quotes, "runner_heartbeats", max_beat, f"{stale_quotes} targets stale"),
             "missing_candle": _observed(int(missing_cnt or 0), "runner_evaluations", max_beat, "outbox missing_candle count"),
+            "missing_candle_details": _observed(details, "runner_evaluations", now, "24h by candle close; detection time unavailable; gap list limited to recorded values"),
             "queue": _observed(int(working_cnt or 0), "runner_evaluations", max_beat, "active leases"),
             "worker_status": _observed("online" if online else "stale", "runner_heartbeats", max_beat, f"age {now - max_beat}s"),
         }
@@ -528,4 +545,5 @@ def demo_health():
         "intent_cancellation_rate": unavailable("runner_evaluations", "Use EvaluationTrace telemetry"),
         "entry_authorized": False,
         "entry_authorization_reason": "Demo health and C6 verification are checked dynamically by the runner worker",
+        "as_of": None,
     }

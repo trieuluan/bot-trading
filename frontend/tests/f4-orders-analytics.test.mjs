@@ -10,6 +10,7 @@ import {
   formatFeeDrag,
   getDemoReplayCandles,
   isLowSampleAccount,
+  sampleWarning,
   isReadOnlyLiveOrder,
   summarizeFilteredOrders,
 } from '../src/lib/f4-data.ts';
@@ -61,6 +62,22 @@ test('isLowSampleAccount flags accounts below threshold 100', () => {
       100,
     ),
     false,
+  );
+});
+
+test('sample warning distinguishes unknown independence from a measured low count', () => {
+  assert.match(
+    sampleWarning({ closed_trades: 332, independent_sample_count: null }, 100),
+    /332 lệnh đóng · Chưa xác minh/,
+  );
+  assert.doesNotMatch(
+    sampleWarning({ closed_trades: 332, independent_sample_count: null }, 100),
+    /< 100/,
+  );
+  assert.match(sampleWarning({ closed_trades: 24, independent_sample_count: null }, 100), /24 lệnh đóng < 100/);
+  assert.match(
+    sampleWarning({ closed_trades: 24, independent_sample_count: 24 }, 100),
+    /24 sự kiện độc lập < 100/,
   );
 });
 

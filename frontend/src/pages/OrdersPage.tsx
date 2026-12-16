@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -46,7 +46,7 @@ const ENV_PILLS: { id: OrdersFilterState['environment']; label: string }[] = [
   { id: 'all', label: 'Tất cả' },
   { id: 'paper', label: 'PAPER' },
   { id: 'demo', label: 'DEMO' },
-  { id: 'shadow', label: 'SHADOW (Đối chứng)' },
+  { id: 'shadow', label: 'SHADOW' },
   { id: 'live', label: 'LIVE' },
 ];
 
@@ -62,7 +62,11 @@ function StatusPill({ status, order }: { status: string | null; order?: UnifiedO
     }
     return (
       <span
-        title={order.reason ? `Tín hiệu thật bị chặn (${order.reason}), đang chạy ngầm đối chứng` : 'Đang chạy ngầm đối chứng chờ SL/TP hoặc 30 nến'}
+        title={
+          order.reason
+            ? `Tín hiệu thật bị chặn (${order.reason}), đang chạy ngầm đối chứng`
+            : 'Đang chạy ngầm đối chứng chờ SL/TP hoặc 30 nến'
+        }
         className="inline-flex items-center gap-1 rounded border border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--env-shadow-fg)] whitespace-nowrap"
       >
         <Eye size={11} aria-hidden="true" />
@@ -143,22 +147,6 @@ export function OrdersPage({
   onOpenOrderOnChart,
 }: OrdersPageProps) {
   const { mode: tzMode, activeTimeZone } = useTimezone();
-  const envTrackRef = useRef<HTMLDivElement>(null);
-  const [envScroll, setEnvScroll] = useState({ left: false, right: false });
-
-  useEffect(() => {
-    const track = envTrackRef.current;
-    if (!track) return;
-    const update = () => setEnvScroll({
-      left: track.scrollLeft > 2,
-      right: track.scrollLeft + track.clientWidth < track.scrollWidth - 2,
-    });
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(track);
-    track.addEventListener('scroll', update, { passive: true });
-    return () => { observer.disconnect(); track.removeEventListener('scroll', update); };
-  }, []);
   const [demoMode, setDemoMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('demo') === '1';
@@ -284,7 +272,8 @@ export function OrdersPage({
             Sổ Lệnh &amp; Lịch Sử Hợp Nhất
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            Toàn bộ lệnh chờ và lịch sử khớp trên MEXC Paper, Exness Demo, Forex Shadow và lịch sử Live chỉ đọc
+            Toàn bộ lệnh chờ và lịch sử khớp trên MEXC Paper, Exness Demo, Forex Shadow và lịch sử
+            Live chỉ đọc
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -319,10 +308,11 @@ export function OrdersPage({
         aria-label="Bộ lọc sổ lệnh"
         className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-3"
       >
-        <div className="relative min-w-0">
-        {envScroll.left && <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-surface-1 to-transparent" />}
-        {envScroll.right && <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-surface-1 to-transparent" />}
-        <div ref={envTrackRef} className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain" role="group" aria-label="Lọc nhanh theo môi trường">
+        <div
+          className="flex min-w-0 flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Lọc nhanh theo môi trường"
+        >
           {ENV_PILLS.map((pill) => {
             const active = filter.environment === pill.id;
             return (
@@ -334,7 +324,7 @@ export function OrdersPage({
                   setFilter((prev) => ({ ...prev, environment: pill.id }));
                   setOffset(0);
                 }}
-                className={`min-h-[44px] shrink-0 whitespace-nowrap rounded-md border px-2.5 text-[11px] font-semibold transition-colors sm:min-h-[30px] ${
+                className={`min-h-[34px] shrink-0 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors sm:min-h-[32px] ${
                   active
                     ? 'border-bull-border bg-bull-bg text-bull'
                     : 'border-border-base bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary'
@@ -345,97 +335,77 @@ export function OrdersPage({
             );
           })}
         </div>
-        </div>
 
-        <div className="grid min-w-0 grid-cols-1 items-center gap-2.5 sm:grid-cols-2 lg:flex lg:flex-wrap">
-        <select
-          aria-label="Lọc theo thị trường"
-          value={filter.market}
-          onChange={(e) => {
-            setFilter((prev) => ({
-              ...prev,
-              market: e.target.value as OrdersFilterState['market'],
-            }));
-            setOffset(0);
-          }}
-          className="min-h-[44px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
-        >
-          <option value="all">Mọi thị trường</option>
-          <option value="futures">MEXC Futures</option>
-          <option value="forex">Exness Forex</option>
-        </select>
-
-        <select
-          aria-label="Lọc theo môi trường"
-          value={filter.environment}
-          onChange={(e) => {
-            setFilter((prev) => ({
-              ...prev,
-              environment: e.target.value as OrdersFilterState['environment'],
-            }));
-            setOffset(0);
-          }}
-          className="min-h-[44px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
-        >
-          <option value="all">Mọi môi trường</option>
-          <option value="paper">PAPER</option>
-          <option value="demo">DEMO</option>
-          <option value="shadow">SHADOW</option>
-          <option value="live">LIVE (Chỉ đọc)</option>
-        </select>
-
-        <select
-          aria-label="Lọc theo trạng thái"
-          value={filter.status}
-          onChange={(e) => {
-            setFilter((prev) => ({
-              ...prev,
-              status: e.target.value as OrdersFilterState['status'],
-            }));
-            setOffset(0);
-          }}
-          className="min-h-[44px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
-        >
-          <option value="all">Mọi trạng thái</option>
-          <option value="open">Đang mở &amp; Chạy ngầm</option>
-          <option value="pending">Đang chờ khớp</option>
-          <option value="closed">Đã đóng</option>
-        </select>
-
-        <div className="relative min-w-0 sm:col-span-2 lg:min-w-[180px] lg:flex-1">
-          <Search
-            size={14}
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-text-muted"
-          />
-          <input
-            type="search"
-            aria-label="Tìm cặp, mã hoặc chiến lược"
-            placeholder="Tìm cặp hoặc chiến lược..."
-            value={filter.query}
-            onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
-            className="min-h-[44px] w-full rounded-md border border-border-base bg-surface-2 pr-3 pl-8 text-xs text-text-primary placeholder:text-text-muted sm:min-h-[36px]"
-          />
-        </div>
-
-        <div className="font-mono text-xs text-text-secondary tabular-nums sm:col-span-2 lg:ml-auto">
-          Net lọc:{' '}
-          <strong
-            className={
-              summary.totalNet === null
-                ? 'text-text-muted'
-                : summary.totalNet >= 0
-                  ? 'text-[var(--bull-text)]'
-                  : 'text-[var(--bear-text)]'
-            }
+        <div className="grid min-w-0 grid-cols-2 items-center gap-2 lg:flex lg:flex-wrap">
+          <select
+            aria-label="Lọc theo thị trường"
+            value={filter.market}
+            onChange={(e) => {
+              setFilter((prev) => ({
+                ...prev,
+                market: e.target.value as OrdersFilterState['market'],
+              }));
+              setOffset(0);
+            }}
+            className="min-h-[38px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
           >
-            {summary.totalNet !== null ? formatUsdSigned(summary.totalNet, true) : 'unavailable'}
-          </strong>{' '}
-          · Phí:{' '}
-          <span>
-            {summary.totalFee !== null ? formatUsdSigned(summary.totalFee) : 'unavailable'}
-          </span>
-        </div>
+            <option value="all">Mọi thị trường</option>
+            <option value="futures">MEXC Futures</option>
+            <option value="forex">Exness Forex</option>
+          </select>
+
+          <select
+            aria-label="Lọc theo trạng thái"
+            value={filter.status}
+            onChange={(e) => {
+              setFilter((prev) => ({
+                ...prev,
+                status: e.target.value as OrdersFilterState['status'],
+              }));
+              setOffset(0);
+            }}
+            className="min-h-[38px] min-w-0 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs text-text-primary sm:min-h-[36px]"
+          >
+            <option value="all">Mọi trạng thái</option>
+            <option value="open">Đang mở &amp; Chạy ngầm</option>
+            <option value="pending">Đang chờ khớp</option>
+            <option value="closed">Đã đóng</option>
+          </select>
+
+          <div className="relative col-span-2 min-w-0 lg:min-w-[180px] lg:flex-1">
+            <Search
+              size={14}
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-text-muted"
+            />
+            <input
+              type="search"
+              aria-label="Tìm cặp, mã hoặc chiến lược"
+              placeholder="Tìm cặp hoặc chiến lược..."
+              value={filter.query}
+              onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
+              className="min-h-[38px] w-full rounded-md border border-border-base bg-surface-2 pr-3 pl-8 text-xs text-text-primary placeholder:text-text-muted sm:min-h-[36px]"
+            />
+          </div>
+
+          <div className="col-span-2 font-mono text-xs text-text-secondary tabular-nums lg:ml-auto">
+            Net lọc:{' '}
+            <strong
+              className={
+                summary.totalNet === null
+                  ? 'text-text-muted'
+                  : summary.totalNet >= 0
+                    ? 'text-[var(--bull-text)]'
+                    : 'text-[var(--bear-text)]'
+              }
+            >
+              {summary.totalNet !== null ? formatUsdSigned(summary.totalNet, true) : 'unavailable'}
+            </strong>{' '}
+            · Phí:{' '}
+            <span>
+              {summary.totalFee !== null ? formatUsdSigned(summary.totalFee) : 'unavailable'}
+            </span>
+          </div>
         </div>
       </section>
 
@@ -443,7 +413,11 @@ export function OrdersPage({
         <div className="flex items-start gap-2 rounded-xl border border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-3.5 py-2.5 text-xs text-[var(--env-shadow-fg)]">
           <Eye size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
           <span>
-            <strong>Lệnh Shadow (Đối chứng):</strong> Các tín hiệu bị cản hoặc cổng chặn được bot chạy ngầm tới khi chạm SL, TP hoặc đủ 30 nến. Do <strong>không đặt tiền thật</strong> nên chỉ chấm theo hệ số <strong>R</strong> (Phí/Spread mô phỏng trừ thẳng vào R, cột Net PnL là <em>Không đặt vốn</em>). Bấm vào dòng để xem Replay nến, hoặc bấm <strong>Chart →</strong> để mở trên Chart lớn.
+            <strong>Lệnh Shadow (Đối chứng):</strong> Các tín hiệu bị cản hoặc cổng chặn được bot
+            chạy ngầm tới khi chạm SL, TP hoặc đủ 30 nến. Do <strong>không đặt tiền thật</strong>{' '}
+            nên chỉ chấm theo hệ số <strong>R</strong> (Phí/Spread mô phỏng trừ thẳng vào R, cột Net
+            PnL là <em>Không đặt vốn</em>). Bấm vào dòng để xem Replay nến, hoặc bấm{' '}
+            <strong>Chart →</strong> để mở trên Chart lớn.
           </span>
         </div>
       )}
@@ -452,7 +426,8 @@ export function OrdersPage({
         <div className="flex items-center gap-2 rounded-xl border border-bear-border/70 bg-bear-bg px-3.5 py-2.5 text-xs text-[var(--bear-text)]">
           <Lock size={15} className="shrink-0" aria-hidden="true" />
           <span>
-            <strong>Lịch sử Exness Live (Chỉ đọc):</strong> Dữ liệu tài khoản Live chỉ phục vụ kiểm toán và đối soát; không hỗ trợ đặt, sửa hoặc đóng lệnh Live.
+            <strong>Lịch sử Exness Live (Chỉ đọc):</strong> Dữ liệu tài khoản Live chỉ phục vụ kiểm
+            toán và đối soát; không hỗ trợ đặt, sửa hoặc đóng lệnh Live.
           </span>
         </div>
       )}
@@ -502,9 +477,7 @@ export function OrdersPage({
         <div className="flex items-start gap-3 rounded-xl border border-border-base bg-surface-1 p-5 text-xs text-text-secondary">
           <Inbox size={18} className="mt-0.5 shrink-0 text-text-muted" aria-hidden="true" />
           <div>
-            <strong className="block text-sm text-text-primary">
-              Chưa có lệnh phù hợp bộ lọc
-            </strong>
+            <strong className="block text-sm text-text-primary">Chưa có lệnh phù hợp bộ lọc</strong>
             <p className="mt-1 text-text-muted">
               Thử thay đổi bộ lọc thị trường, môi trường hoặc từ khóa tìm kiếm.
             </p>
@@ -602,7 +575,10 @@ export function OrdersPage({
                       <td className="max-w-[205px] px-3 py-2.5 font-mono text-[11px] text-text-secondary">
                         <div className="truncate">{o.strategy ?? '—'}</div>
                         {o.reason && (
-                          <div className="truncate font-sans text-[10px] text-text-muted" title={o.reason}>
+                          <div
+                            className="truncate font-sans text-[10px] text-text-muted"
+                            title={o.reason}
+                          >
                             {isShadow ? `Chặn: ${o.reason}` : o.reason}
                           </div>
                         )}
@@ -616,14 +592,58 @@ export function OrdersPage({
                         )}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono text-text-secondary tabular-nums">
-                        {o.exit !== null
-                          ? formatPriceValue(o.exit)
-                          : formatPriceValue(o.target)}
+                        {(() => {
+                          const isDonchianNoTarget =
+                            o.exit == null &&
+                            !o.closed_at &&
+                            o.target == null &&
+                            o.strategy?.includes('donchian_ts_momentum');
+                          const tone =
+                            o.exit != null
+                              ? 'border-bull-border bg-bull-bg text-bull'
+                              : o.closed_at
+                                ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                                : isDonchianNoTarget
+                                  ? 'border-info-border bg-info-bg text-[var(--info-text)]'
+                                  : o.target != null
+                                    ? 'border-border-base bg-surface-3 text-text-secondary'
+                                    : 'border-warn-border bg-warn-bg text-[var(--warn-text)]';
+                          const label =
+                            o.exit != null
+                              ? formatPriceValue(o.exit)
+                              : o.closed_at
+                                ? 'Chưa có dữ liệu'
+                                : isDonchianNoTarget
+                                  ? 'Không áp dụng'
+                                  : formatPriceValue(o.target);
+                          const sub =
+                            o.exit != null
+                              ? 'Giá Exit khớp'
+                              : o.closed_at
+                                ? 'Thiếu giá Exit từ sổ lệnh'
+                                : isDonchianNoTarget
+                                  ? 'Thoát động Kênh 10 H4'
+                                  : o.target != null
+                                    ? 'Target cố định'
+                                    : 'Thiếu target từ sổ lệnh';
+                          return (
+                            <div className="inline-flex flex-col items-end gap-0.5">
+                              <span
+                                className={`inline-flex items-center whitespace-nowrap rounded border px-[7px] py-0.5 font-mono text-[11px] font-semibold ${tone}`}
+                              >
+                                {label}
+                              </span>
+                              <span className="font-sans text-[11px] text-text-muted">{sub}</span>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono text-text-secondary tabular-nums">
                         {feeTotal}
                       </td>
-                      <td className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums ${rClass}`}>
+                      <td
+                        className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums ${rClass}`}
+                      >
                         {typeof shownR === 'number'
                           ? `${isFloatingR ? 'Tạm ' : ''}${shownR > 0 ? '+' : ''}${shownR.toFixed(2)}R`
                           : isShadow && !o.closed_at
@@ -632,7 +652,9 @@ export function OrdersPage({
                       </td>
                       <td className={`px-3 py-2.5 text-right font-mono tabular-nums ${pnlClass}`}>
                         {isShadow ? (
-                          <span className="font-sans text-[11px] text-text-muted">Không đặt vốn</span>
+                          <span className="font-sans text-[11px] text-text-muted">
+                            Không đặt vốn
+                          </span>
                         ) : (
                           <span className="font-bold">
                             {formatAccountMoney(o.net_pnl, rowCurrency, { signed: true })}
@@ -667,54 +689,118 @@ export function OrdersPage({
 
           {/* Tablet (2-col) & Mobile (1-col) Card Grid */}
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:hidden">
-            {visibleRows.map((o) => (
-              <button
-                key={o.id}
-                type="button"
-                onClick={() => setSelectedOrder(o)}
-                className="flex min-h-[44px] flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-3.5 text-left transition-colors hover:border-border-active hover:bg-surface-2"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <strong className="font-mono text-xs font-bold text-text-primary">
-                    {o.ticket ?? o.id} · {o.symbol ?? '—'}
-                  </strong>
-                  <OrderEnvBadge env={o.environment} />
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <SideChip side={o.side} />
-                    <StatusPill status={o.status} order={o} />
+            {visibleRows.map((o) => {
+              const isDonchianNoTarget =
+                o.exit == null &&
+                !o.closed_at &&
+                o.target == null &&
+                o.strategy?.includes('donchian_ts_momentum');
+              const exitTpLabel =
+                o.exit != null
+                  ? formatPriceValue(o.exit)
+                  : o.closed_at
+                    ? 'Chưa có dữ liệu'
+                    : isDonchianNoTarget
+                      ? 'Không áp dụng'
+                      : formatPriceValue(o.target);
+              const rLabel =
+                typeof o.r_multiple === 'number'
+                  ? `${o.r_multiple > 0 ? '+' : ''}${o.r_multiple.toFixed(2)}R`
+                  : typeof o.floating_r === 'number'
+                    ? `Tạm ${o.floating_r > 0 ? '+' : ''}${o.floating_r.toFixed(2)}R`
+                    : '—';
+              return (
+                <article
+                  key={o.id}
+                  onClick={() => setSelectedOrder(o)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedOrder(o);
+                    }
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  className="flex min-w-0 cursor-pointer flex-col gap-2 rounded-xl border border-border-base bg-surface-1 p-3 text-left transition-colors hover:border-border-active hover:bg-surface-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <strong className="font-mono text-[13px] font-bold text-text-primary">
+                      {o.ticket ?? o.id} · {o.symbol ?? '—'}
+                    </strong>
+                    <OrderEnvBadge env={o.environment} />
                   </div>
-                  <strong
-                    className={`font-mono text-sm font-bold tabular-nums ${
-                      typeof o.net_pnl === 'number' && o.net_pnl > 0
-                        ? 'text-[var(--bull-text)]'
-                        : typeof o.net_pnl === 'number' && o.net_pnl < 0
-                          ? 'text-[var(--bear-text)]'
-                          : 'text-text-muted'
-                    }`}
-                  >
-                    {o.environment === 'shadow'
-                      ? 'Không đặt vốn'
-                      : formatAccountMoney(o.net_pnl, o.market === 'futures' ? 'USDT' : 'USD', { signed: true })}
-                  </strong>
-                </div>
 
-                <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
-                  <span className="truncate font-mono">
-                    {o.strategy ?? '—'} · {formatOrderTimestamp(o.opened_at, tzMode, activeTimeZone)}
-                  </span>
-                  <span className="shrink-0 font-mono tabular-nums">
-                    {typeof o.r_multiple === 'number'
-                      ? `${o.r_multiple > 0 ? '+' : ''}${o.r_multiple.toFixed(2)}R`
-                      : typeof o.floating_r === 'number'
-                        ? `Tạm ${o.floating_r > 0 ? '+' : ''}${o.floating_r.toFixed(2)}R`
-                        : 'Đang theo dõi'}
-                  </span>
-                </div>
-              </button>
-            ))}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <SideChip side={o.side} />
+                      <StatusPill status={o.status} order={o} />
+                    </div>
+                    <strong
+                      className={`font-mono text-[13px] font-bold tabular-nums ${
+                        typeof o.net_pnl === 'number' && o.net_pnl > 0
+                          ? 'text-[var(--bull-text)]'
+                          : typeof o.net_pnl === 'number' && o.net_pnl < 0
+                            ? 'text-[var(--bear-text)]'
+                            : 'text-text-muted'
+                      }`}
+                    >
+                      {o.environment === 'shadow'
+                        ? 'Không đặt vốn'
+                        : formatAccountMoney(o.net_pnl, o.market === 'futures' ? 'USDT' : 'USD', {
+                            signed: true,
+                          })}
+                    </strong>
+                  </div>
+
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 rounded-lg border border-border-subtle bg-surface-2 px-2.5 py-2 text-[11px]">
+                    <div className="whitespace-nowrap">
+                      <span className="text-text-muted">Entry: </span>
+                      <span className="font-mono font-semibold text-text-primary tabular-nums">
+                        {formatPriceValue(o.entry)}
+                      </span>
+                    </div>
+                    <div className="whitespace-nowrap text-right">
+                      <span className="text-text-muted">Exit/TP: </span>
+                      <span className="font-mono font-semibold text-text-primary tabular-nums">
+                        {exitTpLabel}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span
+                      className="min-w-0 truncate font-mono text-[11px] text-text-muted"
+                      title={o.strategy ?? undefined}
+                    >
+                      {o.strategy ?? '—'}
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] font-bold text-text-primary tabular-nums">
+                      {rLabel}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-border-subtle pt-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-text-secondary tabular-nums">
+                      <Clock size={12} aria-hidden="true" />
+                      <span>{formatOrderTimestamp(o.opened_at, tzMode, activeTimeZone)}</span>
+                    </span>
+                    {onOpenOrderOnChart && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenOrderOnChart(o);
+                        }}
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border-base bg-surface-2 px-2 font-mono text-[11px] font-semibold text-text-secondary hover:border-border-active hover:bg-surface-3 hover:text-text-primary"
+                      >
+                        <CandlestickChart size={12} aria-hidden="true" />
+                        <span>Chart</span>
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
           </div>
 
           {/* Pagination */}

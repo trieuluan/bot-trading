@@ -4,7 +4,7 @@ import time
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.app.db import RunnerHeartbeat, RuntimeControl, Session, utcnow
+from backend.app.db import RunnerEvaluation, RunnerHeartbeat, RuntimeControl, Session, utcnow
 from backend.app.status_api import router
 
 DEMO, LIVE = "30000149831", "28000110257"
@@ -92,3 +92,22 @@ def test_empty_after_filter_is_unavailable(monkeypatch):
     body = _client().get("/api/system/runner").json()
     assert all(item["status"] == "unavailable" for item in body.values())
     _clear()
+
+def test_missing_candle_details_use_candle_close_window(monkeypatch):
+    now = int(time.time())
+    _seed(now)
+    _set_env(monkeypatch, "demo")
+    with Session.begin() as session:
+        for identifier, close, outcome in (
+            ("recent", now - 60, f"missing_candle:gap gaps=[{now - 900}, {now - 1800}]"),
+            ("old", now - 86401, "missing_candle:no_data_yet"),
+        ):
+            session.add(RunnerEvaluation(id=identifier, venue="exness", account=DEMO, symbol="EURUSD",
+                strategy="test", strategy_version="1", timeframe=900, candle_close=close,
+                idempotency_key=identifier, status="done", outcome=outcome))
+    body = _client().get("/api/system/runner").json()
+    details = body["missing_candle_details"]["value"]
+    assert len(details) == 1
+    assert details[0]["symbol"] == "EURUSD"
+    assert details[0]["reason"] == "gap"
+    assert details[0]["missing_candles"] == [now - 900, now - 1800]

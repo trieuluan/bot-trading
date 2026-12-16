@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Clock,
   Inbox,
@@ -26,6 +27,15 @@ import type { UnavailableField } from '../types/brain';
 interface SystemPageProps {
   haltedAll: boolean;
   onNavigate: (page: ShellPageId) => void;
+  onOpenData: (symbol: string, timeframe: number) => void;
+}
+
+interface MissingCandleDetail {
+  symbol: string;
+  timeframe: number;
+  reason: string;
+  candle_close: number;
+  missing_candles: number[];
 }
 
 const WORKER_PROCESSES = [
@@ -75,7 +85,7 @@ function formatFieldValue(field: UnavailableField | undefined): {
   };
 }
 
-export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
+export function SystemPage({ haltedAll, onNavigate, onOpenData }: SystemPageProps) {
   const { activeOffsetLabel, formatDateTime: fmtDateTime } = useTimezone();
   const [runner, setRunner] = useState<Record<string, UnavailableField> | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
@@ -84,6 +94,7 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
   const [demoError, setDemoError] = useState<string | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [countdown, setCountdown] = useState(() => computeNextCandleClose('H4', 0));
+  const [missingExpanded, setMissingExpanded] = useState(true);
 
   const loadSystemData = useCallback(async () => {
     setLoading(true);
@@ -153,6 +164,11 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
   const queue = formatFieldValue(runner?.queue);
   const staleQuote = formatFieldValue(runner?.stale_quote);
   const missingCandle = formatFieldValue(runner?.missing_candle);
+  const details =
+    runner?.missing_candle_details?.status === 'observed' &&
+    Array.isArray(runner.missing_candle_details.value)
+      ? (runner.missing_candle_details.value as MissingCandleDetail[])
+      : null;
   const candleLag = formatFieldValue(runner?.candle_lag);
   const workerStatus = formatFieldValue(runner?.worker_status);
 
@@ -248,7 +264,7 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
           {
             label: 'Missing Candle',
             field: missingCandle,
-            fallbackSub: 'Cặp thiếu nến dẫn tới invalid',
+            fallbackSub: 'Tổng lịch sử · Chi tiết 24h bên dưới',
           },
         ].map((card) => (
           <article
@@ -276,6 +292,189 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
           </article>
         ))}
       </section>
+
+      {/* Missing Candle 24h Panel & Details (Screen 2) */}
+      {(() => {
+        const mcCountText = loading ? '—' : missingCandle.isUnavailable ? 'unavailable' : missingCandle.text;
+        const mcTone =
+          !missingCandle.isUnavailable && Number(missingCandle.text) === 0 && (!details || details.length === 0)
+            ? 'bull'
+            : 'warn';
+        const mcBadgeText = missingCandle.isUnavailable
+          ? 'Chưa có telemetry'
+          : `${details ? details.length : missingCandle.text} sự kiện · 24h gần nhất`;
+        const mcSummary = missingCandle.isUnavailable
+          ? missingCandle.reason || 'Runner heartbeat quá hạn >120s hoặc API /api/system/runner chưa kết nối.'
+          : details && details.length > 0
+            ? `${details.length} sự kiện thiếu nến bị chặn fail-closed theo candle_close (24h UTC).`
+            : 'Các cặp theo dõi có đủ nến đóng H4/D1 UTC · không có đánh giá invalid.';
+
+        return (
+          <section aria-label="Missing Candle 24h" className="flex flex-col gap-3">
+            <div
+              className={`rounded-xl border bg-surface-1 p-3.5 ${
+                mcTone === 'bull' ? 'border-bull-border' : 'border-warn-border'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-semibold text-text-muted">
+                    Missing Candle (Cửa sổ 24h)
+                  </span>
+                  <div className="mt-1 flex flex-wrap items-baseline gap-2">
+                    <span
+                      className={`font-mono text-[22px] font-bold tabular-nums ${
+                        mcTone === 'bull' ? 'text-bull' : 'text-[var(--warn-text)]'
+                      }`}
+                    >
+                      {mcCountText}
+                    </span>
+                    <span
+                      className={`inline-flex items-center rounded border px-[7px] py-0.5 font-mono text-[11px] font-semibold ${
+                        mcTone === 'bull'
+                          ? 'border-bull-border bg-bull-bg text-bull'
+                          : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                      }`}
+                    >
+                      {mcBadgeText}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('data')}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+                >
+                  <span>Dữ liệu &amp; Độ phủ</span>
+                  <ArrowRight size={13} aria-hidden="true" />
+                </button>
+              </div>
+              <p className="mt-2 text-xs text-text-secondary">{mcSummary}</p>
+            </div>
+
+            {details && details.length > 0 ? (
+              <div className="rounded-xl border border-border-base bg-surface-1 p-3.5">
+                <div className="mb-2.5 flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-text-primary">
+                      Chi tiết sự kiện Missing Candle (Cửa sổ 24h UTC)
+                    </h2>
+                    <p className="mt-0.5 text-[11px] text-text-muted">
+                      Nguồn:{' '}
+                      <code className="rounded bg-surface-2 px-1 py-0.5 font-mono text-[11px]">
+                        runner_evaluations.outcome
+                      </code>{' '}
+                      · Chế độ fail-closed chặn mở mới khi thiếu nến (chỉ lưu{' '}
+                      <code className="rounded bg-surface-2 px-1 py-0.5 font-mono text-[11px]">
+                        candle_close
+                      </code>
+                      , không lưu thời điểm phát hiện)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMissingExpanded((prev) => !prev)}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary hover:bg-surface-3"
+                  >
+                    {missingExpanded ? 'Thu gọn chi tiết' : `Mở chi tiết (${details.length})`}
+                  </button>
+                </div>
+
+                {missingExpanded && (
+                  <div className="overflow-x-auto rounded-[10px] border border-border-base bg-surface-1">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold uppercase tracking-[0.03em] text-text-muted">
+                          <th className="whitespace-nowrap px-2.5 py-2">Cặp / Khung</th>
+                          <th className="whitespace-nowrap px-2.5 py-2">
+                            Nguyên nhân &amp; Khoảng thiếu nến (UTC)
+                          </th>
+                          <th className="whitespace-nowrap px-2.5 py-2">Tác động</th>
+                          <th className="whitespace-nowrap px-2.5 py-2 text-right">Kiểm tra</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {details.map((item, index) => {
+                          const tfLabel =
+                            item.timeframe === 900
+                              ? 'M15'
+                              : item.timeframe === 14400
+                                ? 'H4'
+                                : item.timeframe === 86400
+                                  ? 'D1'
+                                  : `${item.timeframe}s`;
+                          return (
+                            <tr
+                              key={`${item.symbol}-${item.timeframe}-${item.candle_close}-${index}`}
+                              className="border-b border-border-subtle last:border-b-0"
+                            >
+                              <td className="whitespace-nowrap px-2.5 py-2 align-top">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-bold text-text-primary">
+                                    {item.symbol}
+                                  </span>
+                                  <span className="rounded border border-border-base bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-text-secondary">
+                                    {tfLabel}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 align-top">
+                                <code className="font-mono text-[11px] text-[var(--warn-text)]">
+                                  {item.reason}
+                                </code>
+                                <div className="mt-1 font-mono text-[11px] text-text-secondary">
+                                  Nến đóng: {fmtDateTime(item.candle_close, { fallback: new Date(item.candle_close * 1000).toISOString() })}
+                                  {item.missing_candles.length > 0 && (
+                                    <span>
+                                      {' '}
+                                      · Thiếu:{' '}
+                                      {item.missing_candles
+                                        .map((time) => fmtDateTime(time, { fallback: new Date(time * 1000).toISOString() }))
+                                        .join(', ')}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 align-top text-[11px] text-text-secondary">
+                                Chặn evaluate() (fail-closed)
+                              </td>
+                              <td className="whitespace-nowrap px-2.5 py-2 text-right align-top">
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenData(item.symbol, item.timeframe)}
+                                  className="inline-flex min-h-[30px] items-center gap-1 rounded-md border border-border-base bg-surface-2 px-2 py-1 text-[11px] font-semibold text-text-primary hover:bg-surface-3"
+                                >
+                                  <span>Dữ liệu</span>
+                                  <ArrowRight size={12} aria-hidden="true" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                className={`flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs ${
+                  mcTone === 'bull'
+                    ? 'border-bull-border bg-bull-bg text-bull'
+                    : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                }`}
+              >
+                {mcTone === 'bull' ? (
+                  <CheckCircle2 size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Clock size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+                )}
+                <div>{mcSummary}</div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Pipeline Latency & Idempotency */}
       <ScrollReveal>
@@ -359,8 +558,18 @@ export function SystemPage({ haltedAll, onNavigate }: SystemPageProps) {
             </span>
           </div>
 
-          <div className="border-b border-border-base px-4 py-1 text-right text-[11px] text-text-muted sm:hidden" aria-hidden="true">Vuốt ngang để xem bảng</div>
-          <div className="overflow-x-auto" role="region" aria-label="Bảng Worker và Feed Heartbeat" tabIndex={0}>
+          <div
+            className="border-b border-border-base px-4 py-1 text-right text-[11px] text-text-muted sm:hidden"
+            aria-hidden="true"
+          >
+            Vuốt ngang để xem bảng
+          </div>
+          <div
+            className="overflow-x-auto"
+            role="region"
+            aria-label="Bảng Worker và Feed Heartbeat"
+            tabIndex={0}
+          >
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">

@@ -430,45 +430,55 @@ export function ChartWorkspacePage({
     }
   }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
 
-  const loadOlderCandles = useCallback(async (manual = false) => {
-    const cursor = nextBeforeRef.current ?? rawCandlesRef.current[0]?.time ?? null;
-    if (loadingMoreRef.current || loading || cursor === null || !hasMoreCandles || (!manual && blockedCursorRef.current === cursor)) return;
-    const seq = requestSeqRef.current;
-    loadingMoreRef.current = true;
-    setLoadingMoreCandles(true);
-    try {
-      const olderRes = await fetchWorkspaceCandles(pair, timeframe, 360, cursor);
-      if (seq !== requestSeqRef.current) return;
-      const prevLen = rawCandlesRef.current.length;
-      const mergedRaw = mergeSortedCandles(olderRes.rawCandles, rawCandlesRef.current);
-      const grew = mergedRaw.length > prevLen;
-      rawCandlesRef.current = mergedRaw;
-      if (grew) {
-        setCandles(timeframe === 'D1' ? aggregateH4ToD1(mergedRaw) : mergedRaw);
+  const loadOlderCandles = useCallback(
+    async (manual = false) => {
+      const cursor = nextBeforeRef.current ?? rawCandlesRef.current[0]?.time ?? null;
+      if (
+        loadingMoreRef.current ||
+        loading ||
+        cursor === null ||
+        !hasMoreCandles ||
+        (!manual && blockedCursorRef.current === cursor)
+      )
+        return;
+      const seq = requestSeqRef.current;
+      loadingMoreRef.current = true;
+      setLoadingMoreCandles(true);
+      try {
+        const olderRes = await fetchWorkspaceCandles(pair, timeframe, 360, cursor);
+        if (seq !== requestSeqRef.current) return;
+        const prevLen = rawCandlesRef.current.length;
+        const mergedRaw = mergeSortedCandles(olderRes.rawCandles, rawCandlesRef.current);
+        const grew = mergedRaw.length > prevLen;
+        rawCandlesRef.current = mergedRaw;
+        if (grew) {
+          setCandles(timeframe === 'D1' ? aggregateH4ToD1(mergedRaw) : mergedRaw);
+        }
+        const oldestMerged = mergedRaw[0]?.time ?? null;
+        const nextCursor =
+          olderRes.nextBefore !== null && olderRes.nextBefore < cursor
+            ? olderRes.nextBefore
+            : oldestMerged !== null && oldestMerged < cursor
+              ? oldestMerged
+              : cursor;
+        const canContinue = olderRes.hasMore || olderRes.backfillAvailable;
+        nextBeforeRef.current = canContinue ? nextCursor : null;
+        setHasMoreCandles(canContinue);
+        blockedCursorRef.current = canContinue && nextCursor === cursor ? cursor : null;
+        setOlderError(canContinue && nextCursor === cursor);
+      } catch {
+        if (seq !== requestSeqRef.current) return;
+        blockedCursorRef.current = cursor;
+        setOlderError(true);
+      } finally {
+        if (seq === requestSeqRef.current) {
+          loadingMoreRef.current = false;
+          setLoadingMoreCandles(false);
+        }
       }
-      const oldestMerged = mergedRaw[0]?.time ?? null;
-      const nextCursor =
-        olderRes.nextBefore !== null && olderRes.nextBefore < cursor
-          ? olderRes.nextBefore
-          : oldestMerged !== null && oldestMerged < cursor
-            ? oldestMerged
-            : cursor;
-      const canContinue = olderRes.hasMore || olderRes.backfillAvailable;
-      nextBeforeRef.current = canContinue ? nextCursor : null;
-      setHasMoreCandles(canContinue);
-      blockedCursorRef.current = canContinue && nextCursor === cursor ? cursor : null;
-      setOlderError(canContinue && nextCursor === cursor);
-    } catch {
-      if (seq !== requestSeqRef.current) return;
-      blockedCursorRef.current = cursor;
-      setOlderError(true);
-    } finally {
-      if (seq === requestSeqRef.current) {
-        loadingMoreRef.current = false;
-        setLoadingMoreCandles(false);
-      }
-    }
-  }, [hasMoreCandles, loading, pair, timeframe]);
+    },
+    [hasMoreCandles, loading, pair, timeframe],
+  );
 
   useEffect(() => {
     loadData();
@@ -764,7 +774,16 @@ export function ChartWorkspacePage({
         );
       }
     },
-    [activeTimeZone, inspectOrder, onClearFocusedOrder, overview.evaluations, pair, pairOrders, selectedStrategyId, tzMode],
+    [
+      activeTimeZone,
+      inspectOrder,
+      onClearFocusedOrder,
+      overview.evaluations,
+      pair,
+      pairOrders,
+      selectedStrategyId,
+      tzMode,
+    ],
   );
 
   const resetInspection = useCallback(() => {
@@ -871,7 +890,14 @@ export function ChartWorkspacePage({
           openedAt: o.opened_at,
         };
       });
-  }, [activeSelectionKey, activeTimeZone, activeTraceHighlight, pairActiveOrders, showGhostLines, tzMode]);
+  }, [
+    activeSelectionKey,
+    activeTimeZone,
+    activeTraceHighlight,
+    pairActiveOrders,
+    showGhostLines,
+    tzMode,
+  ]);
 
   const activeTick = liveTick && liveTick.symbol === pair.symbol ? liveTick : null;
   const activeOhlc = liveBar ?? (candles.length > 0 ? candles[candles.length - 1] : null);
@@ -1191,7 +1217,9 @@ export function ChartWorkspacePage({
             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-border-base bg-surface-2 px-3 text-xs font-semibold text-text-primary transition-colors hover:border-border-active hover:bg-surface-3 sm:min-h-[36px]"
           >
             <Plus size={14} aria-hidden="true" />
-            <span>Đặt lệnh<span className="hidden sm:inline"> (Thủ công)</span></span>
+            <span>
+              Đặt lệnh<span className="hidden sm:inline"> (Thủ công)</span>
+            </span>
           </button>
         </div>
       </div>
@@ -1297,9 +1325,7 @@ export function ChartWorkspacePage({
             className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-border-base bg-surface-2 px-2 py-0.5 text-xs transition-colors hover:border-border-active hover:bg-surface-3"
           >
             <ClipboardList size={12} className="shrink-0 text-text-muted" aria-hidden="true" />
-            <span className="font-semibold text-text-primary">
-              {chipOpenCount} lệnh
-            </span>
+            <span className="font-semibold text-text-primary">{chipOpenCount} lệnh</span>
             {pairPnlText && (
               <>
                 <span className="text-text-muted">·</span>
@@ -1421,7 +1447,8 @@ export function ChartWorkspacePage({
                     }}
                     className="inline-flex items-center gap-1 font-sans text-[11px] font-medium text-accent transition-colors hover:underline"
                   >
-                    Xem tất cả{allOpenOrders.length > chipOpenCount ? ` (${allOpenOrders.length})` : ''} →
+                    Xem tất cả
+                    {allOpenOrders.length > chipOpenCount ? ` (${allOpenOrders.length})` : ''} →
                   </button>
                 </div>
               )}
@@ -1527,7 +1554,15 @@ export function ChartWorkspacePage({
                 ) : (
                   <History size={11} aria-hidden="true" />
                 )}
-                <span>{loadingMoreCandles ? 'Đang tải…' : !hasMoreCandles ? 'Không có thêm dữ liệu' : olderError ? 'Thử tải lại' : '← Tải thêm'}</span>
+                <span>
+                  {loadingMoreCandles
+                    ? 'Đang tải…'
+                    : !hasMoreCandles
+                      ? 'Không có thêm dữ liệu'
+                      : olderError
+                        ? 'Thử tải lại'
+                        : '← Tải thêm'}
+                </span>
               </button>
             )}
           </div>
@@ -1817,19 +1852,54 @@ export function ChartWorkspacePage({
                     </span>
                   </div>
                 </div>
-                <div className="rounded-lg border border-border-subtle bg-surface-2/60 p-2.5">
-                  <div className="text-[11px] text-text-muted">Chốt TP1 / TP2</div>
-                  <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
-                    {activeEvaluation.execution.tp1 != null
-                      ? `50% @ ${formatPairPrice(activeEvaluation.execution.tp1, pair.decimals)} · `
-                      : activeEvaluation.execution.single_leg_fallback
-                        ? '1 chân (min lot) · '
-                        : ''}
-                    {activeEvaluation.target != null
-                      ? `${formatPairPrice(activeEvaluation.target, pair.decimals)} (${formatTpSourceVi(activeEvaluation.execution.tp_source)})`
-                      : 'Kênh 10 H4 (null)'}
-                  </div>
-                </div>
+                {(() => {
+                  const isDonchianNoTp =
+                    activeEvaluation.strategyId === 'donchian_ts_momentum' &&
+                    activeEvaluation.target == null &&
+                    activeEvaluation.execution.tp1 == null;
+                  const hasAnyTp =
+                    activeEvaluation.target != null || activeEvaluation.execution.tp1 != null;
+                  const tpBadgeTone = isDonchianNoTp
+                    ? 'border-info-border bg-info-bg text-[var(--info-text)]'
+                    : hasAnyTp
+                      ? 'border-bull-border bg-bull-bg text-bull'
+                      : 'border-warn-border bg-warn-bg text-[var(--warn-text)]';
+                  const tpLabel = isDonchianNoTp
+                    ? 'Không áp dụng TP cố định'
+                    : hasAnyTp
+                      ? `${
+                          activeEvaluation.execution.tp1 != null
+                            ? `50% @ ${formatPairPrice(activeEvaluation.execution.tp1, pair.decimals)}`
+                            : activeEvaluation.execution.single_leg_fallback
+                              ? '1 chân (min lot)'
+                              : 'TP1: Chưa có dữ liệu'
+                        }${
+                          activeEvaluation.target != null
+                            ? ` · TP2 ${formatPairPrice(activeEvaluation.target, pair.decimals)}`
+                            : ''
+                        }`
+                      : 'Chưa có dữ liệu';
+                  const tpSubNote = isDonchianNoTp
+                    ? 'Thoát động khi nến H4 đóng vượt Kênh 10'
+                    : hasAnyTp
+                      ? `TP cố định theo ${formatTpSourceVi(activeEvaluation.execution.tp_source)}`
+                      : 'Chiến thuật dùng TP cố định nhưng API chưa trả target';
+                  return (
+                    <div className="rounded-lg border border-info-border/70 bg-info-bg/35 p-2.5">
+                      <div className="text-[11px] font-medium text-[var(--info-text)]">
+                        Chốt TP1 / TP2
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center rounded border px-[7px] py-0.5 font-mono text-[11px] font-semibold ${tpBadgeTone}`}
+                        >
+                          {tpLabel}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-text-muted">{tpSubNote}</div>
+                    </div>
+                  );
+                })()}
                 <div className="rounded-lg border border-border-subtle bg-surface-2/60 p-2.5">
                   <div className="text-[11px] text-text-muted">Cản H4/D1 &amp; Room-to-Run</div>
                   <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">

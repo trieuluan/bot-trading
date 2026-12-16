@@ -26,6 +26,7 @@ import {
   formatFeeDrag,
   formatUsdSigned,
   isLowSampleAccount,
+  sampleWarning,
 } from '../lib/f4-data';
 import type { EnvFilter, ShellPageId } from '../lib/shell-config';
 import { useTimezone } from '../lib/timezone-context';
@@ -652,8 +653,21 @@ export function AnalyticsPage({
                             liveControl={liveControl}
                             haltedAll={haltedAll}
                           />
-                          <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
-                            n={acc.closed_trades}
+                          <span className="rounded border border-border-base bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-text-secondary">
+                            Đóng: {acc.closed_trades}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
+                              acc.independent_sample_count != null &&
+                              acc.independent_sample_count >= threshold
+                                ? 'border-bull-border bg-bull-bg text-bull'
+                                : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                            }`}
+                          >
+                            Độc lập:{' '}
+                            {acc.independent_sample_count == null
+                              ? 'Chưa xác minh'
+                              : `${acc.independent_sample_count}/${threshold}`}
                           </span>
                         </div>
                       </div>
@@ -675,26 +689,55 @@ export function AnalyticsPage({
                         </div>
                       )}
 
-                      {lowSample && (
-                        <div className="flex items-center gap-1.5 rounded-lg border border-warn-border bg-warn-bg px-2.5 py-1.5 text-[11px] font-medium text-[var(--warn-text)]">
-                          <ShieldAlert size={13} className="shrink-0" aria-hidden="true" />
-                          <span>
-                            <strong>Cảnh báo mẫu thấp:</strong>{' '}
-                            {acc.independent_sample_count !== null &&
-                            acc.independent_sample_count !== undefined
-                              ? `${acc.independent_sample_count} sự kiện độc lập`
-                              : `${acc.closed_trades} lệnh đóng`}{' '}
-                            &lt; {threshold} — chưa đủ kết luận thống kê.
-                          </span>
-                        </div>
-                      )}
+                      {(() => {
+                        const isVerifiedOk =
+                          !lowSample &&
+                          acc.independent_sample_count != null &&
+                          acc.independent_sample_count >= threshold;
+                        const pct =
+                          acc.independent_sample_count == null
+                            ? 100
+                            : Math.min(
+                                100,
+                                Math.round((acc.independent_sample_count / threshold) * 100),
+                              );
+                        const boxText = isVerifiedOk
+                          ? `Đủ mẫu độc lập: ${acc.independent_sample_count} / ${threshold} sự kiện độc lập (trên tổng ${acc.closed_trades} lệnh đóng). Đủ điều kiện đọc xu hướng thống kê.`
+                          : sampleWarning(acc, threshold);
+                        return (
+                          <div
+                            className={`flex flex-col gap-2 rounded-lg border px-3 py-2 text-[11px] font-medium ${
+                              isVerifiedOk
+                                ? 'border-bull-border bg-bull-bg text-bull'
+                                : 'border-warn-border bg-warn-bg text-[var(--warn-text)]'
+                            }`}
+                          >
+                            <div className="flex items-start gap-1.5">
+                              {isVerifiedOk ? (
+                                <CheckCircle2 size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <ShieldAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>{boxText}</span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full border border-border-base bg-surface-3">
+                              <div
+                                className={`h-full rounded-full ${
+                                  isVerifiedOk ? 'bg-bull' : 'bg-warn'
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {acc.environment === 'live' && (
                         <div className="flex items-center gap-1.5 rounded-lg border border-bear-border/70 bg-bear-bg px-2.5 py-1.5 text-[11px] text-[var(--bear-text)]">
                           <Lock size={12} className="shrink-0" aria-hidden="true" />
                           <span>
                             {liveDisplay.isOpen && !haltedAll
-                              ? 'Tài khoản Live đang bật quyền mở mới tiền thật.'
+                              ? 'Công tắc Live đang bật; quyền mở mới tiền thật cần xác minh riêng.'
                               : `Tài khoản Live (${liveDisplay.label}) · Chỉ đọc lịch sử đối soát.`}
                           </span>
                         </div>
@@ -734,15 +777,30 @@ export function AnalyticsPage({
                         </div>
 
                         <div className="rounded-lg border border-border-subtle bg-surface-2 p-2.5">
-                          <div className="text-[11px] text-text-muted">Fee Drag</div>
-                          <div className="mt-0.5 font-mono text-sm font-bold text-[var(--warn-text)] tabular-nums">
-                            {formatFeeDrag(
-                              acc.fee_drag,
-                              acc.fee_sample_count,
-                              acc.closed_trades,
-                              acc.currency,
-                            )}
-                          </div>
+                          <div className="text-[11px] text-text-muted">Fee Drag (Chi phí thực tế)</div>
+                          {acc.fee_drag == null ? (
+                            <div className="mt-1 flex flex-col items-start gap-1">
+                              <span className="inline-flex items-center rounded border border-warn-border bg-warn-bg px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--warn-text)]">
+                                unavailable · Thiếu dữ liệu chi phí
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onNavigate('data')}
+                                className="text-left text-[11px] text-[var(--info-text)] underline hover:opacity-90"
+                              >
+                                Kiểm tra tại Dữ liệu &amp; Độ phủ →
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="mt-0.5 font-mono text-sm font-bold text-[var(--warn-text)] tabular-nums">
+                              {formatFeeDrag(
+                                acc.fee_drag,
+                                acc.fee_sample_count,
+                                acc.closed_trades,
+                                acc.currency,
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         <div className="rounded-lg border border-border-subtle bg-surface-2 p-2.5">
@@ -759,6 +817,34 @@ export function AnalyticsPage({
                 })}
               </section>
 
+              <section
+                aria-label="Quy chuẩn hiển thị unavailable"
+                className="rounded-xl border border-info-border bg-surface-2 p-3.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-[var(--info-text)]">
+                    Quy chuẩn hiển thị <code>unavailable</code> (Hiệu suất &amp; Strategy Registry)
+                  </strong>
+                  <span className="rounded border border-border-base bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-text-secondary">
+                    Không tính là Đạt / Trượt
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-col gap-1.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-text-muted">DSR / PBO / Holdout</span>
+                    <span className="rounded border border-warn-border bg-warn-bg px-1.5 py-0.5 font-mono font-semibold text-[var(--warn-text)]">
+                      unavailable · Chưa nối API validation
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-text-muted">Hướng xử lý</span>
+                    <span className="text-text-secondary">
+                      Chạy pipeline validation OOS hoặc đồng bộ swap/funding trước khi đọc gate.
+                    </span>
+                  </div>
+                </div>
+              </section>
+
               {/* Equity Curve Panel */}
               <section className="rounded-xl border border-border-base bg-surface-1 p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -768,7 +854,8 @@ export function AnalyticsPage({
                     </h2>
                     <p className="text-xs text-text-muted">
                       Không cộng gộp tài khoản khác tiền tệ · Equity mark-to-market gắn cờ
-                      unavailable nếu thiếu mark mới
+                      unavailable nghĩa là chưa đủ dữ liệu để tính, không phải bằng 0; equity
+                      mark-to-market cần mark mới.
                     </p>
                   </div>
                   {accountsWithCurves.length > 1 && (
@@ -803,6 +890,34 @@ export function AnalyticsPage({
                     unavailable`).
                   </div>
                 )}
+              </section>
+
+              <section
+                aria-label="Quy chuẩn hiển thị unavailable"
+                className="rounded-xl border border-info-border bg-surface-2 p-3.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-[var(--info-text)]">
+                    Quy chuẩn hiển thị <code>unavailable</code> (Hiệu suất &amp; Strategy Registry)
+                  </strong>
+                  <span className="rounded border border-border-base bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-text-secondary">
+                    Không tính là Đạt / Trượt
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-col gap-1.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-text-muted">DSR / PBO / Holdout</span>
+                    <span className="rounded border border-warn-border bg-warn-bg px-1.5 py-0.5 font-mono font-semibold text-[var(--warn-text)]">
+                      unavailable · Chưa nối API validation
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-text-muted">Hướng xử lý</span>
+                    <span className="text-text-secondary">
+                      Chạy pipeline validation OOS hoặc đồng bộ swap/funding trước khi đọc gate.
+                    </span>
+                  </div>
+                </div>
               </section>
             </>
           )}

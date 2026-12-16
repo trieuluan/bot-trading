@@ -112,8 +112,7 @@ const PAIR_RISK_ROWS: PairRiskRow[] = [
     evalLabel: 'unavailable · Thiếu swap lịch sử',
   },
   ...UNIFIED_PAIRS.filter(
-    (p) =>
-      !['NEAR_USDT', 'EURUSD', 'USDCHF', 'DOGE_USDT', 'XAUUSD'].includes(p.symbol),
+    (p) => !['NEAR_USDT', 'EURUSD', 'USDCHF', 'DOGE_USDT', 'XAUUSD'].includes(p.symbol),
   )
     .slice(0, 6)
     .map((p) => ({
@@ -131,18 +130,10 @@ const PAIR_RISK_ROWS: PairRiskRow[] = [
 
 function asNumeric(field: UnavailableField | undefined): number | null {
   if (!field || field.status === 'unavailable') return null;
-  return typeof field.value === 'number' && Number.isFinite(field.value)
-    ? field.value
-    : null;
+  return typeof field.value === 'number' && Number.isFinite(field.value) ? field.value : null;
 }
 
-function StatusPill({
-  tone,
-  label,
-}: {
-  tone: 'bull' | 'bear' | 'warn';
-  label: string;
-}) {
+function StatusPill({ tone, label }: { tone: 'bull' | 'bear' | 'warn'; label: string }) {
   if (tone === 'bull') {
     return (
       <span className="inline-flex items-center gap-1 rounded border border-bull-border bg-bull-bg px-2 py-0.5 font-mono text-[11px] font-semibold text-bull whitespace-nowrap">
@@ -226,11 +217,7 @@ export function RiskPage({
 
   const stopMgmt = demoHealth?.stop_management_available;
   const stopMgmtTone: 'bull' | 'bear' | 'warn' =
-    stopMgmt?.value === true
-      ? 'bull'
-      : stopMgmt?.value === false
-        ? 'bear'
-        : 'warn';
+    stopMgmt?.value === true ? 'bull' : stopMgmt?.value === false ? 'bear' : 'warn';
   const stopMgmtLabel =
     stopMgmt?.value === true
       ? 'stop_management: true'
@@ -321,7 +308,8 @@ export function RiskPage({
             Rủi Ro &amp; Portfolio Risk Gate (&le; 4.0%)
           </h1>
           <p className="mt-1 text-xs text-text-muted">
-            0.5%/lệnh · Lỗ ngày trần 5% UTC · Cụm BTC-beta &le; 3 · Notional &le; 2x (hard cap 3x) · Công tắc Start/Stop từng môi trường
+            0.5%/lệnh · Lỗ ngày trần 5% UTC · Cụm BTC-beta &le; 3 · Notional &le; 2x (hard cap 3x) ·
+            Công tắc Start/Stop từng môi trường
           </p>
         </div>
 
@@ -346,7 +334,8 @@ export function RiskPage({
         >
           <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
           <span>
-            <strong>Chưa đọc được telemetry C3:</strong> {apiError}. Giao diện giữ chế độ fail-closed và không giả lập số liệu live.
+            <strong>Chưa đọc được telemetry C3:</strong> {apiError}. Giao diện giữ chế độ
+            fail-closed và không giả lập số liệu live.
           </span>
         </div>
       )}
@@ -370,7 +359,8 @@ export function RiskPage({
             </strong>
             <span className="mt-0.5 block">
               HALT chỉ chặn mở mới trên Paper, Demo và Shadow;{' '}
-              <strong>vẫn giữ nguyên quản lý SL/TP bảo vệ</strong> cho vị thế đang mở. Cần Rearm thủ công 2 bước sau đối soát.
+              <strong>vẫn giữ nguyên quản lý SL/TP bảo vệ</strong> cho vị thế đang mở. Cần Rearm thủ
+              công 2 bước sau đối soát.
             </span>
           </div>
         </div>
@@ -401,6 +391,7 @@ export function RiskPage({
       {/* Environment Start / Stop Control Panel (S1/S2) */}
       <EnvironmentControlPanel
         controls={controls}
+        demoHealth={demoHealth}
         forexAccounts={forexAccounts}
         accountCapitals={accountCapitals}
         haltedAll={haltedAll}
@@ -620,9 +611,7 @@ export function RiskPage({
                   ? 'warn'
                   : 'bull';
             const pnlDiff =
-              t.equity !== null && t.baseline_equity !== null
-                ? t.equity - t.baseline_equity
-                : null;
+              t.equity !== null && t.baseline_equity !== null ? t.equity - t.baseline_equity : null;
 
             return (
               <article className="flex flex-col gap-3 rounded-xl border border-border-base bg-surface-1 p-4">
@@ -699,16 +688,13 @@ export function RiskPage({
                     <h3 className="font-display text-sm font-bold text-text-primary">
                       Cụm BTC-beta &amp; Notional Gộp
                     </h3>
-                    <StatusPill
-                      tone="bull"
-                      label={`${betaMaxUsed} / ${t.cluster.beta_max} cụm`}
-                    />
+                    <StatusPill tone="bull" label={`${betaMaxUsed} / ${t.cluster.beta_max} cụm`} />
                   </div>
 
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="font-mono text-base font-bold text-text-primary tabular-nums">
-                      Long {t.cluster.beta_long}/{t.cluster.beta_max} · Short{' '}
-                      {t.cluster.beta_short}/{t.cluster.beta_max}
+                      Long {t.cluster.beta_long}/{t.cluster.beta_max} · Short {t.cluster.beta_short}
+                      /{t.cluster.beta_max}
                     </span>
                     <span className="font-mono text-xs text-text-muted tabular-nums">
                       Notional {t.notional_ratio.toFixed(2)}x / {t.caps.gross_max.toFixed(1)}x
@@ -746,9 +732,7 @@ export function RiskPage({
             }
 
             const notionalProgress =
-              t.caps.gross_max > 0
-                ? Math.min(100, (t.notional_ratio / t.caps.gross_max) * 100)
-                : 0;
+              t.caps.gross_max > 0 ? Math.min(100, (t.notional_ratio / t.caps.gross_max) * 100) : 0;
             const isLive = selectedEnv === 'forex_live';
 
             return (
@@ -817,11 +801,12 @@ export function RiskPage({
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-text-secondary">SL gắn trên sàn Exness:</span>
                         <span className="font-mono font-semibold text-text-primary">
-                          {t.c6.sl_covered_count}/{t.c6.active_count} · Hủy intent: {intentCancelText}
+                          {t.c6.sl_covered_count}/{t.c6.active_count} · Hủy intent:{' '}
+                          {intentCancelText}
                         </span>
                       </div>
                       <div className="text-text-muted">
-                        Snapshot Live cũ #28000110257 (76.3%) được tách riêng khỏi Demo.
+                        Snapshot Live cũ (76.3%) được tách riêng khỏi Demo.
                       </div>
                     </>
                   )}
@@ -830,8 +815,8 @@ export function RiskPage({
                 <p className="mt-auto text-xs leading-relaxed text-text-muted">
                   {isLive
                     ? 'Start Live yêu cầu xác nhận 2 bước + gõ lại tên ở panel trên; khi tắt vẫn giữ SL/TP bảo vệ.'
-                    : demoHealth?.entry_authorization_reason ??
-                      'Kiểm tra C6 động do runner thực hiện trước mỗi lệnh Demo.'}
+                    : (demoHealth?.entry_authorization_reason ??
+                      'Kiểm tra C6 động do runner thực hiện trước mỗi lệnh Demo.')}
                 </p>
               </article>
             );

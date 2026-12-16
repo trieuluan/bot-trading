@@ -10,6 +10,8 @@ import {
   type RuntimeEnvId,
 } from '../../lib/c7-api';
 import { EnvironmentControlModal, getEnvironmentMeta } from './EnvironmentControlModal';
+import { EffectiveEntryStatus } from './EffectiveEntryStatus';
+import type { DemoHealthResponse } from '../../lib/c7-api';
 
 interface EnvironmentControlPanelProps {
   controls: RuntimeControlItem[];
@@ -19,6 +21,7 @@ interface EnvironmentControlPanelProps {
   forexAccounts?: ForexAccountsMap;
   accountCapitals?: AccountCapitalsMap;
   onRefresh: () => Promise<void> | void;
+  demoHealth: DemoHealthResponse | null;
 }
 
 const ENV_ORDER: RuntimeEnvId[] = ['futures_paper', 'forex_demo', 'forex_live'];
@@ -31,14 +34,19 @@ export function EnvironmentControlPanel({
   forexAccounts,
   accountCapitals,
   onRefresh,
+  demoHealth,
 }: EnvironmentControlPanelProps) {
   const { formatDateTime: fmtDateTime } = useTimezone();
   const [modalEnv, setModalEnv] = useState<RuntimeEnvId | null>(null);
   const [modalAction, setModalAction] = useState<'start' | 'stop'>('start');
 
   const controlMap = new Map(controls.map((c) => [c.environment, c]));
-  const demoOpen = Boolean(controlMap.get('forex_demo')?.enabled && controlMap.get('forex_demo')?.mode === 'open');
-  const liveOpen = Boolean(controlMap.get('forex_live')?.enabled && controlMap.get('forex_live')?.mode === 'open');
+  const demoOpen = Boolean(
+    controlMap.get('forex_demo')?.enabled && controlMap.get('forex_demo')?.mode === 'open',
+  );
+  const liveOpen = Boolean(
+    controlMap.get('forex_live')?.enabled && controlMap.get('forex_live')?.mode === 'open',
+  );
 
   function openModal(env: RuntimeEnvId, action: 'start' | 'stop') {
     setModalEnv(env);
@@ -56,7 +64,8 @@ export function EnvironmentControlPanel({
             Điều khiển Môi trường (Start / Stop)
           </h2>
           <p className="mt-0.5 text-xs text-text-muted">
-            Futures Paper chạy độc lập · Forex Demo và Forex Live loại trừ lẫn nhau (bật bên này tự tắt bên kia, điều khiển hoàn toàn trên UI).
+            Futures Paper chạy độc lập · Forex Demo và Forex Live loại trừ lẫn nhau (bật bên này tự
+            tắt bên kia, điều khiển hoàn toàn trên UI).
           </p>
         </div>
 
@@ -78,7 +87,8 @@ export function EnvironmentControlPanel({
         >
           <OctagonAlert size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
           <span>
-            <strong>HALT latch đang thắng công tắc:</strong> Toàn bộ lệnh mở mới đều bị chặn trên mọi môi trường dù công tắc bên dưới đang bật. Cần Rearm thủ công 2 bước để mở lại.
+            <strong>HALT latch đang thắng công tắc:</strong> Toàn bộ lệnh mở mới đều bị chặn trên
+            mọi môi trường dù công tắc bên dưới đang bật. Cần Rearm thủ công 2 bước để mở lại.
           </span>
         </div>
       )}
@@ -90,12 +100,13 @@ export function EnvironmentControlPanel({
         >
           <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
           <span>
-            <strong>Không tải được trạng thái công tắc (/api/controls):</strong> {error}. Giao diện giữ chế độ fail-closed và không giả lập trạng thái bật/tắt.
+            <strong>Không tải được trạng thái công tắc (/api/controls):</strong> {error}. Giao diện
+            giữ chế độ fail-closed và không giả lập trạng thái bật/tắt.
           </span>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
         {ENV_ORDER.map((envId) => {
           const meta = getEnvironmentMeta(envId, forexAccounts);
           const control = controlMap.get(envId);
@@ -124,9 +135,7 @@ export function EnvironmentControlPanel({
             <article
               key={envId}
               className={`flex flex-col gap-3 rounded-xl border p-4 ${
-                isLive
-                  ? 'border-bear-border bg-surface-2/70'
-                  : 'border-border-base bg-surface-2/40'
+                isLive ? 'border-bear-border bg-surface-2/70' : 'border-border-base bg-surface-2/40'
               }`}
             >
               <div className="flex items-start justify-between gap-2">
@@ -148,10 +157,16 @@ export function EnvironmentControlPanel({
                 <span
                   className={`inline-flex shrink-0 items-center rounded border px-2 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap ${badgeClass}`}
                 >
-                  {display.label}
+                  Công tắc: {display.isOpen ? (haltedAll ? 'ĐANG BẬT (Bị HALT đè)' : isLive ? 'ĐANG BẬT (TIỀN THẬT)' : 'ĐANG BẬT (OPEN)') : 'ĐANG DỪNG'}
                 </span>
               </div>
 
+              <EffectiveEntryStatus
+                environment={envId}
+                control={control}
+                haltedAll={haltedAll}
+                health={demoHealth}
+              />
               <div className="rounded-lg border border-border-subtle bg-surface-1 p-2.5 text-[11px] space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-text-muted">Equity hiện tại</span>
@@ -160,13 +175,17 @@ export function EnvironmentControlPanel({
                   </strong>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-text-muted">1 lệnh ({cap?.risk_per_trade_pct ?? 0.5}% risk)</span>
+                  <span className="text-text-muted">
+                    1 lệnh ({cap?.risk_per_trade_pct ?? 0.5}% risk)
+                  </span>
                   <span className="font-mono font-semibold text-text-primary tabular-nums">
                     {formatAccountMoney(cap?.risk_per_trade_amount, capCcy)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-text-muted">Trần mở cùng lúc ({cap?.risk_cap_pct ?? 4}%)</span>
+                  <span className="text-text-muted">
+                    Trần mở cùng lúc ({cap?.risk_cap_pct ?? 4}%)
+                  </span>
                   <span className="font-mono text-text-secondary tabular-nums">
                     {formatAccountMoney(cap?.risk_cap_amount, capCcy)}
                   </span>
@@ -182,18 +201,21 @@ export function EnvironmentControlPanel({
                 {display.state === 'running' ? (
                   display.haltedBlocked ? (
                     <span className="text-[var(--bear-text)]">
-                      Công tắc đang <strong>Đang chạy</strong> nhưng bị <strong>HALT chặn mở mới</strong> · vẫn giữ SL/TP.
+                      Công tắc đang <strong>Đang chạy</strong> nhưng bị{' '}
+                      <strong>HALT chặn mở mới</strong> · vẫn giữ SL/TP.
                     </span>
                   ) : isLive ? (
                     <span className="text-[var(--bear-text)]">
-                      Cảnh báo: đang mở quyền vào lệnh <strong>tiền thật</strong> trên Exness Live.
+                      Công tắc Live đang bật cho <strong>tiền thật</strong>; quyền mở mới cần xác
+                      minh riêng.
                     </span>
                   ) : (
-                    <span>Đang cho phép mở lệnh mới theo chiến thuật và risk gate.</span>
+                    <span>Công tắc đang bật; quyền mở mới cần xác minh qua các cổng an toàn.</span>
                   )
                 ) : display.state === 'manage_only' ? (
                   <span>
-                    <strong>Ngừng mở mới, vẫn giữ SL/TP</strong> (chế độ chỉ quản lý vị thế đang mở).
+                    <strong>Ngừng mở mới, vẫn giữ SL/TP</strong> (chế độ chỉ quản lý vị thế đang
+                    mở).
                   </span>
                 ) : display.state === 'stopped' ? (
                   <span>Đã dừng mở mới · vẫn giữ SL/TP bảo vệ.</span>

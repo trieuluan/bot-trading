@@ -98,8 +98,10 @@ export function computeNextCandleClose(
 
   return {
     remainingText: `${pad(hrs)}:${pad(mins)}:${pad(secs)}`,
-    nextCloseUtcIso: new Date(nextCloseSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
-    lastClosedUtcIso: new Date(lastClosedSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+    nextCloseUtcIso:
+      new Date(nextCloseSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+    lastClosedUtcIso:
+      new Date(lastClosedSec * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
     nextCloseSec,
     lastClosedSec,
     remainingSeconds: remaining,
@@ -225,10 +227,9 @@ export function subscribeLiveChartStream(
       const ask = asFiniteNumber(q?.ask);
       const price =
         pair.market === 'futures'
-          ? asFiniteNumber(q?.price) ?? bid
-          : bid ?? asFiniteNumber(q?.ask);
-      const spread =
-        bid !== null && ask !== null && ask >= bid ? ask - bid : null;
+          ? (asFiniteNumber(q?.price) ?? bid)
+          : (bid ?? asFiniteNumber(q?.ask));
+      const spread = bid !== null && ask !== null && ask >= bid ? ask - bid : null;
       const fundingRate = asFiniteNumber(q?.funding_rate);
       const tickTime = asFiniteNumber(q?.time);
 
@@ -339,9 +340,7 @@ export async function fetchWorkspaceCandles(
 
   if (!res.ok) {
     const err = await res.json().catch(() => null);
-    throw new Error(
-      err?.detail ?? `Không tải được nến ${pair.display} (${res.status})`,
-    );
+    throw new Error(err?.detail ?? `Không tải được nến ${pair.display} (${res.status})`);
   }
 
   const data = await res.json();
@@ -352,9 +351,7 @@ export async function fetchWorkspaceCandles(
   const nowSec = Math.floor(Date.now() / 1000);
   const isStale = lastCandleTime !== null && nowSec - lastCandleTime > Math.max(stepSec * 3, 3600);
   const backfillAvailable =
-    typeof data.backfill_available === 'boolean'
-      ? data.backfill_available
-      : true;
+    typeof data.backfill_available === 'boolean' ? data.backfill_available : true;
   const hasMore = Boolean(data.has_more) && (rawCandles.length > 0 || backfillAvailable);
   const rawNextBefore =
     typeof data.next_before === 'number'
@@ -420,10 +417,9 @@ export interface OrderReplayCandlesResponse {
 export async function fetchUnifiedOrderCandles(
   orderId: string,
 ): Promise<OrderReplayCandlesResponse> {
-  const res = await fetch(
-    `/api/orders/unified/${encodeURIComponent(orderId)}/candles`,
-    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
-  );
+  const res = await fetch(`/api/orders/unified/${encodeURIComponent(orderId)}/candles`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   if (!res.ok) {
     throw new Error(`Không tải được nến replay cho lệnh (${res.status})`);
   }
@@ -433,19 +429,16 @@ export async function fetchUnifiedOrderCandles(
 export async function fetchAnalyticsSummary(
   environment = 'all',
 ): Promise<AnalyticsSummaryResponse> {
-  const res = await fetch(
-    `/api/analytics/summary?environment=${encodeURIComponent(environment)}`,
-    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
-  );
+  const res = await fetch(`/api/analytics/summary?environment=${encodeURIComponent(environment)}`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   if (!res.ok) {
     throw new Error(`Không tải được tóm tắt hiệu suất (${res.status})`);
   }
   return res.json();
 }
 
-export async function fetchPortfolioOverview(
-  environment = 'all',
-): Promise<{
+export async function fetchPortfolioOverview(environment = 'all'): Promise<{
   environment: string;
   accounts: PortfolioAccountSummary[];
   aggregation: string;
@@ -475,6 +468,7 @@ export interface DemoHealthResponse {
   intent_cancellation_rate: UnavailableField;
   entry_authorized: boolean;
   entry_authorization_reason: string;
+  as_of?: number | null;
 }
 
 export interface RiskChallengeResponse {

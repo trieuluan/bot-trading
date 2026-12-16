@@ -83,9 +83,7 @@ export function summarizeFilteredOrders(orders: UnifiedOrderRow[]): {
     }
     const fee = typeof o.fee === 'number' && Number.isFinite(o.fee) ? o.fee : null;
     const funding =
-      typeof o.funding === 'number' && Number.isFinite(o.funding)
-        ? Math.abs(o.funding)
-        : 0;
+      typeof o.funding === 'number' && Number.isFinite(o.funding) ? Math.abs(o.funding) : 0;
     if (fee !== null) {
       feeSum += fee + funding;
       knownFeeCount += 1;
@@ -108,10 +106,7 @@ export function formatOrderTimestamp(
   return formatDateTime(unixSec, mode, { timeZone });
 }
 
-export function formatUsdSigned(
-  value: number | null | undefined,
-  signed = false,
-): string {
+export function formatUsdSigned(value: number | null | undefined, signed = false): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value).toLocaleString('en-US', {
     minimumFractionDigits: 2,
@@ -123,7 +118,7 @@ export function formatUsdSigned(
 }
 
 export function formatPriceValue(value: number | null | undefined): string {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return 'null';
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'Chưa có dữ liệu';
   if (Math.abs(value) >= 1000) return value.toFixed(1);
   if (Math.abs(value) >= 10) return value.toFixed(2);
   if (Math.abs(value) >= 2) return value.toFixed(3);
@@ -131,12 +126,29 @@ export function formatPriceValue(value: number | null | undefined): string {
 }
 
 export function isLowSampleAccount(
-  account: Pick<PortfolioAccountSummary, 'low_sample' | 'independent_sample_count' | 'closed_trades'>,
+  account: Pick<
+    PortfolioAccountSummary,
+    'low_sample' | 'independent_sample_count' | 'closed_trades'
+  >,
   threshold = 100,
 ): boolean {
   if (account.low_sample === true) return true;
   const count = account.independent_sample_count ?? account.closed_trades;
   return count < threshold;
+}
+
+export function sampleWarning(
+  account: Pick<PortfolioAccountSummary, 'independent_sample_count' | 'closed_trades'>,
+  threshold: number,
+): string {
+  const count = account.independent_sample_count;
+  if (count != null && count < threshold)
+    return `Cảnh báo mẫu thấp: ${count} sự kiện độc lập < ${threshold} — chưa đủ kết luận thống kê.`;
+  if (count == null && account.closed_trades < threshold)
+    return `${account.closed_trades} lệnh đóng < ${threshold} · Chưa xác minh số sự kiện độc lập (yêu cầu ≥ ${threshold} mẫu độc lập).`;
+  return count == null
+    ? `${account.closed_trades} lệnh đóng · Chưa xác minh số sự kiện độc lập (yêu cầu ≥ ${threshold} mẫu độc lập).`
+    : `Số sự kiện độc lập: ${count} · Trạng thái mẫu cần xác minh thêm.`;
 }
 
 export function formatExpectancyR(value: number | null | undefined): string {
@@ -184,7 +196,8 @@ export const DEMO_UNIFIED_ORDERS: UnifiedOrderRow[] = [
     r_multiple: null,
     opened_at: 1765180800,
     closed_at: null,
-    reason: 'Donchian H4 phá Low20 (3.004). SL 2×ATR = 3.058, TP = null (thoát theo kênh 10 nến). Size 458 NEAR theo risk 0.5% ($28.46).',
+    reason:
+      'Donchian H4 phá Low20 (3.004). SL 2×ATR = 3.058, TP = null (thoát theo kênh 10 nến). Size 458 NEAR theo risk 0.5% ($28.46).',
   },
   {
     id: 'forex_broker:30000149831:EX-DEMO-88',
@@ -208,7 +221,8 @@ export const DEMO_UNIFIED_ORDERS: UnifiedOrderRow[] = [
     r_multiple: 0.19,
     opened_at: 1765180800,
     closed_at: null,
-    reason: 'EMA50 < EMA200 trên H4, pullback chạm EMA50 và đóng nến dưới EMA50. SL 2×ATR, TP cố định 2R.',
+    reason:
+      'EMA50 < EMA200 trên H4, pullback chạm EMA50 và đóng nến dưới EMA50. SL 2×ATR, TP cố định 2R.',
   },
   {
     id: 'futures_paper:131',
@@ -256,7 +270,8 @@ export const DEMO_UNIFIED_ORDERS: UnifiedOrderRow[] = [
     r_multiple: 2.0,
     opened_at: 1764849600,
     closed_at: 1764936000,
-    reason: 'Chốt TP 2R theo quy tắc EMA Pullback H4. Chi phí swap lịch sử chưa có provenance đầy đủ.',
+    reason:
+      'Chốt TP 2R theo quy tắc EMA Pullback H4. Chi phí swap lịch sử chưa có provenance đầy đủ.',
   },
   {
     id: 'forex_shadow:exness_forex:donchian:1764921600',
@@ -280,7 +295,8 @@ export const DEMO_UNIFIED_ORDERS: UnifiedOrderRow[] = [
     r_multiple: 1.18,
     opened_at: 1764921600,
     closed_at: 1764979200,
-    reason: 'Shadow Channel Exit: đóng nến H4 vượt kênh 10 nến ngược chiều. Chỉ ghi trace, không gửi lệnh.',
+    reason:
+      'Shadow Channel Exit: đóng nến H4 vượt kênh 10 nến ngược chiều. Chỉ ghi trace, không gửi lệnh.',
   },
   {
     id: 'forex_broker:28000110257:EX-LIVE-402',
@@ -304,7 +320,8 @@ export const DEMO_UNIFIED_ORDERS: UnifiedOrderRow[] = [
     r_multiple: -1.0,
     opened_at: 1764705600,
     closed_at: 1764748800,
-    reason: 'Lịch sử Exness Live chỉ đọc (tài khoản đã dừng mở mới). Phí/swap broker chưa xác minh.',
+    reason:
+      'Lịch sử Exness Live chỉ đọc (tài khoản đã dừng mở mới). Phí/swap broker chưa xác minh.',
   },
   {
     id: 'futures_paper:128',

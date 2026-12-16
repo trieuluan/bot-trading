@@ -12,6 +12,7 @@ import { ScrollReveal } from '../components/sen/ScrollReveal';
 import { ThinkingStatus } from '../components/sen/ThinkingStatus';
 import { DemoHealthCard } from '../components/shell/DemoHealthCard';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
+import { EffectiveEntryStatus } from '../components/shell/EffectiveEntryStatus';
 import {
   fetchDemoHealth,
   formatAccountMoney,
@@ -127,6 +128,7 @@ export function ShellPageContent({
   const meta = PAGE_TITLES[page];
   const [focusedOrder, setFocusedOrder] = useState<UnifiedOrderRow | null>(null);
   const [ordersSymbolQuery, setOrdersSymbolQuery] = useState<string | null>(null);
+  const [dataFilter, setDataFilter] = useState<{ symbol: string; timeframe: number } | null>(null);
   const [demoHealth, setDemoHealth] = useState<DemoHealthResponse | null>(null);
   const [demoLoading, setDemoLoading] = useState(false);
   const [demoError, setDemoError] = useState<string | null>(null);
@@ -341,11 +343,20 @@ export function ShellPageContent({
   }
 
   if (page === 'data') {
-    return <DataCoveragePage envFilter={envFilter} />;
+    return <DataCoveragePage envFilter={envFilter} initialFilter={dataFilter} />;
   }
 
   if (page === 'system') {
-    return <SystemPage haltedAll={haltedAll} onNavigate={onNavigate} />;
+    return (
+      <SystemPage
+        haltedAll={haltedAll}
+        onNavigate={onNavigate}
+        onOpenData={(symbol, timeframe) => {
+          setDataFilter({ symbol, timeframe });
+          onNavigate('data');
+        }}
+      />
+    );
   }
 
   if (page === 'overview') {
@@ -398,8 +409,8 @@ export function ShellPageContent({
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-bear-border bg-bear-bg px-4 py-3 text-xs text-[var(--bear-text)]">
             <div className="flex items-center gap-2">
               <OctagonAlert size={17} className="shrink-0" aria-hidden="true" />
-              <strong>HỆ THỐNG ĐANG HALT KHẨN CẤP:</strong>
-              <span>Toàn bộ lệnh mới trên Paper, Demo và Shadow đã bị khóa.</span>
+              <strong>HALT LATCH ĐANG KÍCH HOẠT:</strong>
+              <span>Khóa mở lệnh mới trên Paper, Demo và Shadow; vẫn giữ SL/TP bảo vệ.</span>
             </div>
             <button
               type="button"
@@ -415,7 +426,7 @@ export function ShellPageContent({
         <ScrollReveal>
           <section
             aria-label="Tổng quan 4 môi trường"
-            className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4"
+            className="grid grid-cols-1 gap-3 xl:grid-cols-2"
           >
             <article className="flex flex-col gap-2.5 rounded-xl border border-border-base bg-surface-1 p-4">
               <div className="flex items-start justify-between gap-2">
@@ -423,8 +434,17 @@ export function ShellPageContent({
                   <h2 className="text-sm font-semibold text-text-primary">MEXC Futures Paper</h2>
                   <p className="text-[11px] text-text-muted">Ví ảo #1 · 10 cặp Perpetual · USDT</p>
                 </div>
-                <EnvironmentBadge env="paper" label={paperDisplay.shortLabel.toUpperCase()} />
+                <EnvironmentBadge
+                  env={paperDisplay.isOpen ? (haltedAll ? 'stopped' : 'paper') : 'stopped'}
+                  label={`Công tắc: ${paperDisplay.isOpen ? (haltedAll ? 'ĐANG BẬT (Bị HALT đè)' : 'ĐANG BẬT (OPEN)') : 'ĐANG DỪNG'}`}
+                />
               </div>
+              <EffectiveEntryStatus
+                environment="futures_paper"
+                control={controls.find((c) => c.environment === 'futures_paper')}
+                haltedAll={haltedAll}
+                health={demoHealth}
+              />
               <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
                 <div className="text-[11px] text-text-muted">Equity hiện tại</div>
                 <div className="mt-0.5 font-mono text-xl font-bold text-text-primary tabular-nums">
@@ -475,10 +495,16 @@ export function ShellPageContent({
                   </p>
                 </div>
                 <EnvironmentBadge
-                  env={demoDisplay.isOpen ? 'demo' : 'stopped'}
-                  label={demoDisplay.shortLabel.toUpperCase()}
+                  env={demoDisplay.isOpen && !haltedAll ? 'demo' : 'stopped'}
+                  label={`Công tắc: ${demoDisplay.isOpen ? (haltedAll ? 'ĐANG BẬT (Bị HALT đè)' : 'ĐANG BẬT (OPEN)') : 'ĐANG DỪNG'}`}
                 />
               </div>
+              <EffectiveEntryStatus
+                environment="forex_demo"
+                control={controls.find((c) => c.environment === 'forex_demo')}
+                haltedAll={haltedAll}
+                health={demoHealth}
+              />
               <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
                 <div className="text-[11px] text-text-muted">Equity hiện tại</div>
                 <div className="mt-0.5 font-mono text-xl font-bold text-text-primary tabular-nums">
@@ -548,16 +574,27 @@ export function ShellPageContent({
             <article className="flex flex-col gap-2.5 rounded-xl border border-bear-border/80 bg-surface-1 p-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h2 className="text-sm font-semibold text-text-primary">Exness Forex Live</h2>
+                    <span className="inline-flex items-center gap-1 rounded border border-[var(--accent-danger)] bg-bear-bg px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wide text-[var(--bear-text)]">
+                      TIỀN THẬT
+                    </span>
+                  </div>
                   <p className="text-[11px] text-text-muted">
                     #{liveAcctId} · Tiền thật · Xác nhận 2 bước
                   </p>
                 </div>
                 <EnvironmentBadge
                   env={liveDisplay.isOpen && !haltedAll ? 'live' : 'stopped'}
-                  label={liveDisplay.shortLabel.toUpperCase()}
+                  label={`Công tắc: ${liveDisplay.isOpen ? (haltedAll ? 'ĐANG BẬT (Bị HALT đè)' : 'ĐANG BẬT (TIỀN THẬT)') : 'ĐANG DỪNG'}`}
                 />
               </div>
+              <EffectiveEntryStatus
+                environment="forex_live"
+                control={controls.find((c) => c.environment === 'forex_live')}
+                haltedAll={haltedAll}
+                health={demoHealth}
+              />
               <div className="rounded-lg border border-border-subtle bg-surface-2 px-3 py-2">
                 <div className="text-[11px] text-text-muted">Equity hiện tại</div>
                 <div className="mt-0.5 font-mono text-xl font-bold text-text-primary tabular-nums">

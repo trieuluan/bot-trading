@@ -23,6 +23,7 @@ import type { UnavailableField } from '../types/brain';
 
 interface DataCoveragePageProps {
   envFilter: EnvFilter;
+  initialFilter?: { symbol: string; timeframe: number } | null;
 }
 
 function formatYearsSpan(minSec: number | null, maxSec: number | null): string {
@@ -67,7 +68,7 @@ function CapabilityBadge({ field }: { field: UnavailableField | undefined }) {
   );
 }
 
-export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
+export function DataCoveragePage({ envFilter, initialFilter }: DataCoveragePageProps) {
   const {
     activeOffsetLabel,
     formatDateOnly: fmtDateOnly,
@@ -77,8 +78,16 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [venueFilter, setVenueFilter] = useState<'all' | 'mexc' | 'exness'>('all');
-  const [tfFilter, setTfFilter] = useState<'all' | 'M15' | 'H4' | 'D1'>('all');
-  const [search, setSearch] = useState('');
+  const [tfFilter, setTfFilter] = useState<'all' | 'M15' | 'H4' | 'D1'>(
+    initialFilter?.timeframe === 900
+      ? 'M15'
+      : initialFilter?.timeframe === 14400
+        ? 'H4'
+        : initialFilter?.timeframe === 86400
+          ? 'D1'
+          : 'all',
+  );
+  const [search, setSearch] = useState(initialFilter?.symbol ?? '');
 
   const loadCoverage = useCallback(async () => {
     setLoading(true);
@@ -392,7 +401,12 @@ export function DataCoveragePage({ envFilter }: DataCoveragePageProps) {
             <div className="border-b border-border-base bg-surface-2 px-4 py-2 text-right text-xs text-text-secondary lg:hidden">
               ← Vuốt ngang để xem toàn bộ bảng →
             </div>
-            <div role="region" aria-label="Bảng độ phủ nến, cuộn ngang" tabIndex={0} className="overflow-x-auto">
+            <div
+              role="region"
+              aria-label="Bảng độ phủ nến, cuộn ngang"
+              tabIndex={0}
+              className="overflow-x-auto"
+            >
               <table className="w-full min-w-[900px] border-collapse text-left text-xs lg:min-w-0">
                 <thead>
                   <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold text-text-muted">
