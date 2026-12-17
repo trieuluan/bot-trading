@@ -1,5 +1,6 @@
 """Operational status; returns `unavailable` until runner/C3 telemetry exists."""
 
+import hashlib
 import os
 import re
 import time
@@ -473,12 +474,34 @@ def runner_status():
     now = int(time.time())
     with Session() as session:
         accounts = _runner_accounts(session)
+        positions = session.scalars(select(RunnerPosition).where(
+            RunnerPosition.account.in_(accounts), RunnerPosition.venue == "exness", RunnerPosition.status == "open"
+        )).all()
+        stop_alerts = []
+        for pos in positions:
+            plan = pos.execution_plan or {}
+            for pid, kinds in (plan.get("exness_stop_alerts") or {}).items():
+                item = (plan.get("exness_stop_intents") or {}).get(pid)
+                if not item or not isinstance(kinds, dict):
+                    continue
+                seen = (plan.get("exness_stop_seen") or {}).get(pid, {})
+                from .runner_stop import age_ref
+                ref = age_ref(item, seen)
+                if not isinstance(ref, (int, float)):
+                    continue
+                token_hash = hashlib.sha256(str(item.get("token", "")).encode()).hexdigest()
+                for kind, alert in kinds.items():
+                    if (kind in ("no_opid", "trail_stall") and isinstance(alert, dict)
+                            and alert.get("token_hash") == token_hash):
+                        stop_alerts.append({"symbol": pos.symbol, "pid": pid, "kind": kind, "age_s": max(0, int(now - ref))})
         beats = [b for b in session.scalars(select(RunnerHeartbeat)).all() if _worker_account(b.worker) in accounts]
         if not beats:
-            return {
+            result = {
                 key: unavailable("R runner", "R telemetry not available")
                 for key in ("heartbeat", "candle_lag", "stale_quote", "missing_candle", "missing_candle_details", "queue", "worker_status")
             }
+            result["stop_alerts"] = stop_alerts
+            return result
         max_beat = max(int(b.beat_at) for b in beats)
         lags = [int(b.lag_seconds) for b in beats if b.lag_seconds is not None]
         max_lag = max(lags) if lags else 0
@@ -508,6 +531,7 @@ def runner_status():
                             "candle_close": row.candle_close, "missing_candles": gaps})
         online = now - max_beat <= 120
         return {
+            "stop_alerts": stop_alerts,
             "heartbeat": _observed(max_beat, "runner_heartbeats", max_beat, f"{len(beats)} targets"),
             "candle_lag": _observed(max_lag, "runner_heartbeats", max_beat, "max lag seconds"),
             "stale_quote": _observed(stale_quotes, "runner_heartbeats", max_beat, f"{stale_quotes} targets stale"),

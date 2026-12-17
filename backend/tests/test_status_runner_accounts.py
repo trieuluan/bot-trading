@@ -90,7 +90,8 @@ def test_empty_after_filter_is_unavailable(monkeypatch):
                                 lag_seconds=0, stop_capable=True, issues=[]))
     _set_env(monkeypatch, "demo")
     body = _client().get("/api/system/runner").json()
-    assert all(item["status"] == "unavailable" for item in body.values())
+    assert body["stop_alerts"] == []
+    assert all(item["status"] == "unavailable" for key, item in body.items() if key != "stop_alerts")
     _clear()
 
 def test_missing_candle_details_use_candle_close_window(monkeypatch):

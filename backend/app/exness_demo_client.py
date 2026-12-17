@@ -170,7 +170,7 @@ class ExnessDemoClient:
 
     def mutate(self, method, key, body=None, position_id=None, quote=None,
                quote_source=None, condition=None, on_submit=None, build=None, order_id=None, on_not_sent=None,
-               expected_position_id=None):
+               expected_position_id=None, expected_prior_stop=None):
         self.last_submission = None
         self.require_mutation_enabled(method, build, on_submit)
         if method not in ("POST", "DELETE", "PATCH") or not isinstance(key, str) or not key:
@@ -222,6 +222,8 @@ class ExnessDemoClient:
                 raise ExnessError("No active protection to modify")
             stop = positive_decimal(body["stop_loss_price"])
             old = positive_decimal(order.get("stop_loss_price"))
+            if expected_prior_stop is not None and old != positive_decimal(expected_prior_stop):
+                raise ExnessError("SL changed after owner confirmation")
             if not (old < stop < Decimal(str(quote["bid"])) if position["direction"] == "buy"
                     else Decimal(str(quote["ask"])) < stop < old):
                 raise ExnessError("SL update would loosen protection or cross market")
@@ -252,8 +254,11 @@ class ExnessDemoClient:
         finally:
             self.api.next_request = time.monotonic() + self.api.request_interval
         if response.status_code != 202:
-            raise ExnessError(f"Mutation HTTP {response.status_code}; reconcile before retry")
-        return response.json()
+            raise ExnessError(f"Mutation HTTP {response.status_code}; reconcile before retry", status_code=response.status_code)
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ExnessError("Mutation response is not JSON; reconcile before retry", status_code=202) from exc
 
 
 class ExnessLiveClient(ExnessDemoClient):

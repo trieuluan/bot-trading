@@ -17,8 +17,9 @@ CONFIG_TTL = 600
 
 
 class ExnessError(RuntimeError):
-    def __init__(self, message, retry_after=60, rate_limited=False, account_blocked=False):
+    def __init__(self, message, retry_after=60, rate_limited=False, account_blocked=False, status_code=None):
         super().__init__(message)
+        self.status_code = status_code
         self.retry_after = retry_after
         self.rate_limited = rate_limited
         self.account_blocked = account_blocked

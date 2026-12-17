@@ -4,17 +4,20 @@ MexcPaperBroker: Futures MEXC paper wallet. ExnessDemoBroker: Exness via ExnessD
 mutation still needs the EXNESS_* env flags). Neither adds or removes any Live guard.
 """
 
+import logging
 import math
 import time
 from datetime import datetime
 import uuid
 from decimal import ROUND_DOWN, Decimal
 
+import httpx
 from sqlalchemy import select
 
 from .db import ExnessDeal, PaperCommand, PaperTrade, RunnerPosition, Session
+from .exness import ExnessError
 from .exness_demo_client import positive_decimal
-from .runner_stop import StopChanges
+from .runner_stop import StopChanges, classify_ack, classify
 
 
 def _cmd_id(key, action="open"):
@@ -588,7 +591,15 @@ class ExnessDemoBroker:
                 mapping[pid_val] = row
             return mapping
 
-        snap = self.client.snapshot()
+        fetched_at = time.time()
+        try:
+            snap = self.client.snapshot()
+        except Exception:
+            return {"updated": False, "confirmed": False, "reason": "snapshot_unavailable", "confirmed_patches": []}
+        if (not isinstance(snap, dict) or not isinstance(snap.get("positions"), list)
+                or not isinstance(snap.get("orders"), list)
+                or any(not isinstance(row, dict) for row in snap["positions"] + snap["orders"])):
+            return {"updated": False, "confirmed": False, "reason": "invalid_snapshot", "confirmed_patches": []}
         open_map = _open_map(snap)
         if open_map is None:
             return {
@@ -603,10 +614,37 @@ class ExnessDemoBroker:
         if not getattr(self.client, "is_live", False):
             changes = StopChanges(pos.id, str(self.client.api.account_id), key, symbol, side)
         held = changes.pending() if changes else {}
+        if changes and held:
+            try:
+                changes.observe(held)
+            except Exception:
+                logging.getLogger(__name__).warning("runner_stop_observe_failed position_id=%s", pos.id)
+        originally_held = set(held)
+        if changes and held:
+            with Session() as session:
+                current = session.get(RunnerPosition, pos.id)
+                current_plan = current.execution_plan or {}
+            for pid, item in held.items():
+                if item.get("operation_id"):
+                    continue
+                seen = (current_plan.get("exness_stop_seen") or {}).get(pid, {})
+                closed = False
+                if pid not in open_map:
+                    now = int(time.time())
+                    base = int(opened_at or now)
+                    closed = self._is_leg_confirmed_closed(pid, symbol=symbol, side=side,
+                              search_start=max(1, base - 86400), search_end=max(now + 60, base + 14 * 86400))
+                branch, evidence = classify(item, snap, fetched_at, pid=pid, symbol=symbol,
+                                             side=side, seen=seen, closed=closed)
+                if branch == "A":
+                    changes.settle(pid, item, item["order"], evidence, allow_better=True)
+                elif branch == "C":
+                    changes.drop_closed(pid, item)
+            held = changes.pending()
         updated_cnt = 0
         patched_old_sl: dict[str, float] = {}
         for pid in pids:
-            if pid in held or pid not in open_map:
+            if pid in held or pid in originally_held or pid not in open_map:
                 continue
             sltps = [
                 row
@@ -628,11 +666,40 @@ class ExnessDemoBroker:
                 side == "short" and target_sl >= old_sl - 1e-9
             ):
                 continue
-            request_key = f"{key}:{pid}:sl:{fmt_stop}"
+            if changes:
+                with Session() as session:
+                    latest = session.get(RunnerPosition, pos.id)
+                    plan = latest.execution_plan or {}
+            release_n = (plan.get("exness_stop_release_n") or {}).get(pid, 0)
+            guard = (plan.get("exness_stop_release_guards") or {}).get(pid)
+            if guard and (old_sl != guard.get("stop") or target_sl != guard.get("target")):
+                continue
+            request_key = f"{key}:{pid}:sl:{fmt_stop}" + (f":r{release_n}" if release_n else "")
             options = {}
             if changes:
-                claim, cancel, acknowledge = changes.callbacks(pid, str(sltp["order_id"]), target_sl, request_key)
+                claim, cancel, acknowledge = changes.callbacks(pid, str(sltp["order_id"]), target_sl, request_key, expected_guard=guard)
                 options = dict(on_submit=claim, on_not_sent=cancel, expected_position_id=pid)
+                if guard:
+                    options["expected_prior_stop"] = guard["stop"]
+            def record(reason, *, response=None, exc=None):
+                if not changes:
+                    return
+                status_code = (getattr(exc, "status_code", None) or 202) if reason == "ack_error" else (getattr(exc, "status_code", None) if exc else 202)
+                keys = sorted(k for k in response if isinstance(k, str)) if isinstance(response, dict) else []
+                # Response names and status are untrusted: avoid persisting arbitrary secrets.
+                safe_keys = [k for k in keys if k in {"status", "operation_id", "client_request_id"}]
+                status = response.get("status") if isinstance(response, dict) else None
+                status = status if status in ("accepted", "confirmed", "rejected", "failed", "pending") else None
+                try:
+                    changes.record_attempt(pid, claim.token, reason, status_code=status_code,
+                                           resp_keys=safe_keys, status=status,
+                                           exc_type=type(exc).__name__ if exc else None)
+                except Exception:
+                    logging.getLogger(__name__).warning("runner_stop_attempt_record_failed position_id=%s pid=%s", pos.id, pid)
+                logging.getLogger(__name__).info(
+                    "runner_stop_attempt position_id=%s pid=%s reason=%s status_code=%s resp_keys=%s",
+                    pos.id, pid, reason, status_code, ",".join(safe_keys))
+
             try:
                 response = self.client.mutate(
                     "PATCH", request_key, **options,
@@ -640,9 +707,18 @@ class ExnessDemoBroker:
                     order_id=str(sltp["order_id"]),
                     quote_source=self._quote_source(symbol),
                 )
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                reason = "parse_error" if status_code == 202 else ("http_non_202" if status_code else
+                         "transport_unknown" if isinstance(exc, ExnessError) and isinstance(exc.__cause__, httpx.HTTPError) else "mutate_error")
+                record(reason, exc=exc)
+                continue
+            try:
                 if changes:
                     acknowledge(response)
-            except Exception:
+                    record(classify_ack(response, request_key), response=response)
+            except Exception as exc:
+                record("ack_error", response=response, exc=exc)
                 continue
             updated_cnt += 1
             patched_old_sl[pid] = old_sl

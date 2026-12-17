@@ -29,6 +29,7 @@ from .db import (
     RunnerEvaluation,
     RunnerHeartbeat,
     RunnerPosition,
+    WorkspaceCandle,
 )
 from .evaluation_trace import label_closed_order, persist_evaluation
 from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry
@@ -38,6 +39,7 @@ from .notifications import (
     notify_runner_open,
     notify_runner_partial,
     notify_runner_stop_update,
+    notify_runner_stop_alert,
 )
 from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit, check_admission
 from .risk_halt import require_entries_allowed
@@ -872,6 +874,11 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
                 return False
     except Exception:
         return False
+    should_notify = res.get("updated") is True if pos["venue"] in ("exness", "mexc") else True
+    return _commit_stop(pos, next_stop, new_stop, trail_activated, should_notify, now)
+
+
+def _commit_stop(pos, next_stop, new_stop, trail_activated, notify, now):
     with _locked(pos["account"]) as conn:
         cur = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().first()
         if not cur or cur["status"] != "open":
@@ -896,11 +903,7 @@ def _apply_trailing_stop(pos, new_stop, broker, *, trail_activated=True, now=Non
             .where(POS.c.id == pos["id"], POS.c.status == "open")
             .values(stop=next_stop, execution_plan=plan)
         )
-        should_notify = (
-            res.get("updated") is True or had_pending
-            if pos["venue"] in ("exness", "mexc")
-            else True
-        )
+        should_notify = notify or (had_pending and pos["venue"] in ("exness", "mexc"))
         if upd.rowcount == 1 and should_notify:
             with OrmSession(bind=conn) as s:
                 notify_runner_stop_update(s, cur, float(cur["stop"]), next_stop, _now(now))
@@ -1042,6 +1045,62 @@ def _partial(pos, broker, now, *, recover_only=False):
     return {"status": "partial_closed", "position_id": pos["id"], "realized_net": result.get("realized_net")}
 
 
+def _observe_stop_alerts(pos, now):
+    from .runner_stop import StopChanges, STOP_INTENT_NO_OPID_ALERT_S, TRAIL_STALL_H4_BARS, age_ref
+
+    intents = (pos.get("execution_plan") or {}).get("exness_stop_intents") or {}
+    if not intents:
+        return
+    changes = StopChanges(pos["id"], pos["account"], pos["order_id"], pos["symbol"], pos["side"])
+    changes.observe(intents, now)
+    with _locked(pos["account"]) as conn:
+        cur = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "open")).mappings().first()
+        if not cur:
+            return
+        plan = dict(cur.get("execution_plan") or {})
+        alerts = dict(plan.get("exness_stop_alerts") or {})
+        seen = plan.get("exness_stop_seen") or {}
+        changed = False
+        with OrmSession(bind=conn) as session:
+            for pid, item in (plan.get("exness_stop_intents") or {}).items():
+                token = item.get("token")
+                if not isinstance(token, str):
+                    continue
+                token_hash = hashlib.sha256(token.encode()).hexdigest()
+                observation = seen.get(pid) or {}
+                claimed = item.get("claimed_at")
+                if type(claimed) is int and 0 < claimed <= now:
+                    first = age_ref(item, observation)
+                elif not claimed and observation.get("token_hash") == token_hash and type(observation.get("first_seen_at")) is int:
+                    first = age_ref(item, observation)
+                else:
+                    continue
+                kinds = []
+                if not item.get("operation_id") and now - first >= STOP_INTENT_NO_OPID_ALERT_S:
+                    kinds.append("no_opid")
+                candle_start = (first // 14400 + 1) * 14400
+                closed_candles = session.execute(select(WorkspaceCandle.time).where(
+                    WorkspaceCandle.workspace_id == "exness_forex", WorkspaceCandle.symbol == pos["symbol"],
+                    WorkspaceCandle.timeframe == "4h", WorkspaceCandle.price_type == "bid",
+                    WorkspaceCandle.time >= candle_start, WorkspaceCandle.time <= now - 14400,
+                ).limit(TRAIL_STALL_H4_BARS)).all()
+                if len(closed_candles) >= TRAIL_STALL_H4_BARS:
+                    kinds.append("trail_stall")
+                per_pid = dict(alerts.get(pid) or {})
+                for kind in kinds:
+                    if (per_pid.get(kind) or {}).get("token_hash") == token_hash:
+                        continue
+                    per_pid[kind] = {"at": now, "token_hash": token_hash}
+                    notify_runner_stop_alert(session, cur, pid, kind, token_hash, now)
+                    changed = True
+                if kinds:
+                    alerts[pid] = per_pid
+            if changed:
+                plan["exness_stop_alerts"] = alerts
+                conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "open").values(execution_plan=plan))
+                session.flush()
+
+
 def recover(account, broker, now=None, *, entry_context=None):
     """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings/stagings."""
     now = _now(now)
@@ -1061,6 +1120,11 @@ def recover(account, broker, now=None, *, entry_context=None):
                     p["id"], p["venue"], result.get("reason", "unknown"),
                 )
             continue
+        if p["status"] == "open" and p["venue"] == "exness":
+            try:
+                _observe_stop_alerts(p, now)
+            except Exception:
+                logging.getLogger(__name__).warning("runner_stop_observation_failed position_id=%s", p["id"])
         try:
             found = broker.find_order(p["order_id"])
         except Exception:

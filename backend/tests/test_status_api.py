@@ -25,7 +25,8 @@ def test_missing_components_are_not_halted_or_healthy():
     risk = api.get('/api/risk/status').json()
     assert all(item['value'] is None and item['status'] == 'unavailable' for item in risk.values())
     runner = api.get('/api/system/runner').json()
-    assert all(item['value'] is None and item['status'] == 'unavailable' for item in runner.values())
+    assert runner['stop_alerts'] == []
+    assert all(item['value'] is None and item['status'] == 'unavailable' for key, item in runner.items() if key != 'stop_alerts')
     demo = api.get('/api/system/demo-health').json()
     assert demo['stop_management_available']['value'] is None
     assert demo['intent_cancellation_rate']['value'] is None

@@ -383,6 +383,17 @@ def notify_runner_leg_stop_update(session, pos, leg: dict, now: int):
     ]))
 
 
+def notify_runner_stop_alert(session, pos, pid, kind, token_hash, now):
+    identity = hashlib.sha256(f"{pos['id']}:{pid}:{kind}:{token_hash[:8]}".encode()).hexdigest()
+    label = "Không nhận operation ID" if kind == "no_opid" else "Dời SL chưa xác nhận sau nến H4"
+    queue(session, f"runner:stop-alert:{identity}", "\n".join([
+        f"<b>CẢNH BÁO SL</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(_runner_env_tag(pos['venue'], pos['account']))}]</b>",
+        f"{label} · Leg <code>{esc(pid)}</code>",
+        "Cần đối soát thủ công; chưa xác nhận thay đổi SL.",
+        f"🕒 {when(now)}",
+    ]))
+
+
 def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
     env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
