@@ -432,7 +432,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
             if t.done.get(tf) == close:
                 continue
             if (not rows or rows[-1].time + tf != close or len(rows) < t.min_bars) and not runner.find_gaps(
-                rows, tf, close
+                rows, tf, rows[-1].time + tf if rows else close
             ):
                 if _awaiting_data(t, tf, close, now):
                     continue

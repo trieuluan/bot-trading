@@ -133,6 +133,26 @@ def test_gap_is_not_no_data():
     assert r[0]["status"] == "unavailable" and r[0]["reason"].startswith("missing_candle:gap") and t.broker.submits == 0
 
 
+def test_delayed_last_candle_retries_and_missing_stays_closed():
+    seed_baseline()
+    t = target()
+    rows = candles()
+    data = {"rows": rows[:-1]}
+    t.candles = lambda tf, close: data["rows"]
+    assert tk(t, CLOSE + 10) == [] and H4 not in t.done
+    data["rows"] = rows
+    assert tk(t, CLOSE + 11)[0]["status"] == "opened"
+
+    other = target()
+    other.account = "other"
+    other.candles = lambda tf, close: rows[:-1]
+    out = []
+    for index in range(120):
+        out += tk(other, CLOSE + 10 + 5 * index)
+    assert len(out) == 1 and out[0]["reason"].startswith("missing_candle:gap")
+    assert other.broker.submits == 0
+
+
 def test_warmup_short_history_waits_then_evaluates_same_close():
     seed_baseline()
     t = target(min_bars=55)
