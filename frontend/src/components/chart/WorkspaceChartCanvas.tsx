@@ -27,6 +27,7 @@ import type {
   UnifiedOrderRow,
 } from '../../types/brain';
 import { formatAccountMoney, type LiveChartTick, type LiveFormingCandle } from '../../lib/c7-api';
+import { stopLabelSuffix } from '../../lib/stop-label';
 import { formatPairPrice } from '../../lib/brain-data';
 import { formatChartCrosshairTime, formatChartTickMark } from '../../lib/timezone';
 import { useTimezone } from '../../lib/timezone-context';
@@ -62,6 +63,7 @@ export interface ChartPositionOverlay {
   target: number | null;
   currentPrice: number | null;
   riskAmount: number | null;
+  usdPerPriceUnit?: number | null;
   currency: 'USDT' | 'USD';
   isShadow: boolean;
   isLive: boolean;
@@ -541,8 +543,11 @@ export function WorkspaceChartCanvas({
         );
       }
       const slBaseLabel = exec?.trail_activated ? 'SL SWING' : 'SL';
+      const slRiskDist = exec?.initial_stop != null && activeEntryPx !== null
+        ? Math.abs(activeEntryPx - exec.initial_stop)
+        : riskDist;
       const slSuffix = posOvl
-        ? ` -1R${showMoney && posOvl.riskAmount ? ` · ${formatAccountMoney(-posOvl.riskAmount, moneyCcy, { signed: true })}` : ''}`
+        ? stopLabelSuffix(evaluation.stop, exec?.initial_stop, exec?.trail_activated, activeEntryPx, slRiskDist, posSign, posOvl.riskAmount, posOvl.usdPerPriceUnit ?? null, moneyCcy, !posOvl.isShadow)
         : exec?.trail_activated
           ? ''
           : ' (2 ATR)';

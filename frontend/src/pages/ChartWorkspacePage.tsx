@@ -1077,6 +1077,12 @@ export function ChartWorkspacePage({
           ? matchedOpen.current_price
           : null,
       riskAmount,
+      usdPerPriceUnit:
+        typeof matchedOpen.usd_per_price_unit === 'number' && Number.isFinite(matchedOpen.usd_per_price_unit) && matchedOpen.usd_per_price_unit > 0
+          ? matchedOpen.usd_per_price_unit
+          : pair.market === 'futures' && typeof matchedOpen.size === 'number' && Number.isFinite(matchedOpen.size) && matchedOpen.size > 0
+            ? matchedOpen.size
+            : null,
       currency,
       isShadow,
       isLive,
