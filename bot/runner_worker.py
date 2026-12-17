@@ -318,7 +318,11 @@ def _awaiting_data(t, tf, close, now):
     return True
 
 
-def _entry_context(target, check_c6, now):
+# ponytail: tolerate 0.5s source clock skew; revisit if measured skew exceeds it.
+FUTURE_TOLERANCE = 0.5
+
+
+def _entry_context(target, check_c6, now, clock=None):
     def load(pos, ev):
         if target.mode == "shadow" or target.manage_only:
             raise runner.AdmissionRejected("Entry target is manage-only")
@@ -329,11 +333,28 @@ def _entry_context(target, check_c6, now):
             raise runner.AdmissionRejected("Entry candle gap")
         quote = target.quote()
         equity = target.equity()
-        issues = runner.check_health(now=now, timeframe=timeframe,
+        now_check = clock() if clock else now
+        issues = runner.check_health(now=int(now_check), timeframe=timeframe,
                                      last_candle_close=rows[-1].time + timeframe if rows else None,
-                                     quote_at=int(quote["time"]) if quote else None,
+                                     quote_at=min(int(quote["time"]), int(now_check)) if quote else None,
                                      stop_capable=bool(getattr(target.broker, "stop_capable", False)))
-        if issues or not quote or not equity or not 0 <= now - equity[1] <= 30 or not 0 <= now - quote["time"] <= 30:
+
+        def clock_issue(kind, timestamp):
+            age = now_check - timestamp
+            if not -FUTURE_TOLERANCE <= age <= 30:
+                return (f"{kind}_future", -age) if age < 0 else (f"{kind}_stale", age)
+            return None
+
+        reason = (("quote_missing", None) if not quote else
+                  ("equity_missing", None) if not equity else
+                  clock_issue("quote", quote["time"]) or clock_issue("equity", equity[1]) or
+                  (("health", None) if issues else None))
+        if reason:
+            log.warning("entry_health_reject reason=%s seconds=%s now=%s now_check=%s issues=%s venue=%s symbol=%s",
+                        reason[0], reason[1], now, now_check, issues, target.venue, target.symbol)
+            if clock:
+                _obs("entry_reject", reason=reason[0], seconds=reason[1], now=now, now_check=now_check,
+                     issues=issues, venue=target.venue, symbol=target.symbol)
             raise runner.AdmissionRejected("Entry health, quote or equity unavailable")
         if target.mode in ("demo", "live") and not check_c6():
             raise runner.AdmissionRejected("C6 not passed")
@@ -356,6 +377,7 @@ def _entry_context(target, check_c6, now):
 
 
 def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=None):
+    clock = time.time if now is None else None
     now = int(time.time()) if now is None else int(now)
     snapshot_tick(targets, now)
     for t in {(t.venue, t.account): t for t in targets if t.daily_loss == "observe" and t.mode not in ("shadow", "live")}.values():
@@ -368,7 +390,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
         target = current_targets.get(tuple(pos[k] for k in ("venue", "account", "symbol", "strategy")))
         if target is None:
             raise runner.AdmissionRejected("Entry target no longer available")
-        return _entry_context(target, c6_passed, now)(pos, ev)
+        return _entry_context(target, c6_passed, now, clock=clock)(pos, ev)
 
     for t in {(t.account, id(t.broker)): t for t in targets}.values():
         try:
@@ -378,7 +400,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
     results = []
     shadow_done: set[tuple[str, str, int, int]] = set()
     for t in targets:
-        context = _entry_context(t, c6_passed, now)
+        context = _entry_context(t, c6_passed, now, clock=clock)
         quote = t.quote()
         quote_at = int(quote["time"]) if quote else None
         if quote:

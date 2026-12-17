@@ -353,3 +353,49 @@ def test_retry_staged_context_rejects_candle_gap():
     pos = {"execution_plan": {"signal_timeframe": H4}, "epoch_id": None, "side": "long"}
     with pytest.raises(runner.AdmissionRejected, match="gap"):
         context(pos, {"timeframe": H4})
+
+
+@pytest.mark.parametrize("quote_offset,equity_offset,check_offset,reason,seconds", [
+    (1, 1, 1.1, None, None),       # samples after tick start
+    (0.2, 0, 0.3, None, None),     # fractional quote after tick start
+    (-30, 0, 1, "quote_stale", 31),
+    (0, -30, 1, "equity_stale", 31),
+    (0, None, 0, "equity_missing", None),
+    (None, 0, 0, "quote_missing", None),
+    (5, 0, 0, "quote_future", 5),
+    (0, 5, 0, "equity_future", 5),
+    (-30, 0, 0, None, None),       # exact age boundary
+    (0.5, 0, 0, None, None),       # exact future boundary
+    (0.6, 0, 0, "quote_future", 0.6),
+    (0, 0.9, 0.5, None, None),     # fractional equity within tolerance
+    (0, 0, 0, None, None),
+    (-1, -1, 0, None, None),
+])
+def test_entry_clock_health(quote_offset, equity_offset, check_offset, reason, seconds, caplog):
+    from backend.app import runner
+    t = target()
+    t.daily_loss = "observe"
+    start = CLOSE + 10
+    t.quote = lambda: None if quote_offset is None else {"bid": 103, "ask": 103.1, "time": start + quote_offset}
+    t.equity = lambda: None if equity_offset is None else (10000, start + equity_offset, "test")
+    context = w._entry_context(t, lambda: True, start, clock=lambda: start + check_offset)
+    pos = {"execution_plan": {"signal_timeframe": H4}, "epoch_id": None, "side": "long"}
+    if reason is None:
+        assert context(pos, {"timeframe": H4})["equity"] == 10000
+    else:
+        with pytest.raises(runner.AdmissionRejected, match="^Entry health, quote or equity unavailable$"):
+            context(pos, {"timeframe": H4})
+        assert f"reason={reason}" in caplog.text
+        if seconds is not None:
+            assert float(caplog.text.split("seconds=")[1].split()[0]) == pytest.approx(seconds)
+
+
+def test_entry_health_issue_logged(caplog):
+    from backend.app import runner
+    t = target()
+    t.broker.stop_capable = False
+    context = w._entry_context(t, lambda: True, CLOSE + 10)
+    pos = {"execution_plan": {"signal_timeframe": H4}, "epoch_id": None, "side": "long"}
+    with pytest.raises(runner.AdmissionRejected, match="^Entry health, quote or equity unavailable$"):
+        context(pos, {"timeframe": H4})
+    assert "reason=health" in caplog.text and "stop_unmanaged" in caplog.text
