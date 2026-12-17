@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -15,6 +15,7 @@ from backend.app.exness_feed import (
     normalize_rows,
     record_connection_failure,
     sync_page,
+    worker_heartbeat,
 )
 from backend.app.main import app
 
@@ -319,6 +320,43 @@ def test_feed_summary_omits_legacy_m1_from_active_catchup_view():
     timeframes = [row["timeframe"] for row in feed_summary("XAUUSD")]
     assert "1m" not in timeframes
     assert set(timeframes).issubset(set(FRAMES))
+
+
+def test_legacy_m1_retry_does_not_delay_feed(monkeypatch):
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: now)
+    with Session.begin() as session:
+        session.merge(WorkspaceFeedState(workspace_id=WORKSPACE, symbol="XAUUSD", timeframe="1m",
+                                         retry_at=now + timedelta(seconds=600)))
+    assert feed_retry_delay("XAUUSD") == 0
+    assert feed_retry_delay() == 0
+
+
+@pytest.mark.parametrize("failure", ["connection", "rate_limit"])
+def test_worker_updates_only_active_frames(monkeypatch, failure):
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: now)
+    with Session.begin() as session:
+        session.merge(WorkspaceFeedState(workspace_id=WORKSPACE, symbol="XAUUSD", timeframe="1m",
+                                         enabled=False, error="old", retry_at=now + timedelta(seconds=10)))
+    worker_heartbeat(True)
+    if failure == "connection":
+        record_connection_failure(120)
+    else:
+        with pytest.raises(ExnessError):
+            sync_page(FakeApi(error=ExnessError("rate limit", 120, rate_limited=True)), "15m", days=1, now=NOW)
+    assert feed_retry_delay("XAUUSD") == 120
+    with Session() as session:
+        legacy = session.get(WorkspaceFeedState, (WORKSPACE, "XAUUSD", "1m"))
+        assert legacy.enabled is False
+        assert legacy.worker_heartbeat is None
+        assert legacy.error == "old"
+        assert legacy.retry_at.replace(tzinfo=timezone.utc) == now + timedelta(seconds=10)
+        for frame in FRAMES:
+            state = session.get(WorkspaceFeedState, (WORKSPACE, "XAUUSD", frame))
+            assert state.enabled is True
+            assert state.worker_heartbeat is not None
+            assert state.retry_at.replace(tzinfo=timezone.utc) == now + timedelta(seconds=120)
 
 def test_connection_cooldown_respects_retry_after_and_never_shortens(monkeypatch):
     monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: datetime.fromtimestamp(NOW, timezone.utc))

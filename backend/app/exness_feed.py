@@ -180,7 +180,9 @@ def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", li
                 state.error = str(exc)[:200]
                 state.retry_at = current + timedelta(seconds=exc.retry_after)
             if exc.rate_limited:
-                for feed in session.scalars(select(WorkspaceFeedState).where(WorkspaceFeedState.workspace_id == WORKSPACE)):
+                for feed in session.scalars(select(WorkspaceFeedState).where(
+                    WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.timeframe.in_(FRAMES),
+                )):
                     retry_at = current + timedelta(seconds=exc.retry_after)
                     if feed.retry_at is None or feed.retry_at.replace(tzinfo=timezone.utc) < retry_at:
                         feed.retry_at = retry_at
@@ -221,6 +223,7 @@ def feed_retry_delay(symbol=None):
     with Session() as session:
         retry_at = session.scalar(select(func.max(WorkspaceFeedState.retry_at)).where(
             WorkspaceFeedState.workspace_id == WORKSPACE,
+            WorkspaceFeedState.timeframe.in_(FRAMES),
             *([WorkspaceFeedState.symbol == symbol] if symbol is not None else []),
         ))
         return max(0, (retry_at.replace(tzinfo=timezone.utc) - now).total_seconds()) if retry_at else 0
@@ -228,14 +231,18 @@ def feed_retry_delay(symbol=None):
 
 def worker_heartbeat(enabled):
     with Session.begin() as session:
-        for state in session.scalars(select(WorkspaceFeedState).where(WorkspaceFeedState.workspace_id == WORKSPACE)):
+        for state in session.scalars(select(WorkspaceFeedState).where(
+            WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.timeframe.in_(FRAMES),
+        )):
             state.enabled = enabled
             state.worker_heartbeat = utcnow()
 
 
 def record_connection_failure(retry_after=60, *, rate_limited=False):
     with Session.begin() as session:
-        for state in session.scalars(select(WorkspaceFeedState).where(WorkspaceFeedState.workspace_id == WORKSPACE)):
+        for state in session.scalars(select(WorkspaceFeedState).where(
+            WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.timeframe.in_(FRAMES),
+        )):
             state.error = ("Exness rate limit; waiting before retry" if rate_limited
                            else "Exness connection/configuration unavailable; retrying")
             retry_at = utcnow() + timedelta(seconds=retry_after)
