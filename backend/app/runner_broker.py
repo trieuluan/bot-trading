@@ -17,7 +17,7 @@ from sqlalchemy import select
 from .db import ExnessDeal, PaperCommand, PaperTrade, RunnerPosition, Session
 from .exness import ExnessError
 from .exness_demo_client import positive_decimal
-from .runner_stop import StopChanges, classify_ack, classify
+from .runner_stop import StopChanges, classify_ack, classify, stop_key
 
 
 def _cmd_id(key, action="open"):
@@ -674,10 +674,10 @@ class ExnessDemoBroker:
             guard = (plan.get("exness_stop_release_guards") or {}).get(pid)
             if guard and (old_sl != guard.get("stop") or target_sl != guard.get("target")):
                 continue
-            request_key = f"{key}:{pid}:sl:{fmt_stop}" + (f":r{release_n}" if release_n else "")
+            request_key = stop_key(key, pid, fmt_stop, release_n)
             options = {}
             if changes:
-                claim, cancel, acknowledge = changes.callbacks(pid, str(sltp["order_id"]), target_sl, request_key, expected_guard=guard)
+                claim, cancel, acknowledge = changes.callbacks(pid, str(sltp["order_id"]), target_sl, request_key, expected_guard=guard, release_n=release_n)
                 options = dict(on_submit=claim, on_not_sent=cancel, expected_position_id=pid)
                 if guard:
                     options["expected_prior_stop"] = guard["stop"]

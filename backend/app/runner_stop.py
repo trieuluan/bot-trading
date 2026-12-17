@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import hashlib
 import hmac
+import json
 import math
 import time
 from uuid import uuid4
@@ -59,8 +60,12 @@ def classify(item, snap, fetched_at, *, pid, symbol, side, seen, closed=False, n
     return "B", stop
 
 
+def stop_key(key, pid, stop, release_n):
+    payload = [key, str(pid), stop, int(release_n)]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()[:32]
+
+
 def confirm_token(account, pid, item, stop):
-    import json
     payload = [account, pid, item.get("key"), item.get("token"), item.get("target"), stop]
     return hashlib.sha256(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()).hexdigest()[:10]
 
@@ -184,7 +189,7 @@ class StopChanges:
             plan.setdefault("exness_stop_closed", []).append({"pid": pid, "at": int(time.time())})
         return True
 
-    def callbacks(self, pid, order, target, key, expected_guard=None):
+    def callbacks(self, pid, order, target, key, expected_guard=None, release_n=0):
         token = uuid4().hex
         prior = None
 
@@ -200,8 +205,8 @@ class StopChanges:
                 if pid in active or tighter(limit, target) == limit:
                     raise ValueError("Concurrent or obsolete stop change")
                 release_guard = plan.get("exness_stop_release_guards", {}).get(pid)
-                release_n = plan.get("exness_stop_release_n", {}).get(pid, 0)
-                if release_n and (submission.get("key") != key or not key.endswith(f":r{release_n}")):
+                current_release_n = plan.get("exness_stop_release_n", {}).get(pid, 0)
+                if current_release_n != release_n or submission.get("key") != key:
                     raise ValueError("Owner release changed")
                 if release_guard != expected_guard:
                     raise ValueError("Owner release guard changed")

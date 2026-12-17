@@ -113,7 +113,7 @@ class ExnessTransport:
 
     def mutate(self, method, key, **kwargs):
         if method == "PATCH":
-            kwargs["on_submit"]({})
+            kwargs["on_submit"]({"key": key})
         self.patches.append((method, key, kwargs))
         if method == "PATCH":
             order_id = str(kwargs["order_id"])
@@ -700,8 +700,8 @@ def test_definitely_unsent_releases_claim(monkeypatch):
     pos = _position()
     broker, transport = _exness({"p1": 90.0})
 
-    def signing_error(*args, **kwargs):
-        kwargs["on_submit"]({})
+    def signing_error(method, key, **kwargs):
+        kwargs["on_submit"]({"key": key})
         kwargs["on_not_sent"]()
         raise ValueError("signing failed")
 

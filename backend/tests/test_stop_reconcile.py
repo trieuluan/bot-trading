@@ -31,7 +31,7 @@ def test_mutate_failure_recorded(monkeypatch, caplog, error, reason, status):
     _position()
     broker, transport = _exness({"p1": 90})
     def fail(method, key, **kw):
-        kw["on_submit"]({})
+        kw["on_submit"]({"key": key})
         if reason == "transport_unknown":
             raise error from httpx.ConnectError("secret")
         raise error
@@ -53,7 +53,7 @@ def test_invalid_ack_recorded_without_secrets(monkeypatch, caplog, response, exp
     _position()
     broker, transport = _exness({"p1": 90})
     def reply(method, key, **kw):
-        kw["on_submit"]({})
+        kw["on_submit"]({"key": key})
         return response
     monkeypatch.setattr(transport, "mutate", reply)
     with caplog.at_level(logging.INFO):
