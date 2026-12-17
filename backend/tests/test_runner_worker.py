@@ -51,6 +51,135 @@ def test_tick_paper_opens_once_and_heartbeats():
     with db.Session() as s:
         assert s.get(RunnerHeartbeat, "runner:a:BTC_USDT").stop_capable is True
 
+def test_trace_records_strategy_input_start():
+    seed_baseline()
+    t = target()
+    assert w.tick([t], now=CLOSE + 10)[0]["status"] == "opened"
+    with db.Session() as s:
+        trace = s.execute(select(EvaluationTrace)).scalar_one()
+        assert trace.snapshot["strategy_information_start"] == candles()[0].time
+        assert trace.snapshot["information_start"] == candles()[0].time
+
+def test_process_close_empty_candles_keeps_unavailable_outcome(monkeypatch):
+    from backend.app import runner
+    from backend.app.db import RunnerEvaluation
+    from backend.tests.test_runner import go
+
+    broker = Broker()
+    monkeypatch.setattr(runner.strategies, "evaluate", lambda *args: pytest.fail("evaluation must not run"))
+    result = go(broker, candles=[])
+    assert result == {"status": "unavailable", "reason": "missing_candle:no_data_yet"}
+    with db.Session() as session:
+        trace = session.execute(select(EvaluationTrace)).scalar_one()
+        evaluation = session.execute(select(RunnerEvaluation)).scalar_one()
+        assert evaluation.status == "done" and evaluation.outcome == "missing_candle:no_data_yet"
+        assert trace.snapshot["information_start"] is None
+        assert trace.snapshot["strategy_information_start"] is None
+        assert trace.snapshot["information_windows"] == {}
+        assert trace.snapshot["information_missing"] == ["strategy_candles"]
+    assert broker.submits == 0
+
+def test_process_close_candles_removed_during_evaluation(monkeypatch):
+    from backend.app import runner
+    from backend.tests.test_runner import go
+
+    rows = candles()
+    def evaluate(input_candles, context):
+        input_candles.clear()
+        return {"state": "no_signal", "input_as_of": CLOSE, "checklist": []}
+    monkeypatch.setattr(runner.strategies, "evaluate", evaluate)
+    result = go(Broker(), candles=rows)
+    assert result == {"status": "no_signal", "reason": None}
+    with db.Session() as session:
+        snapshot = session.execute(select(EvaluationTrace)).scalar_one().snapshot
+        assert snapshot["information_start"] is None
+        assert snapshot["strategy_information_start"] is None
+        assert snapshot["information_windows"] == {}
+        assert snapshot["information_missing"] == ["strategy_candles"]
+
+def test_trace_to_forward_reader(monkeypatch):
+    from backend.app import runner
+    from scripts import forward_cluster_count as reader
+
+    monkeypatch.setattr(reader, "FORWARD_START", 0)
+    seed_baseline()
+    t = target()
+    assert w.tick([t], now=CLOSE + 10)[0]["status"] == "opened"
+    with db.Session() as session:
+        position = session.execute(select(RunnerPosition)).scalar_one()
+        position_id, trace_id = position.id, position.trace_id
+    runner.close_position(position_id, "manual", t.broker, CLOSE + 99)
+    with db.Session() as session:
+        trace = session.get(EvaluationTrace, trace_id)
+        position = session.get(RunnerPosition, position_id)
+        row = {"plugin": trace.strategy, "venue": trace.market, "mode": trace.mode,
+               "decision_id": trace.id, "version": trace.strategy_version, "symbol": trace.symbol,
+               "side": trace.snapshot["side"], "candle_close": trace.as_of,
+               "information_start": trace.snapshot["information_start"],
+               "closed_at": position.closed_at, "status": position.status, "position_linked": True}
+    result = reader.read_forward([row], boundary_verified=True)[0]
+    assert result["status"] == "counted" and result["clusters"] == 1
+    assert result["close_time_sources"] == {"observed": 1}
+
+def test_broker_close_time_preserved_separately():
+    from backend.app import runner
+
+    seed_baseline()
+    t = target()
+    t.broker.close = lambda *args: {"net_pnl": 5.0, "source": "test", "broker_closed_at": CLOSE + 30}
+    assert w.tick([t], now=CLOSE + 10)[0]["status"] == "opened"
+    with db.Session() as session:
+        position = session.execute(select(RunnerPosition)).scalar_one()
+        position_id, trace_id = position.id, position.trace_id
+    runner.close_position(position_id, "manual", t.broker, CLOSE + 99)
+    with db.Session() as session:
+        assert session.get(RunnerPosition, position_id).closed_at == CLOSE + 99
+        assert session.get(EvaluationTrace, trace_id).snapshot["broker_closed_at"] == CLOSE + 30
+
+def test_unknown_feature_window_not_guessed():
+    seed_baseline()
+    t = target()
+    t.features_fn = lambda *args: {"atr": {"value": 1, "as_of": CLOSE, "source": "unknown"}}
+    assert w.tick([t], now=CLOSE + 10)[0]["status"] == "opened"
+    with db.Session() as session:
+        snapshot = session.execute(select(EvaluationTrace)).scalar_one().snapshot
+        assert snapshot["information_start"] is None
+        assert snapshot["information_missing"] == ["feature_windows"]
+
+def test_feature_windows_extend_strategy_horizon():
+    from backend.app import brain
+
+    seed_baseline()
+    t = target()
+    older = [Candle(-H4, 100, 101, 99, 100, 1)]
+    t.features_fn = lambda tf, close, rows, quote, beta: brain.compute_brain_features(
+        venue="mexc", symbol="BTC_USDT", as_of=close, timeframe=tf, eval_candles=rows,
+        h4_candles=older + rows, beta_candles={"BTC_USDT": [(-2 * H4, 100)]}, quote=quote)
+    assert w.tick([t], now=CLOSE + 10)[0]["status"] == "opened"
+    with db.Session() as session:
+        snapshot = session.execute(select(EvaluationTrace)).scalar_one().snapshot
+        assert snapshot["information_start"] == -3 * H4
+        assert snapshot["information_windows"]["feature_h4"] == -H4
+        assert snapshot["information_windows"]["feature_beta:BTC_USDT"] == -3 * H4
+
+def test_fx_and_execution_d1_windows_are_recorded():
+    from backend.app import brain
+    from backend.app.execution_policy import ExecutionPolicy
+
+    seed_baseline()
+    t = target("shadow")
+    t.execution_policy = ExecutionPolicy()
+    t.d1_candles = lambda close: [Candle(-86400 * 2, 100, 101, 99, 100, 1)]
+    t.features_fn = lambda tf, close, rows, quote, beta: brain.compute_brain_features(
+        venue="exness", symbol="EURUSD", as_of=close, timeframe=tf, eval_candles=rows,
+        fx_h4_by_symbol={"EURUSD": [Candle(-86400 * 3, 1, 2, 0.5, 1, 1)]})
+    assert w.tick([t], now=CLOSE + 10)[0]["status"] == "shadow"
+    with db.Session() as session:
+        snapshot = session.execute(select(EvaluationTrace)).scalar_one().snapshot
+        assert snapshot["information_start"] == -86400 * 3
+        assert snapshot["information_windows"]["feature_fx:EURUSD"] == -86400 * 3
+        assert snapshot["information_windows"]["execution_d1"] == -86400 * 2
+
 def test_shadow_writes_trace_only():
     seed_baseline()
     t = target("shadow")

@@ -151,7 +151,7 @@ def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none(
         if kind == "deals":
             return iter([
                 {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
-                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "12.50"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "-0.20"}}},
+                {"event_time": 1796900030, "deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "12.50"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "-0.20"}}},
             ])
         return iter([])
 
@@ -161,10 +161,32 @@ def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none(
     assert found["broker_order_id"] == "26731139"
     assert found["closed"] is True
     assert found["net_pnl"] == pytest.approx(12.16)
+    assert found["broker_closed_at"] == 1796900030
 
     with db.Session() as s:
         pos = s.get(RunnerPosition, "rp-ex-1")
         assert pos.broker_order_id == "26731139"
+
+def test_exness_broker_close_time_requires_every_leg(monkeypatch):
+    with db.Session.begin() as session:
+        session.execute(text("DELETE FROM runner_positions"))
+        session.add(RunnerPosition(id="horizon-split", venue="exness", account="30000149831",
+                    symbol="EURUSD", strategy="donchian_ts_momentum", side="long", status="open",
+                    size=1000, entry=1.08, stop=1.07, risk=10, notional=1080, order_id="horizon-key",
+                    opened_at=1796900000, execution_plan={"exness_legs": {
+                        "main": {"pid": "101", "state": "accepted"},
+                        "tp1": {"pid": "102", "state": "accepted"}}}))
+    broker = ExnessDemoBroker(_exness_client(), lambda *_: None, lambda *_: iter([]))
+    monkeypatch.setattr(broker, "_is_leg_confirmed_closed", lambda *args, **kwargs: True)
+    def deals(pid, start, end):
+        return [{"deal_id": pid + "-open", "position_id": pid, "type": "open", "instrument": "EURUSD",
+                 "direction": "buy", "volume": "0.01"},
+                {"deal_id": pid + "-close", "position_id": pid, "type": "close", "instrument": "EURUSD",
+                 "volume": "0.01", "event_time": 1796900030 if pid == "101" else 1796900040}]
+    monkeypatch.setattr(broker, "_position_deals", deals)
+    assert broker.find_order("horizon-key")["broker_closed_at"] == 1796900040
+    monkeypatch.setattr(broker, "_position_deals", lambda pid, start, end: deals(pid, start, end) if pid == "101" else [])
+    assert "broker_closed_at" not in broker.find_order("horizon-key")
 
 
 def test_exness_demo_broker_find_order_does_not_adopt_uncommented_when_pending():

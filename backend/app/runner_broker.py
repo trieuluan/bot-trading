@@ -6,6 +6,7 @@ mutation still needs the EXNESS_* env flags). Neither adds or removes any Live g
 
 import math
 import time
+from datetime import datetime
 import uuid
 from decimal import ROUND_DOWN, Decimal
 
@@ -34,7 +35,8 @@ class MexcPaperBroker:
             trade = s.get(PaperTrade, cmd.result["trade_id"])
             out = {"broker_order_id": str(trade.id), "stop_attached": True, "fill_price": trade.entry}
             if trade.exit_time is not None:
-                out.update(closed=True, net_pnl=trade.net_pnl, paper_exit_reason=trade.exit_reason)
+                out.update(closed=True, net_pnl=trade.net_pnl, paper_exit_reason=trade.exit_reason,
+                           broker_closed_at=trade.exit_time)
             return out
 
     def submit(self, key, symbol, side, size, stop, target):
@@ -179,7 +181,8 @@ class MexcPaperBroker:
             trade = s.get(PaperTrade, s.get(PaperCommand, _cmd_id(order_key)).result["trade_id"])
             if trade.exit_time is None:
                 paper.close_position(s, wallet, trade, "runner", int(self.now or time.time()))
-            return {"net_pnl": trade.net_pnl, "source": "mexc_paper", "paper_exit_reason": trade.exit_reason}
+            return {"net_pnl": trade.net_pnl, "source": "mexc_paper", "paper_exit_reason": trade.exit_reason,
+                    "broker_closed_at": trade.exit_time}
 
 
 def _deal_amount(raw):
@@ -265,7 +268,7 @@ class ExnessDemoBroker:
         if any(d.get("type") == "close" for d in cached):
             return cached
         remote = [
-            item["deal"]
+            {**item["deal"], "event_time": item.get("event_time") or item["deal"].get("event_time")}
             for item in self.history(self.client.api, "deals", start, end)
             if str(item["deal"].get("position_id")) == pid
         ]
@@ -352,8 +355,21 @@ class ExnessDemoBroker:
         if open_ids:
             out["stop"] = next((leg["stop"] for leg in legs.values() if leg.get("stop")), pos.stop)
         if closed:
-            pnls = [_net_pnl_from_deals(self._position_deals(pid, start, end)) for pid in closed_ids]
+            leg_deals = {pid: self._position_deals(pid, start, end) for pid in closed_ids}
+            pnls = [_net_pnl_from_deals(deals) for deals in leg_deals.values()]
             out["net_pnl"] = sum(pnls) if all(p is not None for p in pnls) else None
+            if all(self._deals_prove_full_close(deals, account=account, pid=pid, symbol=pos.symbol,
+                                                expected_dir=direction) for pid, deals in leg_deals.items()):
+                closes = [deal.get("event_time") for deals in leg_deals.values() for deal in deals
+                          if deal.get("type") == "close"]
+                try:
+                    closes = [int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+                              if isinstance(stamp, str) and datetime.fromisoformat(stamp.replace("Z", "+00:00")).tzinfo
+                              else stamp for stamp in closes]
+                except (ValueError, OverflowError):
+                    closes = []
+                if closes and all(type(stamp) is int and stamp > 0 for stamp in closes):
+                    out["broker_closed_at"] = max(closes)
         if not manifest and not ids and pos.status == "pending":
             return None
         return out
@@ -732,4 +748,5 @@ class ExnessDemoBroker:
                     # A failed leg must not prevent a protective close attempt on the other leg.
                     continue
         found = self.find_order(order_key) or found
-        return {"closed": found["closed"], "net_pnl": found.get("net_pnl"), "source": "exness_demo"}
+        return {"closed": found["closed"], "net_pnl": found.get("net_pnl"), "source": "exness_demo",
+                "broker_closed_at": found.get("broker_closed_at")}

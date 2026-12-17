@@ -18,8 +18,14 @@ SELECT json_build_object(
  'plugin', t.strategy, 'venue', t.market,
  'mode', CASE WHEN t.label::jsonb->>'source' = 'shadow_counterfactual' THEN 'shadow' ELSE t.mode END,
  'decision_id', t.id, 'version', e.strategy_version, 'symbol', t.symbol,
+ 'evaluation_id', e.id, 'idempotency_key', e.idempotency_key,
+ 'position_id', p.id, 'position_trace_id', p.trace_id, 'order_id', p.order_id,
+ 'exness_legs', p.execution_plan::jsonb->'exness_legs',
  'side', t.snapshot::jsonb->>'side', 'candle_close', e.candle_close,
  'information_start', t.snapshot::jsonb->>'information_start',
+ 'strategy_information_start', t.snapshot::jsonb->>'strategy_information_start',
+ 'information_missing', t.snapshot::jsonb->'information_missing',
+ 'broker_closed_at', t.snapshot::jsonb->>'broker_closed_at',
  'status', p.status, 'closed_at', CASE WHEN t.label::jsonb->>'source' = 'shadow_counterfactual'
    THEN t.label::jsonb->>'closed_at' ELSE p.closed_at::text END,
  'position_linked', p.id IS NOT NULL AND e.position_id = p.id,
@@ -77,6 +83,7 @@ def read_forward(rows, *, boundary_verified=False):
     for key, group in sorted(groups.items(), key=lambda item: tuple(str(value) for value in item[0])):
         reasons = set()
         decisions = []
+        close_time_sources = defaultdict(int)
         for row in group:
             missing = []
             for field, source in (("version", "runner_evaluations.strategy_version"),
@@ -87,18 +94,24 @@ def read_forward(rows, *, boundary_verified=False):
                     missing.append(source)
             if row.get("mode") != "shadow" and not row.get("position_linked"):
                 missing.append("runner_evaluations.position_id / runner_positions.trace_id")
+            if row.get("evaluation_id") and row["evaluation_id"] != row.get("decision_id"):
+                missing.append("trace/evaluation identity mismatch")
+            if row.get("mode") != "shadow" and row.get("idempotency_key") and row.get("order_id") != row["idempotency_key"]:
+                missing.append("evaluation idempotency key / position order_id mismatch")
             if row.get("mode") == "shadow":
                 missing.append("shadow cost provenance and complete signal/decision mapping")
             elif row.get("status") != "closed" or not row.get("closed_at"):
                 missing.append("runner_positions.closed_at (open or unresolved)")
             if missing:
                 reasons.update(missing)
+                reasons.update(f"information window unavailable: {name}" for name in row.get("information_missing") or [])
                 continue
             try:
+                close_time = row.get("broker_closed_at") or row["closed_at"]
                 direction = {"long": 1, "short": -1, "buy": 1, "sell": -1}[row["side"].lower()]
                 decision = Decision(key[0], row["version"], row["symbol"], direction,
                                     int(row["candle_close"]), int(row["information_start"]),
-                                    int(row["closed_at"]), costs_complete=False, r_multiple=None)
+                                    int(close_time), costs_complete=False, r_multiple=None)
                 if not decision.start <= decision.candle_close <= decision.end:
                     raise ValueError("decision outside information/holding horizon")
             except (KeyError, ValueError, TypeError):
@@ -106,9 +119,13 @@ def read_forward(rows, *, boundary_verified=False):
                 continue
             decisions.append({"plugin": key[0], "venue": key[1], "mode": key[2],
                               "decision_id": row.get("decision_id"), "decision": decision})
+            close_time_sources["broker" if row.get("broker_closed_at") else "observed"] += 1
         if not boundary_verified:
-            reasons.add("pre-forward overlap and complete signal/legs/retry mapping unverified")
+            reasons.add("pre-forward overlap and complete signal/legs/retry mapping unverified: "
+                        "execution_plan.exness_legs, legacy split leg IDs and broker deal coverage")
         result = {"plugin": key[0], "venue": key[1], "mode": key[2], "records": len(group),
+                  "strategy_start_available": sum(row.get("strategy_information_start") is not None for row in group),
+                  "close_time_sources": dict(close_time_sources),
                   "status": "independence_unverified", "clusters": None, "reasons": sorted(reasons)}
         if not reasons:
             counts = count_forward(decisions).get(key)

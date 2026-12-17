@@ -383,6 +383,21 @@ def compute_brain_features(
             )
             features["setup_quality_q"] = {"value": q_val, "as_of": as_of, "source": f"{venue}_setup_q"}
 
+    try:
+        windows = {"feature_eval": min((c.time for c in eval_as_of), default=None),
+                   "feature_h4": min((c.time for c in h4), default=None)}
+        for symbol_name, rows in (fx_h4_by_symbol or {}).items():
+            windows[f"feature_fx:{symbol_name}"] = min((c.time for c in rows if c.time + 14400 <= as_of), default=None)
+        for symbol_name, rows in (beta_candles or {}).items():
+            windows[f"feature_beta:{symbol_name}"] = min((ts - timeframe for ts, _ in rows if ts <= as_of), default=None)
+        for name, item in (("quote", quote), ("funding", funding)):
+            if item:
+                stamp = item.get("time" if name == "quote" else "as_of")
+                if type(stamp) is int and stamp <= as_of:
+                    windows[name] = stamp
+        features["_information_windows"] = {key: value for key, value in windows.items() if value is not None}
+    except (TypeError, ValueError, AttributeError):
+        features["_information_windows"] = None
     return features
 
 

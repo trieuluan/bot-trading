@@ -256,6 +256,9 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
     gaps = find_gaps(candles, timeframe, candle_close) if candles else []
     if not candles or candles[-1].time + timeframe != candle_close or gaps:
         evaluation = {"state": "unavailable", "checklist": []}
+        if not candles:
+            evaluation.update(information_start=None, strategy_information_start=None,
+                              information_windows={}, information_missing=["strategy_candles"])
         # prefix kept for status_api's `missing_candle%` count; suffix separates the cause (all fail-closed)
         blocked = ("missing_candle:no_data_yet" if not candles else
                    f"missing_candle:gap gaps={gaps[:5]}" if gaps else "missing_candle:stale_last")
@@ -263,6 +266,35 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         ctx = {"as_of": candle_close, "interval": timeframe, "position": position, "size": size, "bars_held": bars_held,
                "config": config or {"version": 1, "strategy": strategy}}
         evaluation = strategies.evaluate(candles, ctx)
+        if evaluation.get("input_as_of") is not None:
+            strategy_start = None
+            windows, missing = {}, []
+            try:
+                strategy_start = candles[0].time
+                windows["strategy"] = strategy_start
+                if venue == "exness" and not symbol.endswith("USD"):
+                    missing.append("quote_to_account_timestamp")
+                if features:
+                    feature_windows = features.get("_information_windows")
+                    if not isinstance(feature_windows, dict) or "feature_eval" not in feature_windows:
+                        missing.append("feature_windows")
+                    else:
+                        windows.update(feature_windows)
+                for name, rows in (beta_candles or {}).items():
+                    if rows:
+                        windows[f"risk_beta:{name}"] = min(row[0] - timeframe for row in rows)
+                if execution_policy is not None and getattr(execution_policy, "enabled", False) and d1_candles:
+                    windows["execution_d1"] = min(candle.time for candle in d1_candles[-90:])
+                if any(type(value) is not int or value > candle_close for value in windows.values()):
+                    missing.append("invalid_window_timestamp")
+                    windows = {name: value for name, value in windows.items()
+                               if type(value) is int and value <= candle_close}
+            except (TypeError, ValueError, AttributeError, IndexError):
+                windows, missing = ({"strategy": strategy_start}, ["input_windows"]) if strategy_start is not None else (
+                    {}, ["strategy_candles"])
+            evaluation = {**evaluation, "strategy_information_start": strategy_start,
+                          "information_start": min(windows.values()) if not missing else None,
+                          "information_windows": windows, "information_missing": missing}
         if label:  # e.g. "exploratory/paper_only": kept in the trace snapshot
             evaluation = {**evaluation, "label": label}
         blocked = None
@@ -630,7 +662,8 @@ def _adopt(ev, pos, found, now):
     if found.get("closed"):
         _done(ev["id"], "closed")
         return _finalize(pos, found.get("net_pnl"), "broker_reconcile", now, "broker_exit",
-                         paper_notified=found.get("paper_exit_reason") not in (None, "runner"))
+                         paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
+                         broker_closed_at=found.get("broker_closed_at"))
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
 
@@ -702,14 +735,19 @@ def close_position(position_id, reason, broker, now=None):
     if res.get("closed") is False:
         return {"status": "closing", "reason": "broker close outcome unknown; reconcile before retry"}
     return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason,
-                     paper_notified=res.get("paper_exit_reason") not in (None, "runner"))
+                     paper_notified=res.get("paper_exit_reason") not in (None, "runner"),
+                     broker_closed_at=res.get("broker_closed_at"))
 
-def _finalize(pos, net_pnl, source, now, reason, paper_notified=False):
+def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_closed_at=None):
     with _locked(pos["account"]) as conn:
         cur = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("open", "closing")))
                            .values(status="closed", closed_at=now, net_pnl=net_pnl))
         if cur.rowcount == 1:
             with OrmSession(bind=conn) as s:
+                if pos["trace_id"] and type(broker_closed_at) is int:
+                    trace = s.get(EvaluationTrace, pos["trace_id"])
+                    if trace is not None and isinstance(trace.snapshot, dict) and trace.as_of <= broker_closed_at <= now:
+                        trace.snapshot = {**trace.snapshot, "broker_closed_at": broker_closed_at}
                 if net_pnl is not None and pos["trace_id"]:
                     trace = s.get(EvaluationTrace, pos["trace_id"])
                     if trace is not None:
@@ -1028,7 +1066,8 @@ def recover(account, broker, now=None, *, entry_context=None):
         if p["status"] == "open" and found and found.get("closed"):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,
-                      paper_notified=found.get("paper_exit_reason") not in (None, "runner"))
+                      paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
+                      broker_closed_at=found.get("broker_closed_at"))
         elif p["status"] == "pending":
             with db.Session() as s:
                 ev = s.execute(select(EV).where(EV.c.position_id == p["id"])).mappings().first()
