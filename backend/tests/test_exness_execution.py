@@ -102,6 +102,26 @@ def test_disabled_by_default(monkeypatch):
     assert ee.verify_and_sync_account(api, now=NOW) == "disabled"
 
 
+def test_sync_deals_preserves_missing_and_reported_costs(monkeypatch):
+    api = dummy_api(account_id="cost-provenance-test")
+    deals = [
+        {"deal_id": "open", "position_id": "position", "type": "open",
+         "commission": {"amount": "-1"}},
+        {"deal_id": "close", "position_id": "position", "type": "close",
+         "commission": {"amount": "-2"}, "swap": {"amount": "-3"}},
+        {"deal_id": "missing", "position_id": "position", "type": "close"},
+    ]
+    monkeypatch.setattr(ee, "history", lambda *args: iter({"event_time": NOW - 1, "deal": d} for d in deals))
+    ee.sync_deals(api, now=NOW)
+    with Session() as session:
+        snapshots = [session.get(ExnessDeal, (api.account_id, d["deal_id"])).snapshot for d in deals]
+    assert snapshots[0]["commission"]["amount"] == "-1"
+    assert snapshots[1]["commission"]["amount"] == "-2"
+    assert snapshots[1]["swap"]["amount"] == "-3"
+    assert "swap" not in snapshots[0]
+    assert "commission" not in snapshots[2] and "swap" not in snapshots[2]
+
+
 def test_verify_and_sync_account_sets_c6_snapshot():
     api = dummy_api()
     assert ee.verify_and_sync_account(api, now=NOW) == "verified"

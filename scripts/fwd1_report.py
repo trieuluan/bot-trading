@@ -23,6 +23,7 @@ from backend.app.research_validation import (
     max_drawdown_pct,
     spec_hash,
 )
+from scripts.forward_cluster_count import require_research_costs
 
 PLUGINS = ("donchian_ts_momentum", "ema_pullback", "bb_squeeze_breakout", "rsi2_mean_reversion")
 
@@ -32,6 +33,7 @@ def report(positions, traces, events, *, start_at, now, capital=10000.0, costs_p
     events: (kind, message). UI1: with `epochs` (list of dicts, id ascending) and `run_seconds` ({epoch_id: s}) the
     result adds `epochs` (per-epoch tables), gate/forward_days use the CURRENT epoch, and every epoch is 1 trial.
     Without them: legacy single-epoch behaviour (calendar days)."""
+    require_research_costs(positions)
     if epochs:
         cur = epochs[-1]["id"]
         def sub(rows, i):
