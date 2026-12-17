@@ -200,12 +200,10 @@ def _net_pnl_from_deals(deals):
     closes = [d for d in deals if d.get("type") == "close"]
     if not closes or any(_deal_amount(d.get("profit")) is None for d in closes):
         return None
-    total = 0.0
-    for d in deals:
-        total += _deal_amount(d.get("profit")) or 0.0
-        total += _deal_amount(d.get("commission")) or 0.0
-        total += _deal_amount(d.get("swap")) or 0.0
-    return total
+    vals = [_deal_amount(d.get(k)) for d in deals for k in ("profit", "commission", "swap")]
+    if any(v is not None and not math.isfinite(v) for v in vals):
+        return None
+    return sum(v or 0.0 for v in vals)
 
 
 def _extract_position_id(resp):

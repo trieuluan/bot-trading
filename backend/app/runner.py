@@ -739,6 +739,8 @@ def close_position(position_id, reason, broker, now=None):
                      broker_closed_at=res.get("broker_closed_at"))
 
 def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_closed_at=None):
+    if net_pnl is not None and not math.isfinite(net_pnl):
+        net_pnl = None
     with _locked(pos["account"]) as conn:
         cur = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("open", "closing")))
                            .values(status="closed", closed_at=now, net_pnl=net_pnl))

@@ -89,6 +89,22 @@ def test_runner_locked_blocks_other_connection(pg):
         assert not c.execute(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": account_lock_key("lockrun")}).scalar()
     p.wait(timeout=10)
 
+
+def test_finalize_nonfinite_pnl_on_postgres(pg, monkeypatch):
+    from backend.app import db, runner
+
+    engine, *_ = pg
+    monkeypatch.setattr(db, "engine", engine)
+    with engine.begin() as conn:
+        _pos(conn, "pg-nonfinite", account="pg-nonfinite", symbol="PG_NAN", status="open")
+        pos = conn.execute(runner.POS.select().where(runner.POS.c.id == "pg-nonfinite")).mappings().one()
+    runner._finalize(pos, float("nan"), "broker_close", CLOSE + 100, "manual")
+    with engine.connect() as conn:
+        result = conn.execute(runner.POS.select().where(runner.POS.c.id == "pg-nonfinite")).mappings().one()
+        assert result["status"] == "closed" and result["net_pnl"] is None
+        assert conn.execute(text("SELECT count(*) FROM paper_notifications WHERE id=:id"),
+                            {"id": "runner:pg-nonfinite:close"}).scalar_one() == 1
+
 def _race(pg, tmp_path, jobs):
     engine, url, env = pg
     ledger = tmp_path / "ledger"

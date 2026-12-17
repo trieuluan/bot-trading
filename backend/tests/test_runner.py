@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select, text
 
 from backend.app import db, runner
-from backend.app.db import EvaluationTrace, RunnerPosition
+from backend.app.db import EvaluationTrace, PaperNotification, RunnerPosition
 from backend.app.market import Candle
 
 H4 = 14400
@@ -67,6 +67,51 @@ def test_duplicate_candle_and_trace_and_label():
     with db.Session() as s:
         assert s.get(EvaluationTrace, pos.trace_id).label["r_multiple"] > 0
         assert s.get(RunnerPosition, pid).status == "closed"
+
+
+@pytest.mark.parametrize("path", ["broker_close", "broker_reconcile", "broker_stop_reconcile"])
+@pytest.mark.parametrize("pnl", [float("nan"), float("inf"), float("-inf"), None, 5.0])
+def test_nonfinite_pnl_closes_with_notification(path, pnl):
+    baseline()
+    broker = Broker(fail_submit=1 if path == "broker_reconcile" else 0)
+    assert go(broker)["status"] == ("retry" if path == "broker_reconcile" else "opened")
+    with db.Session() as session:
+        pos = session.execute(select(RunnerPosition)).scalar_one()
+        position_id, trace_id, order_id = pos.id, pos.trace_id, pos.order_id
+        assert trace_id and pos.risk > 0
+    if path == "broker_close":
+        broker.close = lambda *args: {"net_pnl": pnl}
+        runner.close_position(position_id, "manual", broker, CLOSE + 100)
+    else:
+        broker.orders[order_id] = {"closed": True, "net_pnl": pnl, "stop_attached": True}
+        runner.recover("a", broker, now=CLOSE + 100)
+    with db.Session() as session:
+        pos = session.get(RunnerPosition, position_id)
+        assert pos.status == "closed"
+        assert pos.net_pnl == (5.0 if pnl == 5.0 else None)
+        trace = session.get(EvaluationTrace, trace_id)
+        assert (trace.label is not None) == (pnl == 5.0)
+        assert session.get(PaperNotification, f"runner:{position_id}:close") is not None
+        if path == "broker_reconcile":
+            event = session.execute(select(runner.EV).where(runner.EV.c.position_id == position_id)).mappings().one()
+            assert event["outcome"] == "closed"
+
+
+def test_recover_continues_after_nonfinite_pnl():
+    baseline()
+    broker = Broker()
+    assert go(broker)["status"] == "opened"
+    with db.Session.begin() as session:
+        first = session.execute(select(RunnerPosition)).scalar_one()
+        broker.orders[first.order_id] = {"closed": True, "net_pnl": float("nan")}
+        session.add(RunnerPosition(id="second", venue="mexc", account="a", symbol="ETH_USDT",
+                    strategy="x", side="long", status="open", size=1, entry=100, stop=90,
+                    risk=10, notional=100, order_id="second"))
+    broker.orders["second"] = {"closed": True, "net_pnl": 5.0}
+    runner.recover("a", broker, now=CLOSE + 100)
+    with db.Session() as session:
+        assert all(pos.status == "closed" for pos in session.execute(select(RunnerPosition)).scalars())
+        assert session.get(RunnerPosition, "second").net_pnl == 5.0
 
 def test_race_two_workers_one_submit():
     baseline()

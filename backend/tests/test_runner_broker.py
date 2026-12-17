@@ -7,8 +7,30 @@ from backend.app import db, runner
 from backend.app.db import PaperNotification, PaperTrade, RunnerPosition
 from backend.app.futures_symbols import symbol_scope
 from backend.app.paper import sync_paper_quote
-from backend.app.runner_broker import ExnessDemoBroker, MexcPaperBroker
+from backend.app.runner_broker import ExnessDemoBroker, MexcPaperBroker, _net_pnl_from_deals
 from backend.tests.test_paper import Market
+
+
+@pytest.mark.parametrize("index,field,value", [
+    (1, "commission", "NaN"), (0, "commission", "NaN"),
+    (1, "swap", "Infinity"), (1, "profit", "NaN"),
+    (1, "swap", "-Infinity"), (1, "commission", "1e999"),
+])
+def test_exness_nonfinite_deal_amount(index, field, value):
+    deals = [{"type": "open", "commission": "-1"},
+             {"type": "close", "profit": "10", "commission": "-2"}]
+    deals[index][field] = {"amount": value}
+    assert _net_pnl_from_deals(deals) is None
+
+
+def test_exness_missing_and_finite_fees():
+    deals = [{"type": "open", "commission": "-1"},
+             {"type": "close", "profit": "10", "commission": "-2"}]
+    assert _net_pnl_from_deals(deals) == 7.0
+    deals[1]["swap"] = {"amount": "0"}
+    assert _net_pnl_from_deals(deals) == 7.0
+    deals[1]["swap"] = None
+    assert _net_pnl_from_deals(deals) == 7.0
 
 
 def test_mexc_paper_broker_idempotent_submit_find_close():
@@ -189,6 +211,23 @@ def test_exness_broker_close_time_requires_every_leg(monkeypatch):
     assert "broker_closed_at" not in broker.find_order("horizon-key")
 
 
+@pytest.mark.parametrize("commission,expected", [("NaN", None), ("-1", 18.0)])
+def test_exness_split_leg_pnl_and_close(monkeypatch, commission, expected):
+    with db.Session.begin() as session:
+        session.add(RunnerPosition(id="split-pnl", venue="exness", account="30000149831",
+                    symbol="EURUSD", strategy="x", side="long", status="open", size=1000,
+                    entry=1.08, stop=1.07, risk=10, notional=1080, order_id="split-pnl-key",
+                    opened_at=1796900000, execution_plan={"exness_legs": {
+                        "main": {"pid": "101", "state": "accepted"},
+                        "tp1": {"pid": "102", "state": "accepted"}}}))
+    broker = ExnessDemoBroker(_exness_client(), lambda *_: None, lambda *_: iter([]))
+    monkeypatch.setattr(broker, "_is_leg_confirmed_closed", lambda *args, **kwargs: True)
+    monkeypatch.setattr(broker, "_position_deals", lambda pid, start, end: [
+        {"type": "close", "profit": "10", "commission": commission if pid == "101" else "-1"}])
+    assert broker.find_order("split-pnl-key")["net_pnl"] == expected
+    assert broker.close("split-pnl-key:close", "EURUSD", "long", 1000)["net_pnl"] == expected
+
+
 def test_exness_demo_broker_find_order_does_not_adopt_uncommented_when_pending():
     with db.Session.begin() as s:
         s.execute(text("DELETE FROM runner_positions"))
@@ -223,7 +262,8 @@ def test_exness_demo_broker_find_order_does_not_adopt_uncommented_when_pending()
     assert broker.find_order("k-pending-1") is None
 
 
-def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypatch):
+@pytest.mark.parametrize("commission,expected", [("-0.07", 9.86), ("NaN", None)])
+def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypatch, commission, expected):
     from backend.app import notifications
     sent = []
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock")
@@ -270,7 +310,7 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
         if kind == "deals":
             return iter([
                 {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
-                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "10.00"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
+                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "10.00"}, "commission": {"amount": commission}, "swap": {"amount": "0"}}},
             ])
         return iter([])
 
@@ -281,7 +321,7 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
         pos = s.get(RunnerPosition, "rp-recover-ex")
         assert pos.status == "closed"
         assert pos.broker_order_id == "26731139"
-        assert pos.net_pnl == pytest.approx(9.86)
+        assert pos.net_pnl == (pytest.approx(expected) if expected is not None else None)
         notif = s.get(PaperNotification, "runner:rp-recover-ex:close")
         assert notif is not None
         assert "EURUSD" in notif.message
