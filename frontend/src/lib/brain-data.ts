@@ -185,6 +185,7 @@ export interface RawApiStrategyEval {
   blocked_reason: string | null;
   summary: string;
   execution?: import('../types/brain').ExecutionPlanView | null;
+  execution_policy?: import('../types/brain').ExecutionPolicySummary | null;
   baseline_2r_outcome?: import('../types/brain').Baseline2ROutcome | null;
   traces: EvaluationTraceItem[];
 }
@@ -225,6 +226,7 @@ export function mapSingleStrategyEvaluation(
     wouldBlock: ev.would_block ?? [],
     features: ev.features ?? {},
     execution: ev.execution ?? null,
+    executionPolicy: ev.execution_policy ?? null,
     baseline2rOutcome: ev.baseline_2r_outcome ?? null,
   };
 }

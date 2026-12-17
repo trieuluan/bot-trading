@@ -81,7 +81,7 @@ const LEGEND_ITEMS = [
   {
     tone: 'info' as const,
     title: 'Xanh dương · Đang canh M15/H1',
-    desc: 'Tín hiệu đã duyệt, bot đang chờ nhịp hồi đẹp trên khung nhỏ (tối đa 6 nến).',
+    desc: 'Tín hiệu đã duyệt, bot đang chờ điểm vào trên khung nhỏ theo kế hoạch.',
   },
   {
     tone: 'err' as const,
@@ -346,7 +346,7 @@ export function EmbeddedBotBrain({
                     {formatPairPrice(evaluation.stop, pair.decimals)} · TP{' '}
                     {evaluation.target !== null
                       ? formatPairPrice(evaluation.target, pair.decimals)
-                      : 'null (Thoát kênh 10 nến)'}{' '}
+                      : evaluation.strategyId === 'donchian_ts_momentum' ? 'null (Thoát kênh 10 nến)' : 'Chưa có TP'}{' '}
                     · {formatOrderSizeVi(evaluation.size, evaluation.sizeUnit, isDraftSize)}
                   </>
                 ) : evaluation.state === 'blocked' ? (

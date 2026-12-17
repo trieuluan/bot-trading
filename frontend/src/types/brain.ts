@@ -66,11 +66,14 @@ export interface ExecutionPlanView {
   tp2?: number | null;
   tp_source?: string | null;
   partial_enabled?: boolean;
+  partial_fraction?: number | null;
   tp1_done?: boolean;
   split_legs?: boolean;
   single_leg_fallback?: boolean;
   trail_enabled?: boolean;
   trail_activate_r?: number | null;
+  trail_swing_only?: boolean;
+  be_activate_r?: number | null;
   trail_activated?: boolean;
   nearest_obstacle?: number | null;
   room_to_run_r?: number | null;
@@ -91,9 +94,11 @@ export interface ExecutionPolicySummary {
   structure_tp_enabled: boolean;
   partial_tp_enabled: boolean;
   partial_tp_r: number;
+  partial_fraction: number;
   trail_enabled: boolean;
   trail_activate_r: number;
   trail_swing_only: boolean;
+  be_activate_r: number | null;
 }
 
 export interface Baseline2RComparison {
@@ -149,6 +154,7 @@ export interface StrategyEvaluation {
   wouldBlock?: string[];
   features?: BrainSensorSnapshot;
   execution?: ExecutionPlanView | null;
+  executionPolicy?: ExecutionPolicySummary | null;
   baseline2rOutcome?: Baseline2ROutcome | null;
 }
 

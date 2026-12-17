@@ -109,7 +109,7 @@ export function formatBlockedReasonVi(reason: string | null | undefined): string
   if (reason === 'C6 not passed') return 'Chưa xác minh quyền SL sàn Demo (C6)';
   if (reason === 'pair occupied' || reason === 'pair already occupied') return 'Cặp này đang có lệnh mở';
   if (reason === 'plugin already holds this pair') return 'Chiến thuật đang giữ lệnh trên cặp này';
-  if (reason === 'order risk limit') return 'Vượt trần rủi ro 1 lệnh (0.5%)';
+  if (reason === 'order risk limit') return 'Vượt trần rủi ro 1 lệnh';
   if (reason === 'portfolio risk limit') return 'Chạm trần tổng rủi ro ví (4%)';
   if (reason === 'pair risk limit') return 'Chạm trần rủi ro trên 1 cặp (2%)';
   if (reason === 'currency direction limit') return 'Chạm trần 3 lệnh cùng chiều đồng tiền';
@@ -159,7 +159,7 @@ export function strategyTooltip(id: StrategyId, timeframe: string): TooltipSpec 
     case 'ema_pullback':
       return {
         title: `EMA 50/200 Pullback (${timeframe})`,
-        description: 'Bắt nhịp hồi về EMA 50 theo xu hướng lớn EMA 50/200 trên H4. Kiểm tra thoáng cản >= 1.2R, vào lệnh qua M15, chốt 50% tại 1.5R và TP2 trước cản.',
+        description: 'Bắt nhịp hồi về EMA 50 theo xu hướng lớn EMA 50/200 trên H4. Kiểm tra thoáng cản >= 1.2R, vào lệnh qua M15, chốt từng phần nếu plan có TP1; TP2 theo cản hoặc mục tiêu dự phòng.',
         benchmark: 'Cần >= 201 nến H4 · Dư địa cản >= 1.20R',
         rawCode: 'ema_pullback',
       };
@@ -195,6 +195,7 @@ export function buildPipelineStepsVi(
 ): PipelineStepView[] {
   const { pair } = overview;
   const exec = evaluation.execution;
+  const policy = evaluation.executionPolicy;
   const posStatus = exec?.position_status;
   const hasOpenPos = posStatus === 'open';
   const hasStagingPos = posStatus === 'staging';
@@ -251,9 +252,9 @@ export function buildPipelineStepsVi(
     tooltip: {
       title: '2. Bộ lọc Vật lý Nấc 1 (Tin vĩ mô · Giao phiên · Chi phí)',
       description: warnings.length > 0
-        ? 'Cảnh báo Vàng cam chỉ ghi nhận để thống kê (chế độ Quan sát), KHÔNG tự chặn lệnh. Phí/Spread hay tăng ở phiên Á khi biên độ nến hẹp.'
-        : 'Không vướng tin mạnh USD (±4h), không nằm trong giờ giao phiên (21–23h UTC) và chi phí spread/phí <= 8% rủi ro.',
-      benchmark: 'Ngưỡng Cost/R chuẩn <= 8.0% · Tin lớn ±4h · Rollover 21–23h UTC',
+        ? 'Các cảnh báo vật lý được ghi nhận; chúng có thể chặn lệnh khi chế độ thực thi bộ lọc được bật.'
+        : 'Các cảm biến hiện có kiểm tra tin vĩ mô, giao phiên và chi phí; không có cảnh báo không đồng nghĩa mọi dữ liệu đều sẵn có.',
+      benchmark: 'Ngưỡng Cost/R chuẩn <= 8.0% · Tin lớn ±4h khi có lịch · Rollover 21–23h UTC (Exness)',
       rawCode: warnings.length > 0 ? `would_block=${JSON.stringify(warnings)}` : 'would_block=[]',
     },
   };
@@ -266,7 +267,7 @@ export function buildPipelineStepsVi(
   if (blockedRoom) {
     step3Tone = 'err';
     step3Badge = exec?.room_to_run_r != null ? `${exec.room_to_run_r.toFixed(2)}R` : 'Sát cản';
-    step3Sub = 'CHẶN (< 1.20R)';
+    step3Sub = `CHẶN (${blockedRaw.slice('room_to_run:'.length)})`;
   } else if (hasSignal && !exemptRoom) {
     step3Tone = 'ok';
     step3Badge = exec?.room_to_run_r != null ? `${exec.room_to_run_r.toFixed(2)}R` : 'Thoáng cản';
@@ -285,17 +286,19 @@ export function buildPipelineStepsVi(
     tooltip: {
       title: '3. Kiểm tra cản cấu trúc H4/D1 còn nguyên vẹn',
       description: blockedRoom
-        ? 'Phía trước điểm vào có đỉnh/đáy cản H4/D1 CHƯA bị phá gần hơn 1.2R. Bot chủ động chặn để tránh mua sát đỉnh hoặc bán sát đáy.'
+        ? `Phía trước điểm vào có cản H4/D1 chưa bị phá quá gần (${blockedRaw.slice('room_to_run:'.length)}). Bot chủ động chặn.`
         : exemptRoom
           ? 'Donchian là chiến thuật bám sóng phá vỡ (thoát theo kênh 10 nến) nên không chặn cản.'
-          : 'Đo khoảng trống (R) từ Entry tới đỉnh/đáy H4/D1 chưa bị phá gần nhất, đồng thời đặt TP2 lùi trước cản để tăng tỷ lệ chốt lời.',
-      benchmark: 'Chỉ tính cản chưa bị đâm thủng · Tối thiểu >= 1.20R (RSI-2 >= 1.00R)',
+          : `Đo khoảng trống (R) từ Entry tới đỉnh/đáy H4/D1 chưa bị phá gần nhất.${policy?.structure_tp_enabled ? ' TP cấu trúc có thể đặt trước cản hoặc dùng mục tiêu dự phòng.' : ''}`,
+      benchmark: exemptRoom ? 'Miễn ngưỡng Room-to-Run' : `Chỉ tính cản chưa bị phá · Ngưỡng ${policy?.room_to_run_min_r != null ? `>= ${policy.room_to_run_min_r}R` : 'chưa có dữ liệu'}`,
       rawCode: blockedRoom ? blockedRaw : `tp_source=${exec?.tp_source ?? 'none'} · room=${exec?.room_to_run_r ?? 'null'}`,
     },
   };
 
   // Step 4: Staging M15/H1
-  const entryTfLabel = exec?.entry_timeframe === 3600 ? 'H1' : 'M15';
+  const entrySeconds = exec?.entry_timeframe ?? policy?.entry_timeframe;
+  const entryTfLabel = entrySeconds === 3600 ? 'H1' : entrySeconds === 900 ? 'M15' : 'chưa rõ';
+  const maxWait = exec?.max_wait_bars ?? policy?.max_wait_bars;
   let step4Tone: StepTone = 'idle';
   let step4Badge = '—';
   let step4Sub = 'Chờ READY';
@@ -321,8 +324,8 @@ export function buildPipelineStepsVi(
     tooltip: {
       title: '4. Canh điểm vào tối ưu trên khung nhỏ (M15 / H1)',
       description: hasStagingPos
-        ? `Tín hiệu H4/D1 đã duyệt; bot đang chờ tối đa ${exec?.max_wait_bars ?? 6} nến ${entryTfLabel} để khớp nhịp hồi tốt hơn hoặc vào đuổi nếu sóng chạy mạnh.`
-        : 'Khi chiến thuật báo READY và thoáng cản, bot không vào mù ngay ở giá đóng H4 mà mở cửa sổ 6 nến M15 (4 nến H1 với D1) để bắt điểm hồi.',
+        ? `Tín hiệu đã duyệt; bot chờ tối đa ${maxWait ?? '—'} nến ${entryTfLabel} để khớp nhịp hồi hoặc vào đuổi.`
+        : `Khi tín hiệu được duyệt, bot canh điểm vào tối đa ${maxWait ?? '—'} nến ${entryTfLabel}.`,
       benchmark: 'Xanh dương = Đang rình · Xanh lá = Đã khớp · Xám = Chưa kích hoạt',
       rawCode: `entry_tf=${entryTfLabel} · fill_reason=${exec?.fill_reason ?? 'none'}`,
     },
@@ -343,6 +346,15 @@ export function buildPipelineStepsVi(
   } else if (hasStagingPos) {
     step5Badge = 'Sẵn sàng';
   }
+  const tp1R = exec?.tp1 != null && exec.signal_entry != null && exec.risk_dist != null && exec.risk_dist > 0
+    ? `+${(Math.abs(exec.tp1 - exec.signal_entry) / exec.risk_dist).toFixed(2)}R`
+    : 'chưa rõ mức R';
+  const fraction = exec?.partial_fraction != null ? `${exec.partial_fraction * 100}%` : 'tỷ lệ chưa rõ';
+  const trail = exec?.trail_enabled === true
+    ? `Trail SL từ +${exec.trail_activate_r ?? '—'}R${exec.trail_swing_only === true ? ` theo Swing ${evaluation.timeframe}` : exec.trail_swing_only === false ? ' không theo swing' : ''}`
+    : exec?.trail_enabled === false ? 'Trail SL tắt' : 'Chưa có dữ liệu trail SL';
+  const be = exec?.be_activate_r != null ? ` · Dời SL về +0.05R từ +${exec.be_activate_r}R` : '';
+  const partial = exec?.partial_enabled === true ? `TP1: ${tp1R} (${fraction})` : exec?.partial_enabled === false ? 'Không chốt từng phần' : 'Chưa có dữ liệu chốt từng phần';
   const step5: PipelineStepView = {
     id: 'step-5',
     title: '5. SL/TP Động',
@@ -352,9 +364,11 @@ export function buildPipelineStepsVi(
     tooltip: {
       title: '5. Quản trị vị thế động & Trần rủi ro',
       description: hasOpenPos
-        ? 'Khi đạt +1.5R: chốt 50% khối lượng (nếu >= 0.02 lot) và dời SL về hòa vốn (+0.1R); sau đó SL tự trượt theo đáy/đỉnh Swing H4 mới.'
+        ? `${partial} · ${trail}${be}.`
         : 'Chưa có vị thế đang mở (giữ màu Xám trung tính). Khi khớp lệnh, rủi ro tối đa 0.5%/lệnh, 2%/cặp và 4% toàn tài khoản.',
-      benchmark: 'TP1: +1.5R (50%) · Dời SL +0.1R · Trail theo Swing H4',
+      benchmark: hasOpenPos
+        ? `${partial} · ${trail}${be}`
+        : 'TP1: +1.5R (50%) · Dời SL +0.1R · Trail theo Swing H4',
       rawCode: `trail=${String(Boolean(exec?.trail_activated))} · tp1_done=${String(Boolean(exec?.tp1_done))}`,
     },
   };
@@ -393,7 +407,7 @@ export function buildPipelineStepsVi(
       description: step6AdmissionBlocked
         ? `Tín hiệu qua được cản nhưng dừng ở bước kiểm tra rủi ro/sàn cuối cùng: ${formatBlockedReasonVi(blockedRaw)}.`
         : 'Hiển thị khối lượng quy chuẩn (đã đổi units sang lot với Forex/Vàng) và mã lệnh thực tế trên ví Paper hoặc Exness Demo.',
-      benchmark: 'Forex: 1 lot = 100,000 units · Vàng: 1 lot = 100 oz · Min 0.01 lot',
+      benchmark: 'Khối lượng và đơn vị theo thị trường, thông số hợp đồng và giới hạn sàn',
       rawCode: `order_id=${overview.pendingOrderId ?? 'null'} · size=${evaluation.size ?? 'null'} ${evaluation.sizeUnit}`,
     },
   };

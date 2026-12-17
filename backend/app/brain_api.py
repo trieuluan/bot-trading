@@ -268,6 +268,7 @@ def _serialize_strategy_eval(
             "summary": "Chưa có bản ghi evaluation_trace từ runner H4/D1",
             "traces": [],
             "execution": _execution_view(act_pos, {}),
+            "execution_policy": policy_summary(sid),
             "baseline_2r_outcome": None,
         }
     latest = rows[0]
@@ -350,6 +351,7 @@ def _serialize_strategy_eval(
         "blocked_reason": blocked_reason,
         "summary": summary,
         "execution": exec_view,
+        "execution_policy": policy_summary(sid),
         "baseline_2r_outcome": snap.get("baseline_2r_outcome") if isinstance(snap, dict) else None,
         "traces": [
             {

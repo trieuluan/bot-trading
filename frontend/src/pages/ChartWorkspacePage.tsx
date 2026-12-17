@@ -1853,8 +1853,8 @@ export function ChartWorkspacePage({
                     {formatPairPrice(activeEvaluation.stop, pair.decimals)}{' '}
                     <span className="text-[11px] text-text-muted">
                       {activeEvaluation.execution.trail_activated
-                        ? '(Đã dời Swing H4)'
-                        : '(Gốc 2 ATR)'}
+                        ? activeEvaluation.execution.trail_swing_only === true ? `(Đã trail Swing ${activeEvaluation.timeframe})` : '(Đã dời SL)'
+                        : '(SL hiện tại)'}
                     </span>
                   </div>
                 </div>
@@ -1875,10 +1875,12 @@ export function ChartWorkspacePage({
                     : hasAnyTp
                       ? `${
                           activeEvaluation.execution.tp1 != null
-                            ? `50% @ ${formatPairPrice(activeEvaluation.execution.tp1, pair.decimals)}`
+                            ? `${activeEvaluation.execution.partial_fraction != null ? `${activeEvaluation.execution.partial_fraction * 100}%` : 'TP1'} @ ${formatPairPrice(activeEvaluation.execution.tp1, pair.decimals)}`
                             : activeEvaluation.execution.single_leg_fallback
                               ? '1 chân (min lot)'
-                              : 'TP1: Chưa có dữ liệu'
+                              : activeEvaluation.execution.partial_enabled === false
+                                ? 'Không chốt từng phần'
+                                : 'TP1: Chưa có dữ liệu'
                         }${
                           activeEvaluation.target != null
                             ? ` · TP2 ${formatPairPrice(activeEvaluation.target, pair.decimals)}`
@@ -1911,7 +1913,7 @@ export function ChartWorkspacePage({
                   <div className="mt-0.5 font-mono font-semibold text-text-primary tabular-nums">
                     {activeEvaluation.execution.nearest_obstacle != null
                       ? `${formatPairPrice(activeEvaluation.execution.nearest_obstacle, pair.decimals)} (${activeEvaluation.execution.room_to_run_r?.toFixed(2) ?? '—'}R)`
-                      : 'Trống cản'}
+                      : 'Chưa có dữ liệu cản'}
                   </div>
                 </div>
               </div>
