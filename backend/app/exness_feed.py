@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import logging
 import math
+import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
@@ -17,6 +19,14 @@ from .forex_symbols import checked_symbol, configured_symbols
 WORKSPACE = "exness_forex"
 FRAMES = {"15m": ("M15", 900), "1h": ("H1", 3600), "4h": ("H4", 14400)}
 HISTORY_FRAMES = {**FRAMES, "1m": ("M1", 60)}
+log = logging.getLogger("exness_feed")
+
+
+def _obs(event, **fields):
+    try:
+        log.info("obs %s", json.dumps({"ev": event, "ts": time.time(), **fields}, separators=(",", ":")))
+    except Exception:
+        pass  # Observability must not affect ingestion.
 
 
 def connect_exness(mode=None, *, manage_only=False):
@@ -155,6 +165,18 @@ def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", li
                 if len(raw) > cap:
                     raise ExnessError("Exness returned more candles than the declared request cap")
                 entries.extend(normalize_rows(raw, frame, window_start, window_end, symbol))
+            first_writes = []
+            if frame == "4h" and not older and entries:
+                try:
+                    with session.begin_nested():
+                        existing = set(session.execute(select(WorkspaceCandle.price_type, WorkspaceCandle.time).where(
+                            WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == symbol,
+                            WorkspaceCandle.timeframe == frame,
+                            WorkspaceCandle.time.in_({entry["time"] for entry in entries}),
+                        )))
+                        first_writes = sorted({(entry["price_type"], entry["time"]) for entry in entries} - existing)
+                except Exception:
+                    first_writes = []
             insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
             for offset in range(0, len(entries), 500):
                 statement = insert(WorkspaceCandle).values(entries[offset:offset + 500])
@@ -171,8 +193,11 @@ def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", li
             state.last_sync = current
             state.error = state.retry_at = None
             remaining = max(0, (state.started_at - target_start) // step) if older else (end - state.checked_until) // step
-            return {"status": "current" if remaining == 0 else "backfill_history" if older else "backfill", "frame": frame,
-                    "bars": len(entries) // 2, "remaining_intervals": remaining}
+            result = {"status": "current" if remaining == 0 else "backfill_history" if older else "backfill", "frame": frame,
+                      "bars": len(entries) // 2, "remaining_intervals": remaining}
+        for price_type, stamp in first_writes:
+            _obs("candle_first_write", symbol=symbol, tf=step, time=stamp, close=stamp + step, price_type=price_type)
+        return result
     except ExnessError as exc:
         with Session.begin() as session:
             state = session.get(WorkspaceFeedState, (WORKSPACE, symbol, frame), with_for_update=True)

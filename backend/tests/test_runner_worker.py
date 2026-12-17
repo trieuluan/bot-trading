@@ -1,4 +1,7 @@
 from datetime import datetime, timezone
+import json
+import logging
+import time
 
 import pytest
 from sqlalchemy import select, text
@@ -251,6 +254,35 @@ def test_no_data_bounded_then_fail_closed_no_data_yet():
     assert t.broker.submits == 0
     with db.Session() as s:
         assert len(s.execute(select(EvaluationTrace)).scalars().all()) == 1
+
+
+def test_observation_retry_and_evaluation(caplog):
+    caplog.set_level(logging.INFO, logger="runner_worker")
+    seed_baseline()
+    t = target()
+    t.candles = lambda tf, close: []
+    before = time.time()
+    out = []
+    for offset in (10, 15, 25, 45, 85, 145, 205, 265, 325):
+        out += tk(t, CLOSE + offset)
+    after = time.time()
+    events = [json.loads(r.message[4:]) for r in caplog.records if r.name == "runner_worker" and r.message.startswith("obs ")]
+    assert [e["attempts"] for e in events if e["ev"] == "await"] == list(range(1, 9))
+    assert [e["ev"] for e in events[-3:]] == ["await_exhausted", "eval_start", "eval_end"]
+    assert all(before <= e["ts"] <= after and e["last_present"] is False for e in events)
+    assert events[-1]["status"] == out[0]["status"] == "unavailable"
+    assert out[0]["reason"] == "missing_candle:no_data_yet" and t.broker.submits == 0
+
+
+def test_observation_logger_failure_does_not_change_evaluation(monkeypatch):
+    seed_baseline()
+    t = target()
+    t.candles = lambda tf, close: []
+    monkeypatch.setattr(w.log, "info", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("log failed")))
+    out = []
+    for offset in (10, 15, 25, 45, 85, 145, 205, 265, 325):
+        out += tk(t, CLOSE + offset)
+    assert out[0]["reason"] == "missing_candle:no_data_yet" and t.broker.submits == 0
 
 
 def test_gap_is_not_no_data():

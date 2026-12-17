@@ -5,6 +5,7 @@ Per tick: heartbeat -> 00:00 UTC equity snapshot -> quote-driven stops -> new cl
 """
 
 import inspect
+import json
 import logging
 import os
 import time
@@ -17,6 +18,13 @@ from backend.app.execution_policy import DEFAULT_POLICIES
 from backend.app.market import Candle
 
 log = logging.getLogger("runner_worker")
+
+
+def _obs(event, **fields):
+    try:
+        log.info("obs %s", json.dumps({"ev": event, "ts": time.time(), **fields}, separators=(",", ":")))
+    except Exception:
+        pass  # Observability must not affect evaluation.
 
 
 # warmup bars per strategy; fewer rows = backfill still in progress, not a verdict
@@ -431,13 +439,22 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
             )
             if t.done.get(tf) == close:
                 continue
+            obs_fields = {"venue": t.venue, "symbol": t.symbol, "strategy": t.strategy, "tf": tf, "close": close,
+                          "last_present": bool(rows and rows[-1].time + tf == close), "n_rows": len(rows)}
             if (not rows or rows[-1].time + tf != close or len(rows) < t.min_bars) and not runner.find_gaps(
                 rows, tf, rows[-1].time + tf if rows else close
             ):
-                if _awaiting_data(t, tf, close, now):
+                waiting = _awaiting_data(t, tf, close, now)
+                _, attempts, next_try = t.waits.get(tf, (close, 0, 0))
+                _obs("await" if waiting else "await_exhausted", **obs_fields, attempts=attempts, next_try=next_try)
+                if waiting:
                     continue
             else:
+                wait_close, attempts, _ = t.waits.get(tf, (close, 0, 0))
+                if wait_close != close:
+                    attempts = 0
                 t.waits.pop(tf, None)
+                _obs("candle_attempt", **obs_fields, attempts=attempts)
             s_key = (t.venue, t.symbol, tf, close)
             if s_key not in shadow_done:
                 shadow_done.add(s_key)
@@ -481,6 +498,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                     features = None
                 would_block = brain.evaluate_physical_gates(venue=t.venue, features=features) if features else None
                 d1_rows = t.d1_candles(close) if (t.d1_candles and tf != 86400) else None
+                _obs("eval_start", **obs_fields, attempts=attempts)
                 res = runner.process_close(
                     venue=t.venue,
                     account=t.account,
@@ -514,7 +532,9 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                     execution_policy=t.execution_policy,
                     d1_candles=d1_rows,
                 )
+                _obs("eval_end", **obs_fields, attempts=attempts, status=res.get("status"))
             except Exception:
+                _obs("eval_error", **obs_fields, attempts=attempts)
                 log.exception("process_close failed %s %s", t.symbol, tf)
                 continue
             if res["status"] not in ("retry", "busy"):

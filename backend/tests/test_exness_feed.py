@@ -1,4 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import json
+import logging
+import time
 
 import httpx
 import pytest
@@ -45,6 +48,41 @@ class FakeApi:
         from backend.app.exness_feed import HISTORY_FRAMES
         step = next(s for c, s in HISTORY_FRAMES.values() if c == code)
         return [candle(stamp) for stamp in range(start, end, step)]
+
+
+def test_h4_first_write_observation_and_overlap(caplog):
+    caplog.set_level(logging.INFO, logger="exness_feed")
+    before = time.time()
+    sync_page(FakeApi(), "4h", days=1, now=NOW)
+    after = time.time()
+    events = [json.loads(r.message[4:]) for r in caplog.records if r.name == "exness_feed" and r.message.startswith("obs ")]
+    assert len(events) == 12
+    assert all(before <= e["ts"] <= after and e["close"] == e["time"] + 14400 for e in events)
+    caplog.clear()
+    sync_page(FakeApi(rows=[candle(NOW - 14400)]), "4h", days=1, now=NOW + 14400)
+    assert not [r for r in caplog.records if r.name == "exness_feed" and r.message.startswith("obs ")]
+    sync_page(FakeApi(), "1h", days=1, now=NOW)
+    assert not [r for r in caplog.records if r.name == "exness_feed" and r.message.startswith("obs ")]
+
+
+def test_feed_observation_failure_is_isolated(monkeypatch):
+    from sqlalchemy import event
+    from backend.app import exness_feed
+    from backend.app.db import engine
+
+    def fail_select(conn, cursor, statement, parameters, context, executemany):
+        if "workspace_candles.price_type" in statement and statement.lstrip().upper().startswith("SELECT"):
+            raise RuntimeError("observation failed")
+
+    event.listen(engine, "before_cursor_execute", fail_select)
+    try:
+        assert sync_page(FakeApi(), "4h", days=1, now=NOW)["status"] == "current"
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_select)
+    with Session() as session:
+        assert session.query(WorkspaceCandle).count() == 12
+    monkeypatch.setattr(exness_feed.log, "info", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("log failed")))
+    assert sync_page(FakeApi(), "4h", days=1, now=NOW + 14400)["status"] == "current"
 
 
 def test_backfill_atomic_pairs_and_independent_timeframes(monkeypatch):
