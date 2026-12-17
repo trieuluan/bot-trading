@@ -290,6 +290,40 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
     assert len(sent) == 1 and "EURUSD" in sent[0] and "[DEMO · EXNESS]" in sent[0]
 
 
+def test_exness_closed_missing_swap_finalizes_unchanged():
+    with db.Session.begin() as session:
+        session.add(db.EvaluationTrace(id="trace-missing-swap", as_of=1796900000, market="exness",
+            mode="demo", symbol="EURUSD", strategy="donchian_ts_momentum", snapshot={},
+            order_id="missing-swap-order"))
+        session.add(RunnerPosition(id="missing-swap", venue="exness", account="30000149831",
+            symbol="EURUSD", strategy="donchian_ts_momentum", side="long", status="open",
+            size=1000, entry=1.085, stop=1.08, risk=5, notional=1085,
+            order_id="missing-swap-order", broker_order_id="26731139", opened_at=1796900000,
+            trace_id="trace-missing-swap"))
+
+    def history(api, kind, start, end):
+        if kind == "orders":
+            return iter([{"order": {"order_id": "9002", "position_id": "26731139",
+                "instrument": "EURUSD", "direction": "buy", "state": "filled", "comment": None},
+                "event_time": 1796900015}])
+        if kind == "deals":
+            return iter([{"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open",
+                "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": "-1"}},
+                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close",
+                "instrument": "EURUSD", "volume": "0.01", "profit": "10", "commission": "-2", "swap": "0"}}])
+        return iter([])
+
+    broker = ExnessDemoBroker(_exness_client(positions=[]), lambda *_: None, history)
+    assert broker.find_order("missing-swap-order")["net_pnl"] == 7.0
+    runner.recover("30000149831", broker, now=1796901000)
+    with db.Session() as session:
+        position = session.get(RunnerPosition, "missing-swap")
+        assert position.status == "closed"
+        assert position.net_pnl == 7.0
+        assert session.get(db.EvaluationTrace, "trace-missing-swap").label["r_multiple"] == 7 / 5
+        assert "+7.00" in session.get(PaperNotification, "runner:missing-swap:close").message
+
+
 def test_exness_split_stop_after_first_intent_keeps_leg_managed(monkeypatch):
     import threading
 

@@ -4,6 +4,7 @@ from backend.app.forex_position_groups import (
     group_page,
     open_setup_count,
     position_groups,
+    summarize_group,
     ticket_owners,
 )
 
@@ -88,3 +89,19 @@ def test_incomplete_history_does_not_mark_closed():
 def test_missing_position_ids_are_counted_independently():
     positions = [{"instrument": "XAUUSD"}, {"instrument": "XAUUSD", "position_id": None}]
     assert open_setup_count("acc-1", positions, {}) == 2
+
+
+def test_group_cost_complete_aggregation():
+    base = {"symbol": "XAUUSD", "side": "buy", "status": "closed", "initial_volume": 1,
+            "remaining_volume": 0, "open_price": 1, "open_time": 1, "pnl": 7,
+            "has_closes": True, "source": "external"}
+    first = {**base, "position_id": "1", "cost_complete": True, "cost_missing": []}
+    second = {**base, "position_id": "2", "cost_complete": True, "cost_missing": []}
+    assert summarize_group("test", [first, second])["cost_complete"] is True
+    second.update(cost_complete=False, cost_missing=["open.swap:missing"])
+    group = summarize_group("test", [first, second])
+    assert group["cost_complete"] is False
+    assert group["cost_missing"] == ["open.swap:missing"]
+    assert group["realized_pnl"] == 14
+    del second["cost_complete"]
+    assert summarize_group("test", [first, second])["cost_complete"] is None

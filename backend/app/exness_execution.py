@@ -25,6 +25,7 @@ from .db import (
     Session,
 )
 from .exness import ExnessError
+from .exness_costs import deal_cost_audit
 from .exness_demo_client import ExnessDemoClient, ExnessLiveClient, positive_decimal, validate_quote
 from .exness_mode import (
     active_account_id,
@@ -336,6 +337,9 @@ def execution_account_rows(account, symbol):
                     total_net += (_deal_amount(deal.get("commission")) or 0.0)
                     total_net += (_deal_amount(deal.get("swap")) or 0.0)
                 position["pnl"] = total_net
+        audit = deal_cost_audit(position["deals"]) if closes else None
+        position["cost_complete"] = audit["cost_complete"] if audit else None
+        position["cost_missing"] = audit["cost_missing"] if audit else []
         if pid in active_ids:
             position["status"] = "open"
         elif (
@@ -391,6 +395,7 @@ def demo_history(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=1
         "total": len(closed),
         "broker_profit": round(sum(profits), 2) if profits else None,
         "profit_count": len(profits),
+        "cost_incomplete_count": sum(group.get("cost_complete") is False for group in closed),
         "groups": closed[offset : offset + limit],
         "has_more": offset + limit < len(closed),
     }
@@ -446,6 +451,7 @@ def execution_summary(
         "symbol_open_count": sum(p.get("instrument") == symbol for p in broker_positions),
         "closed_count": sum(row["status"] == "closed" for row in rows),
         "broker_profit": round(sum(row.get("pnl") or 0 for row in rows), 2),
+        "cost_incomplete_count": sum(row["status"] == "closed" and row.get("cost_complete") is False for row in rows),
         "runner_positions_count": len(runner_rows),
     }
     if view == "setups":

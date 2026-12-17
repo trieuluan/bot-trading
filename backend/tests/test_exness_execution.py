@@ -311,8 +311,26 @@ def test_summary_pairs_deals_into_positions_including_commission_and_swap():
     assert pos["position_id"] == "99"
     assert pos["status"] == "closed"
     assert pos["pnl"] == pytest.approx(9.5)
+    assert pos["cost_complete"] is False
+    assert pos["cost_missing"] == ["close.commission:missing", "open.swap:missing"]
+    assert data["cost_incomplete_count"] == 1
     assert pos["ownership_verified"] is True
     assert pos["strategy"] == "donchian_ts_momentum"
+
+
+def test_open_position_cost_none():
+    with Session.begin() as session:
+        session.add(ExnessExecutionState(
+            account="31000117657", enabled=False, started_at=NOW,
+            snapshot={"broker": {"positions": [{"instrument": "XAUUSD", "position_id": "open-1",
+                "direction": "buy", "volume": "0.01", "open_price": "4000",
+                "create_time": "2026-10-13T00:00:00Z"}], "orders": []}},
+        ))
+    data = TestClient(app).get("/api/workspaces/exness_forex/execution").json()
+    position = data["positions"][0]
+    assert position["status"] == "open"
+    assert position["cost_complete"] is None
+    assert position["cost_missing"] == []
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "invalid", ""])

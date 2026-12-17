@@ -535,6 +535,8 @@ def orders():
                             "current_price": fx_mark,
                             "floating_pnl": fx_floating_pnl,
                             "floating_r": fx_floating_r,
+                            "cost_complete": position.get("cost_complete"),
+                            "cost_missing": position.get("cost_missing", []),
                         },
                     )
                     rows.append(row)

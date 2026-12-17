@@ -6,9 +6,9 @@ orders or fills alone are not independent decisions.
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
-import math
 import sys
 
+from backend.app.exness_costs import deal_cost_audit
 from backend.app.research_validation import Decision, cluster_decisions
 
 FORWARD_START = int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp())
@@ -44,30 +44,7 @@ WHERE t.as_of >= extract(epoch FROM timestamptz '2026-12-10 00:00+00')
 
 
 def research_exness_pnl(deals):
-    if not deals or not any(deal.get("type") == "open" for deal in deals) or not any(
-        deal.get("type") == "close" for deal in deals
-    ):
-        return None
-    total = 0.0
-    for deal in deals:
-        if deal.get("type") not in ("open", "close"):
-            return None
-        for field in ("commission", "swap", "profit"):
-            raw = deal.get(field)
-            if isinstance(raw, dict):
-                raw = raw.get("amount")
-            if raw is None and field == "profit" and deal["type"] == "open":
-                continue
-            if raw is None or isinstance(raw, bool):
-                return None
-            try:
-                amount = float(raw)
-            except (TypeError, ValueError):
-                return None
-            if not math.isfinite(amount):
-                return None
-            total += amount
-    return total
+    return deal_cost_audit(deals)["net_pnl_strict"]
 
 
 def require_research_costs(positions):

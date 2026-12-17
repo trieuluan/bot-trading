@@ -55,12 +55,17 @@ def summarize_group(identifier, rows):
                 if all(finite(leg.get("initial_volume")) and (not leg.get("has_closes") or finite(leg.get("pnl")))
                        and leg["status"] != "history_incomplete" for leg in legs) else None)
     times = [leg["open_time"] for leg in legs if finite(leg.get("open_time"))]
+    closed_legs = [leg for leg in legs if leg.get("has_closes")]
+    flags = [leg.get("cost_complete") for leg in closed_legs]
+    cost_complete = None if not flags or None in flags else all(flags)
     verified = all(leg.get("ownership_verified") for leg in legs) and first.get("side") in ("buy", "sell")
     return {"id": identifier, "symbol": first["symbol"], "signal_time": first.get("signal_time") if verified else None,
             "strategy": first.get("strategy"), "source": first["source"], "side": first.get("side"),
             "ownership_verified": verified, "status": status, "open_count": len(opened), "ticket_count": len(legs),
             "initial_volume": total, "remaining_volume": remaining, "avg_open_price": entry,
             "open_time": min(times) if times else None, "realized_pnl": realized,
+            "cost_complete": cost_complete,
+            "cost_missing": sorted({missing for leg in closed_legs for missing in leg.get("cost_missing", [])}),
             "history_incomplete": any(leg["status"] == "history_incomplete" or leg.get("initial_volume") is None for leg in legs),
             "tp1_taken": any(leg.get("role") == "tp1" and leg["status"] == "closed" and leg.get("take_profit_filled") for leg in legs),
             "close_requested": any(leg.get("close_requested") for leg in opened), "legs": legs}

@@ -197,6 +197,7 @@ def test_live_history_is_read_only(monkeypatch):
     rows = client.get("/api/orders/unified", params={"environment": "live"}).json()["items"]
     assert len(rows) == 1 and rows[0]["ticket"] == "42" and rows[0]["net_pnl"] is None
     assert rows[0]["provenance"]["net_pnl"] == "unavailable"
+    assert rows[0]["cost_complete"] is False
     with Session() as session:
         assert len(session.query(ExnessDeal).all()) == 2
 
