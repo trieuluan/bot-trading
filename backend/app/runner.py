@@ -35,6 +35,7 @@ from .evaluation_trace import label_closed_order, persist_evaluation
 from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry
 from .notifications import (
     notify_runner_close,
+    notify_runner_close_uncertain,
     notify_runner_leg_stop_update,
     notify_runner_open,
     notify_runner_pending_alert,
@@ -317,7 +318,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         with _locked(account) as conn:
             _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
                    order_id=held["order_id"], would_block=would_block, planned=planned)
-            _mark_closing(conn, held, "channel_exit")
+            _mark_closing(conn, held, "channel_exit", now)
             conn.execute(update(EV).where(EV.c.id == ev["id"]).values(status="done", outcome="exit_signal"))
         close_position(held["id"], "channel_exit", broker, now)
         return {"status": "exit"}
@@ -698,9 +699,9 @@ def _cancel(ev, pos, reason):
     return {"status": "cancelled", "reason": reason}
 
 # --- exits, stops, labels --------------------------------------------------------------------
-def _mark_closing(conn, pos, reason):
+def _mark_closing(conn, pos, reason, now):
     if pos["status"] == "open":
-        plan = {**(pos["execution_plan"] or {}), "notification_close_reason": reason}
+        plan = {**(pos["execution_plan"] or {}), "notification_close_reason": reason, "closing_since": now}
         conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "open")
                      .values(status="closing", execution_plan=plan))
     return (pos["execution_plan"] or {}).get("notification_close_reason", reason)
@@ -717,11 +718,11 @@ def close_position(position_id, reason, broker, now=None):
         current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
         if current["status"] not in ("open", "closing"):
             return {"status": current["status"]}
-        reason = _mark_closing(conn, current, reason)
+        reason = _mark_closing(conn, current, reason, now)
 
     attempt_tokens = {}
 
-    def intent(pid):
+    def intent(pid, submitted_at=None):
         with _locked(pos["account"]) as conn:
             current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
             updated = dict(current["execution_plan"] or {})
@@ -733,6 +734,9 @@ def close_position(position_id, reason, broker, now=None):
             attempts[pid] = token
             updated["close_attempt_tokens"] = attempts
             updated["close_requested_ids"] = [*sent, pid]
+            records = dict(updated.get("close_attempts") or {})
+            records[pid] = {"submitted_at": submitted_at if submitted_at is not None else time.time(), "outcome": "unknown"}
+            updated["close_attempts"] = records
             conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=updated))
             attempt_tokens[pid] = token
             return True
@@ -746,27 +750,62 @@ def close_position(position_id, reason, broker, now=None):
                 attempts.pop(pid)
                 plan["close_attempt_tokens"] = attempts
                 plan["close_requested_ids"] = [p for p in plan.get("close_requested_ids", []) if p != pid]
+                records = dict(plan.get("close_attempts") or {})
+                records[pid] = {**records.get(pid, {}), "outcome": "not_sent"}
+                plan["close_attempts"] = records
                 conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
 
+    def outcome(pid, result, status_code=None):
+        if pid not in attempt_tokens:
+            return
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
+            plan = dict(current["execution_plan"] or {})
+            if (plan.get("close_attempt_tokens") or {}).get(pid) != attempt_tokens[pid]:
+                return
+            records = dict(plan.get("close_attempts") or {})
+            records[pid] = {**records.get(pid, {}), "outcome": result, "status_code": status_code}
+            plan["close_attempts"] = records
+            conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
+
     try:
-        kwargs = {"intent": intent, "not_sent": not_sent} if getattr(broker, "leg_reconciliation", False) else {}
+        kwargs = {"intent": intent, "not_sent": not_sent, "outcome": outcome} if getattr(broker, "leg_reconciliation", False) else {}
         res = broker.close(pos["order_id"] + ":close", pos["symbol"], pos["side"], pos["size"], **kwargs)
     except Exception as exc:  # stays 'closing' (still counted as exposure); recover() retries
+        if pos["venue"] == "exness":
+            _alert_close_uncertain(pos, now)
         return {"status": "closing", "reason": type(exc).__name__}
     if res.get("closed") is False:
+        if pos["venue"] == "exness":
+            _alert_close_uncertain(pos, now)
         return {"status": "closing", "reason": "broker close outcome unknown; reconcile before retry"}
     return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason,
                      paper_notified=res.get("paper_exit_reason") not in (None, "runner"),
-                     broker_closed_at=res.get("broker_closed_at"))
+                     broker_closed_at=res.get("broker_closed_at"), deal_time=res.get("deal_time"),
+                     missing_close_costs=res.get("missing_close_costs"), inferred_reason=res.get("inferred_close_reason"))
 
-def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_closed_at=None):
+def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_closed_at=None, deal_time=None, missing_close_costs=None, inferred_reason=None):
     if net_pnl is not None and not math.isfinite(net_pnl):
         net_pnl = None
     with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+        plan = dict(current["execution_plan"] or {})
+        closed_at = now
+        if pos["venue"] == "exness":
+            plan["close_reconciled_at"] = now
+            plan["inferred_close_reason"] = inferred_reason or (
+                "runner_channel_exit" if reason == "channel_exit" and plan.get("close_requested_ids") else "unknown")
+            if type(broker_closed_at) is int and broker_closed_at > 0:
+                plan["deal_time"] = deal_time if deal_time is not None else broker_closed_at
+                closed_at = broker_closed_at
+            plan["missing_close_costs"] = missing_close_costs if missing_close_costs is not None else ["commission", "swap"]
+            plan["net_pnl_incomplete"] = bool(plan["missing_close_costs"])
         cur = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("open", "closing")))
-                           .values(status="closed", closed_at=now, net_pnl=net_pnl))
+                           .values(status="closed", closed_at=closed_at, net_pnl=net_pnl, execution_plan=plan))
         if cur.rowcount == 1:
             with OrmSession(bind=conn) as s:
+                if plan.get("close_unknown_alerted"):
+                    notify_runner_close_uncertain(s, current, resolved=True)
                 if pos["trace_id"] and type(broker_closed_at) is int:
                     trace = s.get(EvaluationTrace, pos["trace_id"])
                     if trace is not None and isinstance(trace.snapshot, dict) and trace.as_of <= broker_closed_at <= now:
@@ -774,12 +813,52 @@ def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_cl
                 if net_pnl is not None and pos["trace_id"]:
                     trace = s.get(EvaluationTrace, pos["trace_id"])
                     if trace is not None:
-                        label_closed_order(trace, order_id=pos["order_id"], status="closed", closed_at=now,
+                        label_closed_order(trace, order_id=pos["order_id"], status="closed", closed_at=closed_at,
                                            net_pnl=net_pnl, initial_risk=pos["risk"], source=source)
                 if not paper_notified:
                     notify_runner_close(s, pos, net_pnl, reason, now)
                 s.flush()
     return {"status": "closed", "reason": reason}
+
+def _alert_close_uncertain(pos, now):
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "closing")).mappings().first()
+        if not current:
+            return
+        plan = dict(current["execution_plan"] or {})
+        since = plan.get("closing_since")
+        if not isinstance(since, (int, float)) or not math.isfinite(since):
+            plan["closing_since"] = now
+        elif now >= since + 900 and not plan.get("close_unknown_alerted"):
+            with OrmSession(bind=conn) as session:
+                notify_runner_close_uncertain(session, current)
+                session.flush()
+            plan["close_unknown_alerted"] = True
+        conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
+
+def _reconcile_closed_costs(pos, broker, now):
+    plan = pos["execution_plan"] or {}
+    if not plan.get("net_pnl_incomplete") or plan.get("fee_data_available") or now < plan.get("cost_checked_at", 0) + 900:
+        return
+    try:
+        found = broker.find_order(pos["order_id"])
+    except Exception:
+        return
+    if not found or not found.get("closed") or found.get("missing_close_costs") is None:
+        return
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "closed")).mappings().first()
+        if not current:
+            return
+        plan = dict(current["execution_plan"] or {})
+        if not plan.get("net_pnl_incomplete"):
+            return
+        plan["cost_checked_at"] = now
+        plan["missing_close_costs"] = found["missing_close_costs"]
+        if not found["missing_close_costs"]:
+            plan["fee_data_available"] = True
+            plan["net_pnl_requires_reconciliation"] = True
+        conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
 
 def on_quote(*, account, symbol, bid, ask, quote_at, broker, now=None, max_age=30):
     """Local SL/TP for positions whose stop is not held by the broker; stale quotes never trigger."""
@@ -1154,6 +1233,11 @@ def recover(account, broker, now=None, *, entry_context=None):
     now = _now(now)
     with db.Session() as s:
         rows = s.execute(select(POS).where(POS.c.account == account, POS.c.status.in_(ACTIVE))).mappings().all()
+        closed = s.execute(select(POS).where(POS.c.account == account, POS.c.venue == "exness",
+                                             POS.c.status == "closed",
+                                             POS.c.execution_plan["net_pnl_incomplete"].as_boolean() == True)).mappings().all()
+    for p in closed:
+        _reconcile_closed_costs(p, broker, now)
     for p in rows:
         if p["status"] == "staging":
             exp = int((p.get("execution_plan") or {}).get("expires_at") or now)
@@ -1183,7 +1267,8 @@ def recover(account, broker, now=None, *, entry_context=None):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,
                       paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
-                      broker_closed_at=found.get("broker_closed_at"))
+                      broker_closed_at=found.get("broker_closed_at"), deal_time=found.get("deal_time"),
+                      missing_close_costs=found.get("missing_close_costs"), inferred_reason=found.get("inferred_close_reason"))
         elif p["status"] == "pending":
             if p["venue"] == "exness" and (not found or not found.get("complete", True)):
                 _alert_unconfirmed_submission(p, now)

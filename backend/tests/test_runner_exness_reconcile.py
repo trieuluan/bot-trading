@@ -75,6 +75,93 @@ def broker_for(client, history=None):
     return ExnessDemoBroker(client, None, history or (lambda *_: iter(())))
 
 
+def test_close_records_deal_time_and_incomplete_costs():
+    make_row()
+    with db.Session.begin() as session:
+        session.get(RunnerPosition, "pending").status = "closing"
+    with db.Session() as session:
+        pos = session.execute(select(runner.POS).where(runner.POS.c.id == "pending")).mappings().one()
+    stamp = "2027-01-15T08:00:05.497Z"
+    runner._finalize(pos, 70.4, "exness_demo", AT + 10, "broker_exit",
+                     broker_closed_at=AT + 5, deal_time=stamp, missing_close_costs=["commission", "swap"])
+    with db.Session() as session:
+        row = session.get(RunnerPosition, "pending")
+        assert row.closed_at == AT + 5
+        assert row.net_pnl == 70.4
+        assert row.execution_plan["deal_time"] == stamp
+        assert row.execution_plan["close_reconciled_at"] == AT + 10
+        assert row.execution_plan["net_pnl_incomplete"] is True
+
+
+def test_unknown_close_alert_once_and_resolved_without_resend():
+    make_row()
+    with db.Session.begin() as session:
+        session.get(RunnerPosition, "pending").status = "open"
+
+    class Broker:
+        leg_reconciliation = True
+        calls = 0
+        closed = False
+
+        def close(self, key, symbol, side, size, *, intent, not_sent, outcome):
+            if self.closed:
+                return {"closed": True, "broker_closed_at": AT + 2000, "missing_close_costs": ["swap"]}
+            try:
+                intent("101", AT)
+            except RuntimeError:
+                return {"closed": False}
+            self.calls += 1
+            outcome("101", "unknown")
+            return {"closed": False}
+
+    broker = Broker()
+    runner.close_position("pending", "channel_exit", broker, AT)
+    runner.recover(ACCOUNT, broker, AT + 899)
+    assert "runner:close-unknown:pending" not in notifications()
+    runner.recover(ACCOUNT, broker, AT + 900)
+    runner.recover(ACCOUNT, broker, AT + 1800)
+    assert notifications().count("runner:close-unknown:pending") == 1
+    assert broker.calls == 1
+    broker.closed = True
+    runner.recover(ACCOUNT, broker, AT + 2001)
+    assert notifications().count("runner:close-resolved:pending") == 1
+    assert state()[2]["inferred_close_reason"] == "runner_channel_exit"
+
+
+def test_late_fee_evidence_flags_without_changing_pnl():
+    make_row()
+    with db.Session.begin() as session:
+        row = session.get(RunnerPosition, "pending")
+        row.status, row.net_pnl = "closed", 70.4
+        row.execution_plan = {**row.execution_plan, "net_pnl_incomplete": True, "missing_close_costs": ["swap"]}
+    broker = SimpleNamespace(find_order=lambda key: {"closed": True, "missing_close_costs": [], "net_pnl": 69.0})
+    runner.recover(ACCOUNT, broker, AT + 2000)
+    with db.Session() as session:
+        row = session.get(RunnerPosition, "pending")
+        assert row.net_pnl == 70.4
+        assert row.execution_plan["fee_data_available"] is True
+        assert row.execution_plan["net_pnl_requires_reconciliation"] is True
+
+
+def test_broker_deal_missing_costs_and_stop_match():
+    make_row()
+    with db.Session.begin() as session:
+        row = session.get(RunnerPosition, "pending")
+        row.status = "open"
+        row.broker_order_id = "101"
+        row.execution_plan = {"exness_legs": {"main": {"pid": "101", "state": "accepted", "stop": 3753.238}}}
+    opened = {**position(), "type": "open", "deal_id": "1", "account_id": ACCOUNT, "commission": "-0.55"}
+    closed = {**position(), "type": "close", "deal_id": "2", "account_id": ACCOUNT,
+              "profit": "70.95", "price": "3753.238", "event_time": "2027-01-15T08:00:05.497Z"}
+    def history(api, kind, start, end):
+        return iter([{"deal": opened}, {"deal": closed}]) if kind == "deals" else iter(())
+    found = broker_for(Client(), history).find_order("key")
+    assert found["missing_close_costs"] == ["commission", "swap"]
+    assert found["net_pnl"] == pytest.approx(70.4)
+    assert found["deal_time"] == closed["event_time"]
+    assert found["inferred_close_reason"] == "broker_stop_match"
+
+
 @pytest.mark.parametrize("response", [None, "101"])
 def test_one_new_position_adopted_once_after_restart(response):
     make_row(response=response)

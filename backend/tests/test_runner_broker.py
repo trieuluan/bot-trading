@@ -523,7 +523,7 @@ def test_close_known_not_sent_can_retry_unknown_never_retries(monkeypatch, caplo
     client = _exness_client(positions=[{"position_id": "101"}])
     attempts = []
     def mutate(method, key, body=None, **kw):
-        kw["on_submit"]({})
+        kw["on_submit"]({"submitted_at": at + len(attempts)})
         attempts.append(key)
         if len(attempts) == 1:
             kw["on_not_sent"]()
@@ -533,7 +533,7 @@ def test_close_known_not_sent_can_retry_unknown_never_retries(monkeypatch, caplo
     broker = ExnessDemoBroker(client, None, lambda *_: iter(()))
     runner.close_position("close-proof", "stop", broker, at)
     runner.recover("30000149831", broker, at + 1)
-    runner.recover("30000149831", broker, at + 2)
+    runner.recover("30000149831", ExnessDemoBroker(client, None, lambda *_: iter(())), at + 2)
     assert len(attempts) == 2
     assert "runner_close_reconcile_required position_id=close-proof" in caplog.text
     assert "broker close outcome unknown" in caplog.text
@@ -541,3 +541,4 @@ def test_close_known_not_sent_can_retry_unknown_never_retries(monkeypatch, caplo
         pos = s.get(RunnerPosition, "close-proof")
         assert pos.status == "closing"
         assert pos.execution_plan["close_requested_ids"] == ["101"]
+        assert pos.execution_plan["close_attempts"]["101"] == {"submitted_at": at + 1, "outcome": "unknown", "status_code": None}

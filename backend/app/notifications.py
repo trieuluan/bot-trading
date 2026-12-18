@@ -402,6 +402,15 @@ def notify_runner_pending_alert(session, pos):
     ]))
 
 
+def notify_runner_close_uncertain(session, pos, resolved=False):
+    state = "resolved" if resolved else "unknown"
+    message = "Đã đối soát đóng vị thế." if resolved else "Kết quả đóng chưa rõ quá 15 phút; cần đối soát, không gửi lại."
+    queue(session, f"runner:close-{state}:{pos['id']}", "\n".join([
+        f"<b>CẢNH BÁO EXNESS</b> · <code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
+        f"Lệnh <code>{esc(pos['id'])}</code>: {message}",
+    ]))
+
+
 def notify_runner_unknown_position(session, account, position):
     pid = str(position["position_id"])
     identity = hashlib.sha256(f"{account}:{pid}".encode()).hexdigest()

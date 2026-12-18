@@ -255,7 +255,7 @@ class ExnessDemoBroker:
     def _tp1_comment(key: str) -> str:
         return f"{key[:28]}:tp1"
 
-    def _position_deals(self, pid, start, end):
+    def _position_deals(self, pid, start, end, *, refresh=False):
         account = getattr(self.client.api, "account_id", "")
         with Session() as s:
             cached = [
@@ -266,13 +266,18 @@ class ExnessDemoBroker:
                     .order_by(ExnessDeal.event_time, ExnessDeal.deal_id)
                 ).all()
             ]
-        if any(d.get("type") == "close" for d in cached):
+        if not refresh and any(d.get("type") == "close" for d in cached):
             return cached
-        remote = [
-            {**item["deal"], "event_time": item.get("event_time") or item["deal"].get("event_time")}
-            for item in self.history(self.client.api, "deals", start, end)
-            if str(item["deal"].get("position_id")) == pid
-        ]
+        try:
+            remote = [
+                {**item["deal"], "event_time": item.get("event_time") or item["deal"].get("event_time")}
+                for item in self.history(self.client.api, "deals", start, end)
+                if str(item["deal"].get("position_id")) == pid
+            ]
+        except Exception:
+            if not cached:
+                raise
+            return cached
         return remote or cached
 
     def candidates(self, pos, name, leg, snap, *, legacy=False):
@@ -479,21 +484,35 @@ class ExnessDemoBroker:
         if open_ids:
             out["stop"] = next((leg["stop"] for leg in legs.values() if leg.get("stop")), pos.stop)
         if closed:
-            leg_deals = {pid: self._position_deals(pid, start, end) for pid in closed_ids}
+            leg_deals = {pid: (self._position_deals(pid, start, end, refresh=True) if pos.status == "closed"
+                               else self._position_deals(pid, start, end)) for pid in closed_ids}
             pnls = [_net_pnl_from_deals(deals) for deals in leg_deals.values()]
             out["net_pnl"] = sum(pnls) if all(p is not None for p in pnls) else None
-            if all(self._deals_prove_full_close(deals, account=account, pid=pid, symbol=pos.symbol,
-                                                expected_dir=direction) for pid, deals in leg_deals.items()):
+            close_deals = [deal for deals in leg_deals.values() for deal in deals if deal.get("type") == "close"]
+            proven = all(self._deals_prove_full_close(deals, account=account, pid=pid, symbol=pos.symbol,
+                                                       expected_dir=direction) for pid, deals in leg_deals.items())
+            out["missing_close_costs"] = (sorted({key for deal in close_deals for key in ("commission", "swap")
+                                                   if (value := _deal_amount(deal.get(key))) is None or not math.isfinite(value)})
+                                          if close_deals and proven else ["commission", "swap"])
+            try:
+                stops = {str(leg.get("pid")): Decimal(str(leg.get("stop") or pos.stop)) for leg in legs.values()}
+                if proven and close_deals and all(Decimal(str(deal["price"])) == stops[str(deal["position_id"])] for deal in close_deals):
+                    out["inferred_close_reason"] = "broker_stop_match"
+            except (KeyError, ValueError, ArithmeticError):
+                pass
+            if proven:
                 closes = [deal.get("event_time") for deals in leg_deals.values() for deal in deals
                           if deal.get("type") == "close"]
                 try:
-                    closes = [int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+                    parsed = [datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
                               if isinstance(stamp, str) and datetime.fromisoformat(stamp.replace("Z", "+00:00")).tzinfo
                               else stamp for stamp in closes]
                 except (ValueError, OverflowError):
-                    closes = []
-                if closes and all(type(stamp) is int and stamp > 0 for stamp in closes):
-                    out["broker_closed_at"] = max(closes)
+                    parsed = []
+                if parsed and all(type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 for stamp in parsed):
+                    index = max(range(len(parsed)), key=parsed.__getitem__)
+                    out["broker_closed_at"] = int(parsed[index])
+                    out["deal_time"] = closes[index]
         if not manifest and not ids and pos.status == "pending":
             return None
         return out
@@ -967,22 +986,28 @@ class ExnessDemoBroker:
             result["stop"] = min(stops) if side == "long" else max(stops)
         return result
 
-    def close(self, key, symbol, side, size, *, intent=None, not_sent=None):
+    def close(self, key, symbol, side, size, *, intent=None, not_sent=None, outcome=None):
         order_key = key.removesuffix(":close")
         found = self.find_order(order_key)
         if found is None:
             return {"closed": False}
         for name, pid in found["leg_ids"].items():
             if pid in found["open_ids"]:
-                kwargs = {"on_submit": lambda _s, pid=pid: intent(pid)} if intent else {}
+                kwargs = {"on_submit": lambda submission, pid=pid: intent(pid, submission.get("submitted_at"))} if intent else {}
                 if not_sent:
                     kwargs["on_not_sent"] = lambda pid=pid: not_sent(pid)
                 try:
                     self.client.mutate("DELETE", key if name == "main" else f"{key}:tp1",
                                        position_id=pid, quote_source=self._quote_source(symbol), **kwargs)
-                except Exception:
+                    if outcome:
+                        outcome(pid, "accepted", 202)
+                except Exception as exc:
+                    if outcome:
+                        outcome(pid, "unknown", getattr(exc, "status_code", None))
                     # A failed leg must not prevent a protective close attempt on the other leg.
                     continue
         found = self.find_order(order_key) or found
         return {"closed": found["closed"], "net_pnl": found.get("net_pnl"), "source": "exness_demo",
-                "broker_closed_at": found.get("broker_closed_at")}
+                "broker_closed_at": found.get("broker_closed_at"),
+                "deal_time": found.get("deal_time"), "missing_close_costs": found.get("missing_close_costs"),
+                "inferred_close_reason": found.get("inferred_close_reason")}
