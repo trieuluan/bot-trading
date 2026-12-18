@@ -301,6 +301,9 @@ class ExnessDemoBroker:
             if type(digits) is not int or not 0 <= digits <= 10:
                 return []
             tick = Decimal(1).scaleb(-digits)
+            if legacy:
+                expected_stop = expected_stop.quantize(tick)
+                expected_target = expected_target.quantize(tick) if expected_target is not None else None
             plan_stop = plan.get("current_stop") or plan.get("initial_stop")
             plan_target = plan.get("tp1") if name == "tp1" else plan.get("tp2")
             if plan_stop is not None and positive_decimal(plan_stop).quantize(tick) != expected_stop:

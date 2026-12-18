@@ -18,6 +18,7 @@ def main():
     api = ExnessReadOnly.from_env()
     if api.account_id != args.account:
         raise ValueError("Configured broker account does not match --account")
+    api.use_access_point()
     broker = ExnessDemoBroker(ExnessDemoClient(api, manage_only=True), None, history)
     if args.approve:
         print(json.dumps(runner.approve_legacy_position(args.position_id, args.approve, broker)))

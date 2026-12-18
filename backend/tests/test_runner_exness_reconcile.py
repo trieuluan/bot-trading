@@ -154,6 +154,51 @@ def test_old_pending_exposes_candidates_but_requires_fresh_owner_approval(caplog
     assert notifications().count("runner:pending:open") == 1
 
 
+@pytest.mark.parametrize("target,expected", [("3575.402", ["28952267"]), ("3575.403", [])])
+def test_legacy_candidate_quantizes_execution_plan_prices(target, expected):
+    make_row(legacy=True)
+    with db.Session.begin() as session:
+        row = session.get(RunnerPosition, "pending")
+        row.size = 1.0121418403187474
+        row.stop = 3753.238142857143
+        plan = deepcopy(row.execution_plan)
+        plan.update(initial_stop=3753.238142857143, tp2=3575.402085714286)
+        plan["exness_legs"]["main"].update(at=1797556502, stop=3753.238142857143)
+        row.execution_plan = plan
+    client = Client()
+    client.positions = [position("28952267")]
+    client.positions[0]["create_time"] = "2026-12-18T01:16:04.829Z"
+    client.orders = [protection("28952267", target=target)]
+    with db.Session() as session:
+        row = session.get(RunnerPosition, "pending")
+        found = broker_for(client).candidates(row, "main", row.execution_plan["exness_legs"]["main"],
+                                               client.snapshot(), legacy=True)
+    assert [candidate["pid"] for candidate in found] == expected
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_approval_cli_uses_access_point_before_read_or_approval(monkeypatch, approve):
+    import sys
+    from backend.app import runner_approval
+
+    make_row(legacy=True)
+    client = Client()
+    calls = []
+    client.api.use_access_point = lambda: calls.append("access_point")
+    client.snapshot = lambda: calls.append("snapshot") or {"positions": [], "orders": []}
+    monkeypatch.setattr(runner_approval.ExnessReadOnly, "from_env", lambda: client.api)
+    monkeypatch.setattr(runner_approval, "ExnessDemoClient", lambda api, manage_only: client)
+    monkeypatch.setattr(runner_approval.runner, "approve_legacy_position",
+                        lambda *args: calls.append("approve") or {})
+    args = ["runner_approval", "pending", "--account", ACCOUNT]
+    if approve:
+        args += ["--approve", "28952267"]
+    monkeypatch.setattr(sys, "argv", args)
+    runner_approval.main()
+    assert calls == ["access_point", "approve" if approve else "snapshot"]
+    assert client.calls == 0
+
+
 def test_unmatched_position_alert_dedupes_without_claiming_bot_origin():
     client = Client()
     client.positions, client.orders = [position()], [protection()]
