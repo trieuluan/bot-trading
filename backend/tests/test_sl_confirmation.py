@@ -1,5 +1,6 @@
 import socket
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -284,7 +285,8 @@ def test_exness_submit_stores_quantized_stop_in_db_and_open_notification():
         submitted = False
 
         def snapshot(self):
-            return {"positions": [{"position_id": "267999"}] if self.submitted else [],
+            return {"positions": [{"position_id": "267999", "instrument": "EURUSD", "direction": "sell",
+                                   "volume": "0.09", "create_time": datetime.fromtimestamp(NOW, timezone.utc).isoformat()}] if self.submitted else [],
                     "orders": [{"position_id": "267999", "order_id": "42", "order_type": "sltp",
                                 "stop_loss_price": "1.08454"}] if self.submitted else []}
 

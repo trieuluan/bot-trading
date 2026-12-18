@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from .db import ExnessDeal, PaperCommand, PaperTrade, RunnerPosition, Session
 from .exness import ExnessError
-from .exness_demo_client import positive_decimal
+from .exness_demo_client import positive_decimal, validate_quote
 from .runner_stop import StopChanges, classify_ack, classify, stop_key
 
 
@@ -275,7 +275,94 @@ class ExnessDemoBroker:
         ]
         return remote or cached
 
-    def find_order(self, key, since=None):
+    def candidates(self, pos, name, leg, snap, *, legacy=False):
+        account = str(self.client.api.account_id)
+        if pos.account != account or not isinstance(snap.get("positions"), list) or not isinstance(snap.get("orders"), list):
+            raise RuntimeError("Incomplete Exness snapshot")
+        if not legacy:
+            before_ids = leg.get("before_ids")
+            if not isinstance(before_ids, list) or any(not isinstance(pid, str) or not pid.isdigit() for pid in before_ids):
+                return []
+        before = set(leg.get("before_ids") or [])
+        body = leg.get("request") or {}
+        if legacy:
+            condition = self.client.api.condition(pos.symbol)
+            step = positive_decimal(condition["volume_step"])
+            volume = (positive_decimal(pos.size) / positive_decimal(condition["contract_size"]) / step).to_integral_value(rounding=ROUND_DOWN) * step
+            plan = pos.execution_plan or {}
+            body = {"volume": str(volume), "stop_loss_price": leg.get("stop") or pos.stop,
+                    "take_profit_price": plan.get("tp1") if name == "tp1" else plan.get("tp2") or pos.target}
+        try:
+            expected_volume = positive_decimal(body["volume"])
+            expected_stop = positive_decimal(body["stop_loss_price"])
+            expected_target = positive_decimal(body["take_profit_price"]) if body.get("take_profit_price") is not None else None
+            plan = pos.execution_plan or {}
+            digits = condition.get("point_digits") if legacy else max(0, -expected_stop.as_tuple().exponent)
+            if type(digits) is not int or not 0 <= digits <= 10:
+                return []
+            tick = Decimal(1).scaleb(-digits)
+            plan_stop = plan.get("current_stop") or plan.get("initial_stop")
+            plan_target = plan.get("tp1") if name == "tp1" else plan.get("tp2")
+            if plan_stop is not None and positive_decimal(plan_stop).quantize(tick) != expected_stop:
+                return []
+            if plan_target is not None and (expected_target is None or positive_decimal(plan_target).quantize(tick) != expected_target):
+                return []
+            started = float(leg["at"])
+            if not math.isfinite(started):
+                return []
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return []
+        with Session() as session:
+            others = session.scalars(select(RunnerPosition).where(RunnerPosition.account == account,
+                                                                  RunnerPosition.venue == "exness",
+                                                                  RunnerPosition.id != pos.id)).all()
+            claimed = {str(pid) for other in others for pid in (
+                other.broker_order_id, (other.execution_plan or {}).get("tp1_broker_order_id")) if pid}
+            for other in others:
+                claimed.update(str(value) for item in ((other.execution_plan or {}).get("exness_legs") or {}).values()
+                               for value in (item.get("pid"), item.get("response_pid")) if value)
+        claimed.update(str(item["pid"]) for leg_name, item in ((pos.execution_plan or {}).get("exness_legs") or {}).items()
+                       if leg_name != name and item.get("pid"))
+        candidates = []
+        for row in snap["positions"]:
+            if not isinstance(row, dict) or not str(row.get("position_id") or "").isdigit():
+                raise RuntimeError("Incomplete Exness position")
+            pid = str(row["position_id"])
+            if pid in before or pid in claimed:
+                continue
+            if not row.get("instrument"):
+                raise RuntimeError("Incomplete Exness instrument")
+            if row["instrument"] != pos.symbol:
+                continue
+            if row.get("account_id") is not None and str(row["account_id"]) != account:
+                continue
+            direction = row.get("direction") or row.get("side")
+            if direction not in ("buy", "sell"):
+                raise RuntimeError("Incomplete Exness direction")
+            if direction != self._expected_direction(pos.side):
+                continue
+            try:
+                timestamp = datetime.fromisoformat(row["create_time"].replace("Z", "+00:00"))
+                if timestamp.tzinfo is None:
+                    raise ValueError("Missing timezone")
+                if not started - 5 <= timestamp.timestamp() <= started + 180:
+                    continue
+                if positive_decimal(row["volume"]) != expected_volume:
+                    continue
+                protection = [order for order in snap["orders"] if str(order.get("position_id")) == pid and order.get("order_type") == "sltp"]
+                if len(protection) != 1 or not str(protection[0].get("order_id") or "").isdigit():
+                    raise ValueError("Missing or ambiguous protection")
+                if positive_decimal(protection[0].get("stop_loss_price")) != expected_stop:
+                    continue
+                if expected_target is not None and positive_decimal(protection[0].get("take_profit_price")) != expected_target:
+                    continue
+            except (KeyError, TypeError, ValueError, ArithmeticError, OverflowError) as exc:
+                raise RuntimeError("Incomplete Exness candidate evidence") from exc
+            candidates.append({"pid": pid, "create_time": row["create_time"], "volume": str(row["volume"]),
+                               "stop": str(protection[0]["stop_loss_price"]), "target": protection[0].get("take_profit_price")})
+        return candidates
+
+    def find_order(self, key, since=None, *, approved_pid=None):
         now = int(time.time())
         with Session() as s:
             pos = s.scalar(select(RunnerPosition).where(RunnerPosition.order_id == key))
@@ -304,6 +391,39 @@ class ExnessDemoBroker:
         fills = []
         for name, leg in legs.items():
             pid = str(leg.get("pid") or "")
+            if not pid or pid.startswith("pending:"):
+                if manifest and pos.status == "pending":
+                    legacy = "before_ids" not in leg
+                    try:
+                        matches = self.candidates(pos, name, leg, snap, legacy=legacy)
+                        if not legacy and not matches and self.history:
+                            response_pid = str(leg.get("response_pid") or "")
+                            if response_pid:
+                                deals = self._position_deals(response_pid, start, end)
+                            else:
+                                deals = [{**item["deal"], "event_time": item.get("event_time") or item["deal"].get("event_time")}
+                                         for item in self.history(self.client.api, "deals", start, end)]
+                            pids = {str(deal["position_id"]) for deal in deals if deal.get("position_id")}
+                            historical_positions = []
+                            for deal_pid in pids:
+                                opens = [deal for deal in deals if deal.get("type") == "open" and str(deal.get("position_id")) == deal_pid]
+                                if len(opens) == 1 and self._deals_prove_full_close(deals, account=account, pid=deal_pid, symbol=pos.symbol, expected_dir=direction):
+                                    historical_positions.append({**opens[0], "create_time": opens[0].get("event_time")})
+                            if historical_positions:
+                                orders = [item["order"] for item in self.history(self.client.api, "orders", start, end)]
+                                matches = self.candidates(pos, name, leg, {"positions": historical_positions, "orders": orders})
+                    except Exception:
+                        continue
+                    if legacy:
+                        if matches:
+                            logging.getLogger(__name__).warning("exness_legacy_candidates account=%s position_id=%s symbol=%s side=%s leg=%s submitted_at=%s candidates=%s", account, pos.id, pos.symbol, pos.side, name, leg.get("at"), matches)
+                        if not approved_pid or len(legs) != 1 or len(matches) != 1 or matches[0]["pid"] != str(approved_pid):
+                            continue
+                    if len(matches) != 1 or (leg.get("response_pid") and leg["response_pid"] != matches[0]["pid"]):
+                        continue
+                    pid = matches[0]["pid"]
+                else:
+                    pid = ""
             if not pid or pid.startswith("pending:"):
                 comment = self._tp1_comment(key) if name == "tp1" else key[:32]
                 matches = {str(row["position_id"]) for row in snap["positions"]
@@ -375,13 +495,52 @@ class ExnessDemoBroker:
             return None
         return out
 
+    def unmatched_positions(self):
+        snapshot = self.client.snapshot()
+        if not isinstance(snapshot.get("positions"), list) or not isinstance(snapshot.get("orders"), list):
+            raise RuntimeError("Incomplete Exness snapshot")
+        account = str(self.client.api.account_id)
+        with Session() as session:
+            rows = session.scalars(select(RunnerPosition).where(RunnerPosition.account == account, RunnerPosition.venue == "exness")).all()
+            claimed = {str(pid) for row in rows for pid in (row.broker_order_id, (row.execution_plan or {}).get("tp1_broker_order_id")) if pid}
+            for row in rows:
+                claimed.update(str(leg["pid"]) for leg in ((row.execution_plan or {}).get("exness_legs") or {}).values() if leg.get("pid"))
+        if any(not isinstance(row, dict) or not row.get("position_id") or not row.get("instrument") for row in snapshot["positions"]):
+            raise RuntimeError("Incomplete Exness position")
+        return [row for row in snapshot["positions"] if str(row["position_id"]) not in claimed]
+
     def _quote_source(self, symbol):
         return (lambda: self.quote_source(symbol)) if self.quote_source else None
 
     def _submit_leg(self, name, key, body, intent, accepted):
         kwargs = {"quote_source": self._quote_source(body["instrument"]), "build": lambda _q: body}
         if intent or getattr(self.client, "is_live", False):
-            kwargs["on_submit"] = lambda submission: intent(name, float(body["stop_loss_price"]), submission.get("quote")) if intent else None
+            def on_submit(submission):
+                if not intent:
+                    return
+                started = time.monotonic()
+                snapshot = self.client.snapshot()
+                if not isinstance(snapshot.get("positions"), list) or not isinstance(snapshot.get("orders"), list):
+                    raise RuntimeError("Incomplete pre-submit snapshot")
+                if any(not isinstance(row, dict) or not str(row.get("position_id") or "").isdigit() or not row.get("instrument") for row in snapshot["positions"]):
+                    raise RuntimeError("Incomplete pre-submit position")
+                delay = getattr(self.client.api, "next_request", 0) - time.monotonic()
+                if delay > 10:
+                    raise RuntimeError("Exness request delay too long")
+                if delay > 0:
+                    time.sleep(delay)
+                if submission.get("quote"):
+                    quote_source = self._quote_source(body["instrument"])
+                    if quote_source:
+                        submission["quote"] = quote_source()
+                    validate_quote(submission["quote"])
+                before = [str(row["position_id"]) for row in snapshot["positions"] if row["instrument"] == body["instrument"]]
+                submitted_at = submission.get("submitted_at")
+                if type(submitted_at) in (int, float) and math.isfinite(submitted_at):
+                    submitted_at += max(0, time.monotonic() - started)
+                intent(name, float(body["stop_loss_price"]), submission.get("quote"),
+                       {"before_ids": before, "request": body, "submitted_at": submitted_at})
+            kwargs["on_submit"] = on_submit
         response = self.client.mutate("POST", key, body, **kwargs)
         pid = _extract_position_id(response)
         if accepted:

@@ -394,6 +394,23 @@ def notify_runner_stop_alert(session, pos, pid, kind, token_hash, now):
     ]))
 
 
+def notify_runner_pending_alert(session, pos):
+    queue(session, f"runner:pending-alert:{pos['id']}", "\n".join([
+        f"<b>CẢNH BÁO EXNESS</b> · <code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
+        f"Lệnh <code>{esc(pos['id'])}</code> đã gửi hoặc đang gửi, chưa xác nhận nối vị thế broker.",
+        "Cần đối soát; không gửi lại lệnh.",
+    ]))
+
+
+def notify_runner_unknown_position(session, account, position):
+    pid = str(position["position_id"])
+    identity = hashlib.sha256(f"{account}:{pid}".encode()).hexdigest()
+    queue(session, f"runner:unknown-position:{identity}", "\n".join([
+        f"<b>CẢNH BÁO EXNESS</b> · <code>{esc(position['instrument'])}</code> · tài khoản <code>{esc(account)}</code>",
+        f"Vị thế broker <code>{esc(pid)}</code> chưa xác định nguồn. Cần đối soát.",
+    ]))
+
+
 def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
     env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()

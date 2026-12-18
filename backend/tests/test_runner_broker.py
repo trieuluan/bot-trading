@@ -131,6 +131,31 @@ def test_exness_demo_broker_submit_stores_real_position_id():
     assert res["broker_order_id"] == "26731139"
 
 
+def test_exness_pending_alert_survives_recovery_and_snapshot_errors():
+    with db.Session.begin() as session:
+        session.add(RunnerPosition(
+            id="pending-alert", venue="exness", account="30000149831", symbol="EURUSD",
+            strategy="test", side="long", status="pending", size=1000, entry=1.1, stop=1.0,
+            risk=100, notional=1100, order_id="pending-alert-order",
+            execution_plan={"exness_legs": {"main": {"state": "accepted", "at": 1000.0, "pid": None}}},
+        ))
+
+    class Broker:
+        def find_order(self, key):
+            raise RuntimeError("snapshot unavailable")
+
+    runner.recover("30000149831", Broker(), now=1299)
+    with db.Session() as session:
+        assert session.get(PaperNotification, "runner:pending-alert:pending-alert") is None
+    runner.recover("30000149831", Broker(), now=1300)
+    runner.recover("30000149831", Broker(), now=1400)
+    with db.Session() as session:
+        alerts = session.scalars(select(PaperNotification).where(PaperNotification.id == "runner:pending-alert:pending-alert")).all()
+        assert len(alerts) == 1
+        assert "chưa xác nhận nối" in alerts[0].message
+        assert session.get(RunnerPosition, "pending-alert").status == "pending"
+
+
 def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none():
     with db.Session.begin() as s:
         s.execute(text("DELETE FROM runner_positions"))
@@ -390,7 +415,12 @@ def test_exness_split_stop_after_first_intent_keeps_leg_managed(monkeypatch):
         return {"position_id": "101"}
 
     monkeypatch.setattr(client, "mutate", mutate)
-    monkeypatch.setattr(client, "snapshot", lambda: {"positions": [{"position_id": "101"}] if sent else [], "orders": []})
+    monkeypatch.setattr(client, "snapshot", lambda: {
+        "positions": [{"position_id": "101", "instrument": "EURUSD", "direction": "buy", "volume": "0.02",
+                       "create_time": "2027-01-15T08:00:00Z"}] if sent else [],
+        "orders": [{"order_id": "201", "position_id": "101", "order_type": "sltp",
+                    "stop_loss_price": "1.08", "take_profit_price": "1.12"}] if sent else [],
+    })
     broker = ExnessDemoBroker(client, None, lambda *_: iter(()))
     event = {"id": None, "position_id": "split-intent", "candle_close": at - 10, "timeframe": 14400}
     runner._submit(event, broker, at)
@@ -399,7 +429,7 @@ def test_exness_split_stop_after_first_intent_keeps_leg_managed(monkeypatch):
     runner.recover("30000149831", broker, at + 5)
     with db.Session() as s:
         pos = s.get(RunnerPosition, "split-intent")
-        assert pos.status == "open" and not pos.stop_on_broker
+        assert pos.status == "open" and pos.stop_on_broker
         assert pos.execution_plan["exness_legs"]["tp1"]["pid"] == "101"
 
 
@@ -465,11 +495,12 @@ def test_initial_exness_sl_grace_survives_restart(monkeypatch, attaches):
         return {"position_id": "101"}
     monkeypatch.setattr(client, "mutate", mutate)
     monkeypatch.setattr(client, "snapshot", lambda: {
-        "positions": [{"position_id": "101"}] if calls else [], "orders": orders,
+        "positions": [{"position_id": "101", "instrument": "EURUSD", "direction": "buy", "volume": "0.01",
+                       "create_time": "2027-01-15T08:00:00Z"}] if calls else [], "orders": orders,
     })
     broker = ExnessDemoBroker(client, None, lambda *_: iter(()))
     ev = {"id": None, "position_id": "initial-sl", "candle_close": at - 10, "timeframe": 14400}
-    assert not runner._submit(ev, broker, at)["stop_on_broker"]
+    assert runner._submit(ev, broker, at)["status"] == "retry"
     runner.recover("30000149831", broker, at + 29)
     assert calls == ["POST"]
     if attaches:
@@ -479,8 +510,8 @@ def test_initial_exness_sl_grace_survives_restart(monkeypatch, attaches):
     with db.Session() as s:
         pos = s.get(RunnerPosition, "initial-sl")
         assert pos.stop_on_broker is attaches
-        assert pos.status == ("open" if attaches else "closing")
-    assert calls == (["POST"] if attaches else ["POST", "DELETE"])
+        assert pos.status == ("open" if attaches else "pending")
+    assert calls == ["POST"]
 
 
 def test_close_known_not_sent_can_retry_unknown_never_retries(monkeypatch, caplog):

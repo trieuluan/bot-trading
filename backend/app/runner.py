@@ -37,9 +37,11 @@ from .notifications import (
     notify_runner_close,
     notify_runner_leg_stop_update,
     notify_runner_open,
+    notify_runner_pending_alert,
     notify_runner_partial,
     notify_runner_stop_update,
     notify_runner_stop_alert,
+    notify_runner_unknown_position,
 )
 from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit, check_admission
 from .risk_halt import require_entries_allowed
@@ -541,7 +543,7 @@ def _submit(ev, broker, now, *, entry_context=None):
         if sizing:
             pos = {**pos, **sizing}
 
-        def intent(leg=None, stop=None, quote=None):
+        def intent(leg=None, stop=None, quote=None, evidence=None):
             checked_values = sizing
             if context and quote:
                 actual_ref = float(quote["ask" if pos["side"] == "long" else "bid"])
@@ -566,7 +568,9 @@ def _submit(ev, broker, now, *, entry_context=None):
                     legs = dict(current_plan.get("exness_legs") or {})
                     if leg in legs:
                         raise RuntimeError("Leg already authorized; reconcile first")
-                    legs[leg] = {"state": "submitting", "at": now, "stop": stop}
+                    evidence = evidence or {}
+                    legs[leg] = {"state": "submitting", "at": evidence.get("submitted_at") or now, "stop": stop,
+                                 **{key: evidence[key] for key in ("before_ids", "request") if key in evidence}}
                     current_plan["exness_legs"] = legs
                     conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
                 if context:
@@ -578,7 +582,7 @@ def _submit(ev, broker, now, *, entry_context=None):
             with _locked(pos["account"]) as conn:
                 current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
                 current_plan = dict(current["execution_plan"] or {})
-                current_plan["exness_legs"][leg].update(state="accepted", pid=pid, at=now)
+                current_plan["exness_legs"][leg].update(state="accepted", response_pid=pid)
                 conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
 
         if not exness:
@@ -605,6 +609,9 @@ def _submit(ev, broker, now, *, entry_context=None):
 
 
 def _adopt(ev, pos, found, now):
+    legs = (pos.get("execution_plan") or {}).get("exness_legs") or {}
+    if any("before_ids" in leg for leg in legs.values()) and not found.get("complete"):
+        return {"status": "retry", "reason": "broker legs not fully confirmed"}
     if not found.get("complete", True) and not found.get("open_ids"):
         return {"status": "retry", "reason": "broker outcome unknown"}
     plan = dict(pos["execution_plan"]) if isinstance(pos.get("execution_plan"), dict) else None
@@ -654,7 +661,19 @@ def _adopt(ev, pos, found, now):
             plan["tp1_broker_order_id"] = str(tp1_pid)
         values["execution_plan"] = plan
     with _locked(pos["account"]) as conn:
+        if pos["venue"] == "exness" and found.get("leg_ids"):
+            ids = set(found["leg_ids"].values())
+            others = conn.execute(select(POS).where(POS.c.account == pos["account"], POS.c.venue == "exness", POS.c.id != pos["id"])).mappings().all()
+            for other in others:
+                other_plan = other["execution_plan"] or {}
+                claimed = {str(value) for value in (other["broker_order_id"], other_plan.get("tp1_broker_order_id")) if value}
+                claimed.update(str(value) for leg in (other_plan.get("exness_legs") or {}).values()
+                               for value in (leg.get("pid"), leg.get("response_pid")) if value)
+                if ids & claimed:
+                    return {"status": "retry", "reason": "broker position already claimed"}
         res = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(**values))
+        if res.rowcount != 1:
+            return {"status": "retry", "reason": "position no longer pending"}
         if res.rowcount == 1:
             pos_notif = {**pos, **values}
             with OrmSession(bind=conn) as s:
@@ -1101,6 +1120,35 @@ def _observe_stop_alerts(pos, now):
                 session.flush()
 
 
+def _alert_unconfirmed_submission(pos, now):
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "pending")).mappings().first()
+        if not current:
+            return
+        legs = (current["execution_plan"] or {}).get("exness_legs") or {}
+        if not any(leg.get("state") in ("submitting", "accepted") and type(leg.get("at")) in (int, float)
+                   and math.isfinite(leg["at"]) and now >= leg["at"] + 300 for leg in legs.values()):
+            return
+        with OrmSession(bind=conn) as session:
+            notify_runner_pending_alert(session, current)
+            session.flush()
+
+
+def approve_legacy_position(position_id, broker_pid, broker, now=None):
+    with db.Session() as session:
+        pos = session.execute(select(POS).where(POS.c.id == position_id, POS.c.venue == "exness", POS.c.status == "pending")).mappings().first()
+        if not pos:
+            raise ValueError("Pending Exness position not found")
+        legs = (pos["execution_plan"] or {}).get("exness_legs") or {}
+        if len(legs) != 1 or any("before_ids" in leg or leg.get("pid") for leg in legs.values()):
+            raise ValueError("Not an unresolved legacy submission")
+        ev = session.execute(select(EV).where(EV.c.position_id == position_id)).mappings().first()
+    found = broker.find_order(pos["order_id"], approved_pid=str(broker_pid))
+    if not found or not found.get("complete") or found.get("closed") or str(broker_pid) not in found.get("open_ids", set()):
+        raise ValueError("Candidate no longer uniquely matches an open broker position")
+    return _adopt(ev or {"id": pos["trace_id"]}, pos, found, _now(now))
+
+
 def recover(account, broker, now=None, *, entry_context=None):
     """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings/stagings."""
     now = _now(now)
@@ -1128,6 +1176,8 @@ def recover(account, broker, now=None, *, entry_context=None):
         try:
             found = broker.find_order(p["order_id"])
         except Exception:
+            if p["status"] == "pending" and p["venue"] == "exness":
+                _alert_unconfirmed_submission(p, now)
             continue
         if p["status"] == "open" and found and found.get("closed"):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
@@ -1135,6 +1185,8 @@ def recover(account, broker, now=None, *, entry_context=None):
                       paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
                       broker_closed_at=found.get("broker_closed_at"))
         elif p["status"] == "pending":
+            if p["venue"] == "exness" and (not found or not found.get("complete", True)):
+                _alert_unconfirmed_submission(p, now)
             with db.Session() as s:
                 ev = s.execute(select(EV).where(EV.c.position_id == p["id"])).mappings().first()
             if found is not None:
@@ -1162,3 +1214,20 @@ def recover(account, broker, now=None, *, entry_context=None):
             legs = plan.get("exness_legs") or {}
             if legs and found["unprotected"] and now >= max(leg["at"] for leg in legs.values()) + 30:
                 close_position(p["id"], "initial_sl_unconfirmed", broker, now)
+    if hasattr(broker, "unmatched_positions"):
+        try:
+            if str(broker.client.api.account_id) != str(account):
+                raise ValueError("Exness runner account mismatch")
+            unmatched = broker.unmatched_positions()
+            with _locked(account) as conn:
+                rows = conn.execute(select(POS).where(POS.c.account == account, POS.c.venue == "exness")).mappings().all()
+                claimed = {str(pid) for row in rows for pid in (row["broker_order_id"], (row["execution_plan"] or {}).get("tp1_broker_order_id")) if pid}
+                for row in rows:
+                    claimed.update(str(leg["pid"]) for leg in ((row["execution_plan"] or {}).get("exness_legs") or {}).values() if leg.get("pid"))
+                with OrmSession(bind=conn) as session:
+                    for position in unmatched:
+                        if str(position["position_id"]) not in claimed:
+                            notify_runner_unknown_position(session, account, position)
+                    session.flush()
+        except Exception:
+            logging.getLogger(__name__).warning("exness_unknown_position_observation_failed account=%s", account)
