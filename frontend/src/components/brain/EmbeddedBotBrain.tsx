@@ -35,6 +35,7 @@ import {
   formatEvalStateVi,
   formatOrderSizeVi,
   formatShortOrderId,
+  resolveBrainPositionBadge,
   stepToneClasses,
   strategyTooltip,
 } from '../../lib/brain-explain';
@@ -114,6 +115,7 @@ export function EmbeddedBotBrain({
   const { pair } = overview;
   const evaluation = evaluationOverride ?? overview.evaluations[selectedStrategyId];
   const meta = STRATEGIES[selectedStrategyId];
+  const positionBadge = resolveBrainPositionBadge(evaluation, inspectionNotice?.isClosed);
   const hasActivePosition =
     evaluation.execution?.position_status === 'open' ||
     evaluation.execution?.position_status === 'staging';
@@ -153,7 +155,7 @@ export function EmbeddedBotBrain({
           <span className="rounded border border-[var(--env-demo-border)] bg-[var(--env-demo-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--env-demo-fg)]">
             {meta.name}
           </span>
-          <InfoTooltip
+          {positionBadge ? <span className="rounded border border-info-border bg-info-bg px-2 py-0.5 font-mono text-xs font-semibold text-[var(--info-text)]">▣ {positionBadge.label}</span> : <InfoTooltip
             spec={{
               title: `Trạng thái hiện tại: ${formatEvalStateVi(evaluation.state)}`,
               description:
@@ -168,7 +170,8 @@ export function EmbeddedBotBrain({
             }}
           >
             <EvalStateBadge state={evaluation.state} label={formatEvalStateVi(evaluation.state)} />
-          </InfoTooltip>
+          </InfoTooltip>}
+          {positionBadge && <span className="text-xs text-text-secondary">{positionBadge.subtitle}</span>}
           {inspectionNotice && (
             <span
               className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${
@@ -268,6 +271,7 @@ export function EmbeddedBotBrain({
 
       {expanded && (
         <div className="mt-3.5 flex flex-col gap-3.5">
+          {(positionBadge?.caption || inspectionNotice?.isClosed) && <div className="flex flex-wrap justify-between gap-2 rounded border border-info-border bg-info-bg px-3 py-2 text-xs font-semibold text-[var(--info-text)]"><span>{inspectionNotice?.isClosed ? 'Các bước 1–6 là của lệnh đã đóng' : positionBadge?.caption}</span>{!inspectionNotice?.isClosed && <span>{evaluation.execution?.position_side?.toUpperCase()}{evaluation.execution?.fill_entry != null ? ` · Entry ${formatPairPrice(evaluation.execution.fill_entry, pair.decimals)}` : ''}{evaluation.execution?.current_stop != null ? ` · SL ${formatPairPrice(evaluation.execution.current_stop, pair.decimals)}` : ''}</span>}</div>}
           {/* 6-step dynamic execution pipeline with tooltips */}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
             {pipelineSteps.map((step) => (
@@ -302,6 +306,7 @@ export function EmbeddedBotBrain({
                 id === selectedStrategyId && evaluationOverride
                   ? evaluationOverride
                   : overview.evaluations[id];
+              const badge = resolveBrainPositionBadge(sEval, id === selectedStrategyId && Boolean(inspectionNotice?.isClosed));
               return {
                 id,
                 label: (
@@ -309,7 +314,7 @@ export function EmbeddedBotBrain({
                     <span>
                       {sMeta.name} ({sEval.timeframe})
                     </span>
-                    <EvalStateBadge state={sEval.state} label={formatEvalStateVi(sEval.state)} />
+                    {badge ? <span className="rounded border border-info-border bg-info-bg px-1.5 py-0.5 font-mono text-[11px] text-[var(--info-text)]">{badge.label}</span> : <EvalStateBadge state={sEval.state} label={sEval.state === 'blocked' && sEval.blockedReason ? `Bị chặn · ${formatBlockedReasonVi(sEval.blockedReason)}` : formatEvalStateVi(sEval.state)} />}
                   </span>
                 ),
               };

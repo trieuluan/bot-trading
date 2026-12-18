@@ -69,7 +69,7 @@ import {
   mapBrainOverviewResponse,
   mapSingleStrategyEvaluation,
 } from '../lib/brain-data';
-import { formatFillReasonVi, formatTpSourceVi } from '../lib/brain-explain';
+import { formatFillReasonVi, formatTpSourceVi, resolveBrainPositionBadge } from '../lib/brain-explain';
 import { normalizeOrderStatusGroup } from '../lib/f4-data';
 import { UNIFIED_PAIRS, findPair, type UnifiedPair } from '../lib/shell-config';
 import type { Candle } from '../types/trading';
@@ -1144,7 +1144,7 @@ export function ChartWorkspacePage({
               env={overview.pair.envLabel === 'LIVE' ? 'live' : pair.env}
               label={overview.pair.envLabel}
             />
-            <EvalStateBadge state={overview.evalState} label={overview.signalLabel} />
+            {resolveBrainPositionBadge(activeEvaluation, inspectedFocus?.isClosed) ? <span className="rounded border border-info-border bg-info-bg px-1.5 py-0.5 font-mono text-[11px] text-[var(--info-text)]">{resolveBrainPositionBadge(activeEvaluation, inspectedFocus?.isClosed)?.label}</span> : <EvalStateBadge state={activeEvaluation.state} />}
             <span className="hidden rounded border border-border-base bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-text-muted sm:inline">
               ⌘K
             </span>

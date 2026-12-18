@@ -271,7 +271,7 @@ export function ChartPositionClusterTag({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className={`flex h-[38px] max-w-[260px] items-center gap-2 rounded-lg border bg-surface-1/92 px-2.5 py-1 text-left shadow-md backdrop-blur-xs transition-colors hover:bg-surface-2 ${
+        className={`flex h-[38px] max-w-[260px] max-[520px]:max-w-[95px] max-[520px]:gap-1 max-[520px]:px-1.5 items-center gap-2 rounded-lg border bg-surface-1/92 px-2.5 py-1 text-left shadow-md backdrop-blur-xs transition-colors hover:bg-surface-2 ${
           hasSelected
             ? 'border-[var(--env-demo-fg)] ring-1 ring-[var(--env-demo-fg)]/35'
             : primary.isShadow && !isCluster
@@ -304,7 +304,7 @@ export function ChartPositionClusterTag({
           </div>
 
           <div
-            className={`mt-0.5 font-mono text-xs font-bold leading-tight tabular-nums ${
+            className={`mt-0.5 truncate font-mono text-xs font-bold leading-tight tabular-nums ${
               pnlLine ? (isPositive ? 'text-bull' : 'text-[var(--bear-text)]') : 'text-text-muted'
             }`}
           >
@@ -312,7 +312,7 @@ export function ChartPositionClusterTag({
           </div>
         </div>
 
-        <span className="shrink-0 text-text-muted" aria-hidden="true">
+        <span className="shrink-0 text-text-muted max-[520px]:hidden" aria-hidden="true">
           {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
         </span>
       </button>

@@ -27,7 +27,7 @@ test('missing size falls back to risk amount; invalid inputs omit amounts', () =
 test('chart SL price line uses the helper output', async () => {
   const source = await readFile(new URL('../src/components/chart/WorkspaceChartCanvas.tsx', import.meta.url), 'utf8');
   const slBlock = source.slice(source.indexOf('if (overlays.slTp && evaluation.stop !== null)'), source.indexOf('if (overlays.slTp && evaluation.execution?.tp1'));
-  assert.match(slBlock, /\? stopLabelSuffix\(/);
-  assert.match(slBlock, /title: `\$\{slBaseLabel\}\$\{slSuffix\}`/);
+  assert.match(slBlock, /stopLabelData\(/);
+  assert.match(slBlock, /title: ''/);
   assert.doesNotMatch(slBlock, /-1R/);
 });

@@ -28,3 +28,21 @@ test('pipeline follows each execution plan', async () => {
     await server.close();
   }
 });
+
+test('position badges remain local to each strategy and exclude closed inspection', async () => {
+  const server = await createServer({ root: fileURLToPath(new URL('../', import.meta.url)), optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
+  try {
+    const { resolveBrainPositionBadge, formatBlockedReasonVi } = await server.ssrLoadModule('/src/lib/brain-explain.ts');
+    const holding = { state: 'no_signal', execution: { position_status: 'open', order_ticket: '330' } };
+    assert.equal(resolveBrainPositionBadge(holding).label, 'Đang giữ lệnh #330');
+    assert.match(resolveBrainPositionBadge(holding).subtitle, /chưa có tín hiệu/);
+    assert.match(resolveBrainPositionBadge(holding).caption, /#330/);
+    assert.equal(holding.state, 'no_signal');
+    assert.equal(resolveBrainPositionBadge(holding, true), null);
+    assert.equal(resolveBrainPositionBadge({ state: 'ready', execution: null }), null);
+    assert.equal(resolveBrainPositionBadge({ state: 'blocked', execution: null }), null);
+    assert.equal(formatBlockedReasonVi('pair occupied'), 'Cặp này đang có lệnh mở');
+    assert.equal(resolveBrainPositionBadge({ state: 'no_signal', execution: { position_status: 'open' } }).label, 'Đang giữ lệnh');
+    assert.equal(resolveBrainPositionBadge({ state: 'no_signal', execution: { position_status: 'staging', order_ticket: '331' } }).label, 'Đang canh vào #331');
+  } finally { await server.close(); }
+});

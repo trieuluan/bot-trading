@@ -188,6 +188,19 @@ export function formatShortOrderId(raw: string | number | null | undefined): str
   return clean.length > 12 ? `#${clean.slice(0, 8)}…` : `#${clean}`;
 }
 
+export function resolveBrainPositionBadge(evaluation: StrategyEvaluation, isClosed = false) {
+  const execution = evaluation.execution;
+  const status = isClosed ? null : execution?.position_status;
+  if (status !== 'open' && status !== 'staging') return null;
+  const rawId = execution?.order_ticket || execution?.position_id;
+  const ticket = rawId ? formatShortOrderId(rawId) : '';
+  return {
+    label: `${status === 'open' ? 'Đang giữ lệnh' : 'Đang canh vào'}${ticket ? ` ${ticket}` : ''}`,
+    subtitle: status === 'open' ? `Đánh giá vào lệnh mới: ${formatEvalStateVi(evaluation.state).toLowerCase()}` : 'Chờ khớp điểm vào trên M15/H1',
+    caption: status === 'open' ? `Các bước 1–6 là của lệnh${ticket ? ` ${ticket}` : ''}` : null,
+  };
+}
+
 export function buildPipelineStepsVi(
   overview: PairBrainOverview,
   evaluation: StrategyEvaluation,

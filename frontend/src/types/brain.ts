@@ -51,6 +51,9 @@ export interface ExecutionPlanView {
   strategy?: string;
   stage?: string;
   position_status?: string;
+  position_id?: string | null;
+  order_ticket?: string | null;
+  position_side?: string | null;
   blocked_reason?: string | null;
   entry_timeframe?: number;
   max_wait_bars?: number;

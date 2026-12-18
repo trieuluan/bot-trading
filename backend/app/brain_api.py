@@ -203,10 +203,14 @@ def _execution_view(pos: RunnerPosition | None, snap: dict) -> dict | None:
         if isinstance(planned, dict) and isinstance(planned.get("execution_plan"), dict)
         else None
     )
-    if not raw:
+    if not raw and pos is None:
         return None
     if pos is not None:
+        raw = raw or {}
         raw["position_status"] = pos.status
+        raw["position_id"] = pos.id
+        raw["order_ticket"] = pos.broker_order_id or pos.order_id or pos.id[:8]
+        raw["position_side"] = pos.side
         raw["current_stop"] = float(pos.stop)
         if pos.opened_at is not None and raw.get("fill_entry") is None:
             raw["fill_entry"] = float(pos.entry)
@@ -228,11 +232,12 @@ def _format_execution_badge(ev: dict, pos: RunnerPosition | None) -> str | None:
                 return "TRAILING H4"
             if ex.get("fill_reason") and str(ex["fill_reason"]).startswith("market_fallback"):
                 return "FALLBACK MKT"
+            return "ĐANG GIỮ LỆNH"
         br = str(ev.get("blocked_reason") or ex.get("blocked_reason") or "")
         if br.startswith("room_to_run:"):
             r_val = ex.get("room_to_run_r")
             return f"BLOCKED: CẢN {r_val:.2f}R" if isinstance(r_val, (int, float)) else "BLOCKED: CẢN"
-    return None
+    return "ĐANG GIỮ LỆNH" if pos is not None and pos.status == "open" else None
 
 
 def _serialize_strategy_eval(

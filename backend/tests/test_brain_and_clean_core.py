@@ -317,3 +317,21 @@ def test_prepare_forex_candles_requires_broker_verification_for_holiday_gaps():
     # An unverified 8h hole outside the audited window remains fail-closed.
     short = _h4_run(base, 120, lambda t: base + 4 * 86400 < t <= base + 4 * 86400 + 8 * 3600)
     assert len(w.prepare_forex_candles(short, H4, end, "XAUUSD")) < len(short)
+
+
+def test_execution_view_preserves_position_without_plan():
+    from backend.app.brain_api import _execution_view, _format_execution_badge
+
+    position = SimpleNamespace(execution_plan=None, status="open", stop=2.415, entry=2.716,
+                               opened_at=1, id="position-330", broker_order_id="330",
+                               order_id="internal", side="short")
+    execution = _execution_view(position, {})
+    assert execution["position_status"] == "open"
+    assert execution["position_id"] == "position-330"
+    assert execution["order_ticket"] == "330"
+    assert execution["position_side"] == "short"
+    assert execution["fill_entry"] == 2.716
+    assert _format_execution_badge({"execution": execution}, position) == "ĐANG GIỮ LỆNH"
+    assert _execution_view(None, {}) is None
+    position.broker_order_id = None
+    assert _execution_view(position, {})["order_ticket"] == "internal"
