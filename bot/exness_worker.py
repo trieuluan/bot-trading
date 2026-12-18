@@ -39,6 +39,9 @@ def run_account_sync(api):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     validate_mode()
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -65,9 +68,8 @@ def main():
                         or getattr(api, "_mode", desired_mode) != desired_mode
                     ):
                         logging.info(
-                            "Exness mode switched to %s (%s); reconnecting feed worker",
+                            "Exness mode switched to %s; reconnecting feed worker",
                             desired_mode,
-                            desired_account,
                         )
                         api.client.close()
                         api = None
