@@ -17,6 +17,7 @@ from sqlalchemy import select
 from .db import ExnessDeal, PaperCommand, PaperTrade, RunnerPosition, Session
 from .exness import ExnessError
 from .exness_demo_client import positive_decimal, validate_quote
+from .notifications import EXIT_LABELS
 from .runner_stop import StopChanges, classify_ack, classify, stop_key
 
 
@@ -212,6 +213,35 @@ def _net_pnl_from_deals(deals):
     if any(v is not None and not math.isfinite(v) for v in vals):
         return None
     return sum(v or 0.0 for v in vals)
+
+
+def _leg_close_reason(exit_price, leg, plan, pid, name, status=None):
+    reason = plan.get("notification_close_reason")
+    if status == "closing" and pid in (plan.get("close_requested_ids") or []):
+        reason = str(reason or "unknown")
+        return f"Runner đóng ({EXIT_LABELS.get(reason, reason)})"
+    request = leg.get("request") or {}
+    stop_text = request.get("stop_loss_price")
+    target = request.get("take_profit_price")
+    if target is None and name in ("tp1", "main"):
+        target = plan.get("tp1" if name == "tp1" else "tp2")
+    stop = (plan.get("exness_stop_floors") or {}).get(pid)
+    if stop is None:
+        stop = leg.get("stop") if leg.get("stop") is not None else stop_text
+    if (plan.get("exness_stop_intents") or {}).get(pid):
+        return "Khác / chưa xác định"
+    try:
+        prices = [Decimal(str(value)) for value in (exit_price, target, stop)]
+        if not all(value.is_finite() and value > 0 for value in prices):
+            return "Khác / chưa xác định"
+        # ponytail: So giá trong một tick gửi đi; thiếu độ chính xác dùng 0.000001.
+        digits = len(stop_text.split(".")[1]) if isinstance(stop_text, str) and stop_text.count(".") == 1 and stop_text.replace(".", "").isdigit() else 6
+        tick = Decimal(1).scaleb(-digits) if 1 <= digits <= 8 else Decimal("0.000001")
+        matches_tp = abs(prices[0] - prices[1]) <= tick
+        matches_sl = abs(prices[0] - prices[2]) <= tick
+        return "Chạm TP leg" if matches_tp and not matches_sl else "Chạm SL" if matches_sl and not matches_tp else "Khác / chưa xác định"
+    except (TypeError, ValueError, ArithmeticError):
+        return "Khác / chưa xác định"
 
 
 def _extract_position_id(resp):
@@ -488,6 +518,59 @@ class ExnessDemoBroker:
             out["fill_price"] = sum(price * volume for price, volume in fills) / sum(volume for _, volume in fills)
         if open_ids:
             out["stop"] = next((leg["stop"] for leg in legs.values() if leg.get("stop")), pos.stop)
+        if manifest and len(legs) > 1 and closed_ids:
+            summaries = {}
+            for name, pid in ids.items():
+                if pid not in closed_ids:
+                    continue
+                try:
+                    deals = self._position_deals(pid, start, end)
+                    if not self._deals_prove_full_close(deals, account=account, pid=pid, symbol=pos.symbol, expected_dir=direction):
+                        continue
+                    unique = {}
+                    for deal in deals:
+                        if str(deal.get("position_id")) == pid and deal.get("type") in ("open", "close"):
+                            unique.setdefault(str(deal["deal_id"]), deal)
+                    deals = list(unique.values())
+                    closes = [deal for deal in deals if deal["type"] == "close"]
+                    volume = sum(float(positive_decimal(deal["volume"])) for deal in closes)
+                    prices = [_deal_amount(deal.get("price")) for deal in closes]
+                    close_volume = [positive_decimal(deal["volume"]) for deal in closes]
+                    exit_decimal = (sum(Decimal(str(value)) * amount for value, amount in zip(prices, close_volume)) / sum(close_volume)
+                                    if all(value is not None and math.isfinite(value) and value > 0 for value in prices) else None)
+                    exit_price = float(exit_decimal) if exit_decimal is not None else None
+                    missing = sorted({field for deal in deals for field in ("commission", "swap")
+                                      if (value := _deal_amount(deal.get(field))) is None or not math.isfinite(value)})
+                    stamps = []
+                    for deal in closes:
+                        stamp = deal.get("event_time")
+                        if isinstance(stamp, str):
+                            try:
+                                parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                                stamp = parsed.timestamp() if parsed.tzinfo else None
+                            except (ValueError, OverflowError):
+                                stamp = None
+                        if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+                            stamps = []
+                            break
+                        stamps.append(stamp)
+                    summaries[name] = {"pid": pid, "volume": volume, "price": exit_price,
+                                       "pnl": _net_pnl_from_deals(deals), "missing": missing,
+                                       "reason": _leg_close_reason(exit_decimal, legs[name], plan, pid, name, pos.status),
+                                       "closed_at": max(stamps) if stamps else None}
+                except Exception:
+                    continue
+            out["leg_summaries"] = summaries
+            open_rows = [row for row in snap["positions"] if str(row.get("position_id")) in open_ids]
+            try:
+                out["open_lots"] = sum(float(positive_decimal(row["volume"])) for row in open_rows) if len(open_rows) == len(open_ids) else None
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                out["open_lots"] = None
+            out["open_leg_count"] = len(open_ids) if complete else None
+            try:
+                out["original_lots"] = sum(float(positive_decimal(leg["request"]["volume"])) for leg in legs.values())
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                out["original_lots"] = None
         if closed:
             leg_deals = {pid: (self._position_deals(pid, start, end, refresh=True) if pos.status == "closed"
                                else self._position_deals(pid, start, end)) for pid in closed_ids}

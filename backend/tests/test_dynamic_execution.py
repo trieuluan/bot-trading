@@ -327,7 +327,7 @@ def test_exness_demo_broker_split_vs_min_lot_fallback_and_patch_stop():
 
         def mutate(self, method, key, body=None, position_id=None, order_id=None, quote_source=None, build=None, **kwargs):
             if method == "PATCH":
-                kwargs["on_submit"]({})
+                kwargs["on_submit"]({"key": key})
             mutations.append((method, key, body, position_id, order_id))
             if method == "PATCH":
                 next(order for order in snap_state["orders"] if order["order_id"] == order_id).update(body)
@@ -739,6 +739,22 @@ def test_runner_reserve_releases_be_risk_only_when_stop_on_broker_and_past_entry
     assert res_ok["status"] == "opened", res_ok
 
 
+def test_weekend_flatten_marks_closing_with_timestamp():
+    now = int(datetime(2026, 4, 10, 20, 0, tzinfo=timezone.utc).timestamp())
+    with db.Session.begin() as session:
+        session.add(RunnerPosition(id="fx-closing", venue="exness", account="exness_demo", symbol="EURUSD",
+                                   strategy="ema_pullback", side="long", status="open", size=0.1, entry=1.1,
+                                   stop=1.09, risk=50, notional=11000, order_id="fx-closing", execution_plan={}))
+    with runner._locked("exness_demo") as conn:
+        position = conn.execute(select(runner.POS).where(runner.POS.c.id == "fx-closing")).mappings().one()
+        assert runner._mark_closing(conn, position, "weekend_flatten", now) == "weekend_flatten"
+    with db.Session() as session:
+        position = session.get(RunnerPosition, "fx-closing")
+        assert position.status == "closing"
+        assert position.execution_plan["closing_since"] == now
+        assert position.execution_plan["notification_close_reason"] == "weekend_flatten"
+
+
 def test_weekend_flatten_fx_closes_non_be_only_on_exness_friday_20utc(monkeypatch):
     # 2026-04-10 is a Friday
     fri_16 = int(datetime(2026, 4, 10, 16, 0, tzinfo=timezone.utc).timestamp())
@@ -801,6 +817,9 @@ def test_weekend_flatten_fx_closes_non_be_only_on_exness_friday_20utc(monkeypatc
     )
     assert res_on == {"status": "exit", "reason": "weekend_flatten"}
     assert len(closed_calls) == 1
+    with db.Session() as session:
+        closed = session.get(RunnerPosition, "fx-1")
+        assert closed.execution_plan["closing_since"] == fri_20 + 5
 
     # 4. Friday 20:00 UTC with BE-locked stop -> NOT flattened
     with db.Session.begin() as s:

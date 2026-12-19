@@ -36,6 +36,7 @@ from .execution_policy import build_execution_plan, compute_trailing_stop, evalu
 from .notifications import (
     notify_runner_close,
     notify_runner_close_uncertain,
+    notify_runner_leg_close,
     notify_runner_leg_stop_update,
     notify_runner_open,
     notify_runner_pending_alert,
@@ -353,7 +354,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
         with _locked(account) as conn:
             _trace(conn, ev, evaluation, mode=mode, features=features, blocked=None,
                    order_id=held["order_id"], would_block=would_block, planned=planned)
-            _mark_closing(conn, held, "weekend_flatten")
+            _mark_closing(conn, held, "weekend_flatten", now)
             conn.execute(update(EV).where(EV.c.id == ev["id"]).values(status="done", outcome="weekend_flatten"))
         close_position(held["id"], "weekend_flatten", broker, now)
         return {"status": "exit", "reason": "weekend_flatten"}
@@ -822,7 +823,7 @@ def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_cl
                                            net_pnl=net_pnl, initial_risk=pos["risk"], source=source)
                 if not paper_notified:
                     details = {key: value for key, value in (notification_details or {}).items()
-                               if key in ("exit_price", "close_fee", "funding", "swap")}
+                               if key in ("exit_price", "close_fee", "funding", "swap", "leg_summaries")}
                     notify_runner_close(s, {**current, **details, "execution_plan": plan, "closed_at": closed_at}, net_pnl, reason, now)
                 s.flush()
     return {"status": "closed", "reason": reason}
@@ -1270,6 +1271,25 @@ def recover(account, broker, now=None, *, entry_context=None):
             if p["status"] == "pending" and p["venue"] == "exness":
                 _alert_unconfirmed_submission(p, now)
             continue
+        if p["status"] == "open" and p["venue"] == "exness" and found and found.get("leg_summaries"):
+            try:
+                with _locked(account) as conn, OrmSession(bind=conn) as session:
+                    current = conn.execute(select(POS).where(POS.c.id == p["id"], POS.c.status == "open")).mappings().first()
+                    if current:
+                        summaries = found["leg_summaries"]
+                        if not found.get("closed") and found.get("open_ids"):
+                            for name, leg in summaries.items():
+                                notify_runner_leg_close(session, current, name, leg, found, now)
+                        elif found.get("closed") and len(summaries) == len(found.get("leg_ids", {})):
+                            ordered = sorted(summaries.items(), key=lambda item: item[1].get("closed_at") or 0)
+                            stamps = [leg.get("closed_at") for _, leg in ordered]
+                            if all(stamps) and len(set(stamps)) == len(stamps):
+                                for name, leg in ordered[:-1]:
+                                    detail = {**found, "open_leg_count": None, "open_lots": None}
+                                    notify_runner_leg_close(session, current, name, leg, detail, now)
+                        session.flush()
+            except Exception:
+                logging.getLogger(__name__).exception("runner_leg_notification_failed position_id=%s", p["id"])
         if p["status"] == "open" and found and found.get("closed"):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,

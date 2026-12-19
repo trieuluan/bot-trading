@@ -22,7 +22,7 @@ EXIT_LABELS = {
     "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng thủ công",
     "liquidation": "Thanh lý Cross",
     "time_stop": "Time-stop (lệnh chết)", "ladder_complete": "Hoàn tất bậc chốt", "signal_invalidation": "Tín hiệu HTF bị phá", "funding_exit": "Funding quá cao", "recovered_stop_loss": "Chạm SL (đối soát nến)", "recovered_take_profit": "Chạm TP (đối soát nến)",
-    "channel_exit": "Thoát kênh", "runner_channel_exit": "Thoát kênh", "weekend_flatten": "Đóng trước cuối tuần", "broker_stop_match": "Chạm SL (đối soát broker)", "broker_exit": "Broker đóng lệnh", "unknown": "Chưa rõ",
+    "channel_exit": "Thoát kênh", "runner_channel_exit": "Thoát kênh", "weekend_flatten": "Đóng trước cuối tuần", "initial_sl_unconfirmed": "SL ban đầu chưa xác nhận", "broker_stop_match": "Chạm SL (đối soát broker)", "broker_exit": "Broker đóng lệnh", "unknown": "Chưa rõ",
 }
 
 def enabled():
@@ -439,6 +439,26 @@ def _close_label(pos, reason):
     return label
 
 
+def notify_runner_leg_close(session, pos, name, leg, found, now):
+    pnl = leg.get("pnl")
+    risk = pos.get("risk")
+    total = found.get("original_lots")
+    pnl_text = f"{pnl:+.2f} USD" if _is_finite_number(pnl) else "thiếu dữ liệu"
+    if _is_finite_number(pnl) and _is_finite_number(risk) and risk > 0 and total and leg["volume"] > 0:
+        pnl_text += f" ({pnl / (risk * leg['volume'] / total):+.2f}R)"
+    if leg.get("missing"):
+        pnl_text += " (thiếu " + ", ".join(leg["missing"]) + ")"
+    label = "TP1" if name == "tp1" else name
+    remaining = found.get("open_lots")
+    count = found.get("open_leg_count")
+    lines = [f"📌 Leg <code>{esc(label)}</code> · Lý do: <code>{esc(leg['reason'])}</code>",
+             f"🎯 Giá chốt <code>{price(leg['price']) if _is_finite_number(leg.get('price')) else 'thiếu dữ liệu'}</code>",
+             f"📦 Đã đóng <code>{leg['volume']:.2f} lot</code>", f"💵 PnL <code>{esc(pnl_text)}</code>",
+             f"Còn giữ {count if count is not None else 'chưa xác định'} leg / {f'{remaining:.2f} lot' if count is not None and _is_finite_number(remaining) else 'thiếu dữ liệu lot'}"]
+    queue(session, f"runner:{pos['id']}:leg:{name}:close", _runner_message(
+        {**pos, "broker_order_id": leg["pid"]}, "📉 <b>ĐÓNG LEG</b>", lines, now))
+
+
 def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
     side = str(pos["side"]).upper()
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
@@ -471,6 +491,15 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
             lines.append(f"{label}: <code>{value:+.2f} {ccy}</code>")
     if plan.get("net_pnl_incomplete") or plan.get("missing_close_costs"):
         lines.append("⚠️ chưa đủ phí đóng/swap")
+    summaries = pos.get("leg_summaries") or {}
+    if len((plan.get("exness_legs") or {})) > 1 and summaries:
+        lines.append("📊 PnL từng leg:")
+        for name, leg in summaries.items():
+            value = leg.get("pnl")
+            text = f"{value:+.2f} USD" if _is_finite_number(value) else "thiếu dữ liệu"
+            if leg.get("missing"):
+                text += " (thiếu " + ", ".join(leg["missing"]) + ")"
+            lines.append(f"<code>{esc('TP1' if name == 'tp1' else name)}</code>: <code>{esc(text)}</code>")
     queue(session, key, _runner_message(pos, f"{icon} <b>ĐÓNG LỆNH {esc(side)} · {tag}</b>", lines, now))
 
 
