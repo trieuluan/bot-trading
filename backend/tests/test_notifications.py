@@ -1,5 +1,9 @@
+import io
+import hashlib
 import json
+import threading
 from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
 
 import pytest
 from sqlalchemy import select
@@ -119,6 +123,150 @@ def test_alert_html_and_legacy_payload(monkeypatch):
     assert send_alert("Legacy text with < 10 and > 5")
     assert payloads[0]["parse_mode"] == "HTML"
     assert "parse_mode" not in payloads[1]
+
+
+def test_timeout_is_not_retried(monkeypatch, caplog):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-secret")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    calls = []
+    def timeout(request, **kwargs):
+        calls.append(1)
+        raise TimeoutError("fake-secret")
+    monkeypatch.setattr("backend.app.alerts.urlopen", timeout)
+    with Session.begin() as session:
+        queue(session, "timeout", "message")
+    deliver(100)
+    deliver(10000)
+    with Session() as session:
+        item = session.get(PaperNotification, "timeout")
+        assert item.retry_at == -1 and item.sent_at is None and item.attempts == 1
+    assert len(calls) == 1 and "fake-secret" not in caplog.text
+
+
+def test_rate_limit_and_connection_retry(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    calls = []
+    def failure(request, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise HTTPError(request.full_url, 429, "rate limit", {}, io.BytesIO(b'{"parameters":{"retry_after":75}}'))
+        raise URLError(ConnectionRefusedError())
+    monkeypatch.setattr("backend.app.alerts.urlopen", failure)
+    with Session.begin() as session:
+        queue(session, "rate", "message")
+    deliver(100)
+    deliver(174)
+    assert len(calls) == 1
+    deliver(175)
+    with Session() as session:
+        item = session.get(PaperNotification, "rate")
+        assert item.retry_at == 195 and item.attempts == 2
+
+
+@pytest.mark.parametrize("description,expected", [("Bad Request: can't parse entities", 2), ("Bad Request: chat not found", 1)])
+def test_only_parse_error_falls_back(monkeypatch, description, expected):
+    from backend.app.alerts import send_alert
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    payloads = []
+    def rejection(request, **kwargs):
+        payloads.append(json.loads(request.data))
+        raise HTTPError(request.full_url, 400, "bad", {}, io.BytesIO(json.dumps({"description": description}).encode()))
+    monkeypatch.setattr("backend.app.alerts.urlopen", rejection)
+    assert not send_alert("<b>test</b>")
+    assert len(payloads) == expected
+    if expected == 2:
+        assert "parse_mode" not in payloads[1]
+
+
+def test_two_workers_claim_once(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def send(message):
+        calls.append(message)
+        entered.set()
+        assert release.wait(5)
+        return True
+    monkeypatch.setattr("backend.app.notifications.send_alert", send)
+    with Session.begin() as session:
+        queue(session, "concurrent", "message")
+    first = threading.Thread(target=deliver, args=(100,))
+    first.start()
+    try:
+        assert entered.wait(5)
+        deliver(100)
+    finally:
+        release.set()
+        first.join(5)
+    assert not first.is_alive() and calls == ["message"]
+
+
+def test_long_keys_and_html_are_not_cut_mid_tag():
+    with Session.begin() as session:
+        queue(session, "x" * 100 + "a", "<b>" + "&amp;" * 4000 + "</b>")
+        queue(session, "x" * 100 + "b", "other")
+    with Session() as session:
+        rows = session.scalars(select(PaperNotification)).all()
+        assert len(rows) == 2 and len({row.id for row in rows}) == 2
+        message = next(row.message for row in rows if row.message != "other")
+        assert len(message) <= 4000 and message.startswith("<b>Notification</b>") and message.endswith("…")
+
+
+def test_crashed_claim_is_visible_and_never_retried(monkeypatch, caplog):
+    from backend.app.notifications import unresolved_notifications
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    calls = []
+    def crash(message):
+        calls.append(message)
+        raise RuntimeError("simulated crash")
+    monkeypatch.setattr("backend.app.notifications.send_alert", crash)
+    with Session.begin() as session:
+        queue(session, "crashed", "message")
+    with pytest.raises(RuntimeError):
+        deliver(2000)
+    assert unresolved_notifications() == [{"id": "crashed", "attempts": 1, "status": "sending", "claimed_at": 2000}]
+    deliver(3799)
+    assert not caplog.records
+    deliver(3800)
+    deliver(10000)
+    assert unresolved_notifications() == [{"id": "crashed", "attempts": 1, "status": "unknown", "claimed_at": None}]
+    assert len(calls) == 1
+    assert sum("crashed claim expired" in record.message for record in caplog.records) == 1
+
+
+def test_runner_keys_remain_compatible_with_existing_rows():
+    from backend.app.notifications import (
+        notify_runner_close, notify_runner_leg_stop_update, notify_runner_open,
+        notify_runner_partial, notify_runner_stop_update,
+    )
+
+    position_id = "12345678-1234-1234-1234-123456789abc"
+    pos = {"id": position_id, "venue": "mexc", "account": "paper", "symbol": "BTC_USDT",
+           "side": "long", "size": 1}
+    stop = 123.123456789
+    leg = {"id": "leg-1", "stop": stop, "old_stop": 120}
+    identity = hashlib.sha256(f"{position_id}:leg-1:{round(stop, 6)}".encode()).hexdigest()
+    keys = [f"runner:{position_id}:open", f"runner:{position_id}:tp1",
+            f"runner:{position_id}:close", f"runner:{position_id}:sl:{round(stop, 6)}",
+            f"runner:leg-sl:{identity}"]
+    with Session.begin() as session:
+        for key in keys:
+            queue(session, key, "existing")
+    with Session.begin() as session:
+        notify_runner_open(session, pos, 120, 119, 130, 100)
+        notify_runner_partial(session, pos, {}, now=100)
+        notify_runner_close(session, pos, 1, "test", 100)
+        notify_runner_stop_update(session, pos, 120, stop, 100)
+        notify_runner_leg_stop_update(session, pos, leg, 100)
+    with Session() as session:
+        rows = session.scalars(select(PaperNotification)).all()
+        assert {row.id for row in rows} == set(keys)
+        assert all(row.message == "existing" for row in rows)
 
 
 @pytest.mark.parametrize("net, label", [(12, "✅"), (-12, "❌"), (0, "➖")])

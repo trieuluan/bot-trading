@@ -1,15 +1,19 @@
-"""Transactional paper alerts. Delivery is at least once after DB commit."""
+"""Transactional paper alerts; uncertain deliveries require reconciliation."""
 
 import asyncio
 import hashlib
 import html
+import json
 import logging
 import math
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .alerts import send_alert
 from .db import PaperNotification, RunnerPosition, Session
@@ -24,8 +28,21 @@ def enabled():
     return bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"))
 
 def queue(session, key, message):
-    if session.get(PaperNotification, key) is None:
-        session.add(PaperNotification(id=key, message=message[:4000]))
+    if len(key) > 100:
+        key = "sha256:" + hashlib.sha256(key.encode()).hexdigest()
+    if len(message) > 4000:
+        plain = html.unescape(re.sub(r"</?[a-z][^>]*>", "", message))
+        prefix = "<b>Notification</b>\n"
+        parts, length = [], len(prefix) + 1
+        for char in plain:
+            escaped = html.escape(char)
+            if length + len(escaped) > 4000:
+                break
+            parts.append(escaped)
+            length += len(escaped)
+        message = prefix + "".join(parts) + "…"
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    session.execute(insert(PaperNotification).values(id=key, message=message).on_conflict_do_nothing(index_elements=["id"]))
 
 def price(value):
     return f"{value:,.8f}".rstrip("0").rstrip(".")
@@ -329,7 +346,7 @@ def notify_runner_open(session, pos, entry_px: float, stop_px: float, target_px:
     tp_txt = price(target_px) if target_px is not None else "Theo chiến thuật"
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
     risk_txt = f"{float(pos.get('risk') or 0.0):.2f} {ccy}"
-    key = f"runner:{str(pos['id'])[:36]}:open"[:100]
+    key = f"runner:{pos['id']}:open"
     queue(session, key, "\n".join([
         f"{icon} <b>MỞ LỆNH {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
         f"🧠 {esc(strat)}",
@@ -349,7 +366,7 @@ def notify_runner_partial(session, pos, partial_res: dict, be_stop: float | None
     pnl_txt = f"{float(pnl):+.2f} {ccy}" if _is_finite_number(pnl) else "—"
     exit_px = partial_res.get("exit_price")
     px_txt = price(float(exit_px)) if _is_finite_number(exit_px) else "—"
-    key = f"runner:{str(pos['id'])[:36]}:tp1"[:100]
+    key = f"runner:{pos['id']}:tp1"
     queue(session, key, "\n".join([
         f"💰 <b>CHỐT TP1 (50%) {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
         f"💵 Chốt tại <code>{px_txt}</code> · PnL phần chốt <code>{pnl_txt}</code>",
@@ -360,7 +377,7 @@ def notify_runner_partial(session, pos, partial_res: dict, be_stop: float | None
 def notify_runner_stop_update(session, pos, old_stop: float, new_stop: float, now: int):
     env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
-    key = f"runner:{str(pos['id'])[:36]}:sl:{round(float(new_stop), 6)}"[:100]
+    key = f"runner:{pos['id']}:sl:{round(float(new_stop), 6)}"
     queue(session, key, "\n".join([
         f"🛡 <b>DỜI SL {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
         f"🛑 SL <code>{price(old_stop)}</code> → <code>{price(new_stop)}</code>",
@@ -374,7 +391,7 @@ def notify_runner_leg_stop_update(session, pos, leg: dict, now: int):
     identity = hashlib.sha256(
         f"{pos['id']}:{leg['id']}:{round(float(leg['stop']), 6)}".encode()
     ).hexdigest()
-    key = f"runner:leg-sl:{identity}"[:100]
+    key = f"runner:leg-sl:{identity}"
     queue(session, key, "\n".join([
         f"🛡 <b>DỜI SL MỘT LEG {esc(side)}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
         f"🛑 Leg <code>{esc(leg['id'])}</code> · SL <code>{price(float(leg['old_stop']))}</code> → <code>{price(float(leg['stop']))}</code>",
@@ -432,7 +449,7 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
         pnl_txt = f"{pnl_val:+.2f} {ccy}{r_str}"
     else:
         icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
-    key = f"runner:{str(pos['id'])[:36]}:close"[:100]
+    key = f"runner:{pos['id']}:close"
     paper_id = str(pos.get("broker_order_id") or "") if pos["venue"] == "mexc" else ""
     paper_id = f" · #{paper_id}" if paper_id.isdecimal() else ""
     queue(session, key, "\n".join([
@@ -443,24 +460,57 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
     ]))
 
 
+def unresolved_notifications():
+    """List unresolved or in-flight rows. A missing claim time cannot be recovered."""
+    with Session() as session:
+        rows = session.execute(select(
+            PaperNotification.id, PaperNotification.attempts, PaperNotification.retry_at,
+        ).where(PaperNotification.sent_at.is_(None), PaperNotification.retry_at < 0)
+            .order_by(PaperNotification.id)).all()
+    return [{"id": row.id, "attempts": row.attempts,
+             "status": "unknown" if row.retry_at == -1 else "rejected" if row.retry_at == -2 else "sending",
+             "claimed_at": -row.retry_at if row.retry_at < -2 else None} for row in rows]
+
+
 def deliver(now=None):
-    """Lock only outbox rows, never wallet rows, while sending."""
+    """Claim before HTTP; stale claims become uncertain, never automatically retried."""
+    real_time = now is None
+    now = int(time.time() if real_time else now)
+    if now >= 1803:
+        with Session.begin() as session:
+            stale = session.execute(update(PaperNotification).where(
+                PaperNotification.sent_at.is_(None), PaperNotification.retry_at >= -(now - 1800),
+                PaperNotification.retry_at <= -3,
+            ).values(retry_at=-1).returning(PaperNotification.id)).scalars().all()
+        for notification_id in stale:
+            logging.error("Telegram notification %s claim expired; manual reconciliation required", notification_id)
     if not enabled():
         return
-    now = int(time.time() if now is None else now)
     for _ in range(5):
         with Session.begin() as session:
-            item = session.scalar(select(PaperNotification).where(
-                PaperNotification.sent_at.is_(None), PaperNotification.retry_at <= now,
-            ).order_by(PaperNotification.retry_at, PaperNotification.id)
-                .with_for_update(skip_locked=True).limit(1))
-            if item is None:
-                return
-            item.attempts += 1
-            if send_alert(item.message):
-                item.sent_at = now
+            candidate = select(PaperNotification.id).where(
+                PaperNotification.sent_at.is_(None), PaperNotification.retry_at >= 0,
+                PaperNotification.retry_at <= now,
+            ).order_by(PaperNotification.retry_at, PaperNotification.id).limit(1).scalar_subquery()
+            item = session.execute(update(PaperNotification).where(
+                PaperNotification.id == candidate, PaperNotification.sent_at.is_(None),
+                PaperNotification.retry_at >= 0, PaperNotification.retry_at <= now,
+            ).values(retry_at=-max(now, 3), attempts=PaperNotification.attempts + 1)
+                .returning(PaperNotification.id, PaperNotification.message, PaperNotification.attempts)).first()
+        if item is None:
+            return
+        result = send_alert(item.message)
+        with Session.begin() as session:
+            row = session.get(PaperNotification, item.id)
+            if result:
+                row.sent_at = now
+            elif result is False or result.status == "retry":
+                delay = getattr(result, "retry_after", 0)
+                finished = math.ceil(time.time()) if real_time else now
+                row.retry_at = finished + max(delay, min(300, 5 * 2 ** min(item.attempts, 6)))
             else:
-                item.retry_at = now + min(300, 5 * 2 ** min(item.attempts, 6))
+                row.retry_at = -2 if result.status == "rejected" else -1
+                logging.error("Telegram notification %s %s; manual reconciliation required", item.id, result.status)
 
 async def notifications_loop():
     while True:
@@ -469,3 +519,7 @@ async def notifications_loop():
         except Exception:
             logging.error("Paper notification delivery unavailable; retrying")
         await asyncio.sleep(5)
+
+
+if __name__ == "__main__":
+    print(json.dumps(unresolved_notifications(), ensure_ascii=False, indent=2))
