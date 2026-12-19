@@ -50,6 +50,10 @@ def test_mexc_paper_broker_idempotent_submit_find_close():
     assert b.find_order("k1")["broker_order_id"] == r["broker_order_id"] and "closed" not in b.find_order("k1")
     out = b.close("k1:close", "BTC_USDT", "long", 1.0)
     assert out["source"] == "mexc_paper" and out["net_pnl"] is not None
+    with db.Session() as s:
+        trade = s.get(PaperTrade, int(r["broker_order_id"]))
+        assert r["open_fee"] == trade.entry_fee
+        assert (out["exit_price"], out["close_fee"], out["funding"]) == (trade.exit, trade.exit_fee, trade.funding_cost)
     assert b.close("k1:close", "BTC_USDT", "long", 1.0)["net_pnl"] == out["net_pnl"]  # idempotent
     assert b.find_order("k1")["closed"] is True
 
@@ -90,7 +94,7 @@ def test_mexc_close_notifications_and_recovery(monkeypatch):
     print("FIXTURE_MEXC_MESSAGE_BEGIN\n" + sent[0] + "\nFIXTURE_MEXC_MESSAGE_END")
     for message, trade_id in zip(sent, (first, second)):
         assert f"#{trade_id}" in message and "[PAPER · MEXC]" in message
-        assert "channel_exit" in message and "Thủ công" not in message
+        assert "Thoát kênh" in message and "Thủ công" not in message
 
     third = opened("close-manual")
     with symbol_scope("BTC_USDT"), db.Session.begin() as s:
@@ -198,7 +202,7 @@ def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none(
         if kind == "deals":
             return iter([
                 {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
-                {"event_time": 1796900030, "deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "12.50"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "-0.20"}}},
+                {"event_time": 1796900030, "deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "price": "1.09", "profit": {"amount": "12.50"}, "commission": {"amount": "-0.07"}, "swap": {"amount": "-0.20"}}},
             ])
         return iter([])
 
@@ -209,6 +213,7 @@ def test_exness_demo_broker_find_order_matches_position_id_when_comment_is_none(
     assert found["closed"] is True
     assert found["net_pnl"] == pytest.approx(12.16)
     assert found["broker_closed_at"] == 1796900030
+    assert (found["exit_price"], found["close_fee"], found["swap"]) == (1.09, -0.07, -0.20)
 
     with db.Session() as s:
         pos = s.get(RunnerPosition, "rp-ex-1")
@@ -229,9 +234,12 @@ def test_exness_broker_close_time_requires_every_leg(monkeypatch):
         return [{"deal_id": pid + "-open", "position_id": pid, "type": "open", "instrument": "EURUSD",
                  "direction": "buy", "volume": "0.01"},
                 {"deal_id": pid + "-close", "position_id": pid, "type": "close", "instrument": "EURUSD",
-                 "volume": "0.01", "event_time": 1796900030 if pid == "101" else 1796900040}]
+                 "volume": "0.01", "price": "1.08" if pid == "101" else "1.09",
+                 "commission": "-1", "swap": "0", "event_time": 1796900030 if pid == "101" else 1796900040}]
     monkeypatch.setattr(broker, "_position_deals", deals)
     assert broker.find_order("horizon-key")["broker_closed_at"] == 1796900040
+    assert "exit_price" not in broker.find_order("horizon-key")
+    assert broker.find_order("horizon-key")["close_fee"] == -2
     monkeypatch.setattr(broker, "_position_deals", lambda pid, start, end: deals(pid, start, end) if pid == "101" else [])
     assert "broker_closed_at" not in broker.find_order("horizon-key")
 
@@ -335,7 +343,7 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
         if kind == "deals":
             return iter([
                 {"deal": {"deal_id": "d1", "position_id": "26731139", "type": "open", "instrument": "EURUSD", "direction": "buy", "volume": "0.01", "commission": {"amount": "-0.07"}, "swap": {"amount": "0"}}},
-                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "profit": {"amount": "10.00"}, "commission": {"amount": commission}, "swap": {"amount": "0"}}},
+                {"deal": {"deal_id": "d2", "position_id": "26731139", "type": "close", "instrument": "EURUSD", "volume": "0.01", "price": "1.09", "profit": {"amount": "10.00"}, "commission": {"amount": commission}, "swap": {"amount": "0"}}},
             ])
         return iter([])
 
@@ -351,6 +359,9 @@ def test_runner_recover_calls_notify_runner_close_on_exness_closed_deal(monkeypa
         assert notif is not None
         assert "EURUSD" in notif.message
         assert "ĐÓNG LỆNH" in notif.message
+        assert "1.085 → 1.09" in notif.message
+        assert "Swap: <code>+0.00 USD</code>" in notif.message
+        assert ("Phí đóng:" in notif.message) == (commission != "NaN")
     notifications.deliver(now=2000000000)
     assert len(sent) == 1 and "EURUSD" in sent[0] and "[DEMO · EXNESS]" in sent[0]
 

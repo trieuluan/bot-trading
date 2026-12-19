@@ -36,10 +36,12 @@ class MexcPaperBroker:
             if cmd is None:
                 return None
             trade = s.get(PaperTrade, cmd.result["trade_id"])
-            out = {"broker_order_id": str(trade.id), "stop_attached": True, "fill_price": trade.entry}
+            out = {"broker_order_id": str(trade.id), "stop_attached": True, "fill_price": trade.entry,
+                   "open_fee": trade.entry_fee}
             if trade.exit_time is not None:
                 out.update(closed=True, net_pnl=trade.net_pnl, paper_exit_reason=trade.exit_reason,
-                           broker_closed_at=trade.exit_time)
+                           broker_closed_at=trade.exit_time, exit_price=trade.exit,
+                           close_fee=trade.exit_fee, funding=trade.funding_cost)
             return out
 
     def submit(self, key, symbol, side, size, stop, target):
@@ -69,8 +71,10 @@ class MexcPaperBroker:
             mon["original_quantity"] = float(trade.quantity)
             trade.monitoring = mon
             tid = trade.id
+            open_fee = trade.entry_fee
             s.add(PaperCommand(id=_cmd_id(key), payload=payload, result={"trade_id": tid}))
-        return {"status": "accepted", "broker_order_id": str(tid), "stop_attached": True, "fill_price": price}
+        return {"status": "accepted", "broker_order_id": str(tid), "stop_attached": True, "fill_price": price,
+                "open_fee": open_fee}
 
     def find_partial(self, key):
         with Session() as session:
@@ -185,7 +189,8 @@ class MexcPaperBroker:
             if trade.exit_time is None:
                 paper.close_position(s, wallet, trade, "runner", int(self.now or time.time()))
             return {"net_pnl": trade.net_pnl, "source": "mexc_paper", "paper_exit_reason": trade.exit_reason,
-                    "broker_closed_at": trade.exit_time}
+                    "broker_closed_at": trade.exit_time, "exit_price": trade.exit,
+                    "close_fee": trade.exit_fee, "funding": trade.funding_cost}
 
 
 def _deal_amount(raw):
@@ -494,6 +499,15 @@ class ExnessDemoBroker:
             out["missing_close_costs"] = (sorted({key for deal in close_deals for key in ("commission", "swap")
                                                    if (value := _deal_amount(deal.get(key))) is None or not math.isfinite(value)})
                                           if close_deals and proven else ["commission", "swap"])
+            if proven and close_deals:
+                prices = [_deal_amount(deal.get("price")) for deal in close_deals]
+                if all(value is not None and math.isfinite(value) and value > 0 for value in prices) and len(set(prices)) == 1:
+                    out["exit_price"] = prices[0]
+                if len({str(deal.get("deal_id")) for deal in close_deals}) == len(close_deals):
+                    for field, output in (("commission", "close_fee"), ("swap", "swap")):
+                        values = [_deal_amount(deal.get(field)) for deal in close_deals]
+                        if all(value is not None and math.isfinite(value) for value in values):
+                            out[output] = sum(values)
             try:
                 stops = {str(leg.get("pid")): Decimal(str(leg.get("stop") or pos.stop)) for leg in legs.values()}
                 if proven and close_deals and all(Decimal(str(deal["price"])) == stops[str(deal["position_id"])] for deal in close_deals):
@@ -1010,4 +1024,5 @@ class ExnessDemoBroker:
         return {"closed": found["closed"], "net_pnl": found.get("net_pnl"), "source": "exness_demo",
                 "broker_closed_at": found.get("broker_closed_at"),
                 "deal_time": found.get("deal_time"), "missing_close_costs": found.get("missing_close_costs"),
-                "inferred_close_reason": found.get("inferred_close_reason")}
+                "inferred_close_reason": found.get("inferred_close_reason"),
+                **{field: found[field] for field in ("exit_price", "close_fee", "swap") if field in found}}

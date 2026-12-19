@@ -22,6 +22,7 @@ EXIT_LABELS = {
     "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng thủ công",
     "liquidation": "Thanh lý Cross",
     "time_stop": "Time-stop (lệnh chết)", "ladder_complete": "Hoàn tất bậc chốt", "signal_invalidation": "Tín hiệu HTF bị phá", "funding_exit": "Funding quá cao", "recovered_stop_loss": "Chạm SL (đối soát nến)", "recovered_take_profit": "Chạm TP (đối soát nến)",
+    "channel_exit": "Thoát kênh", "runner_channel_exit": "Thoát kênh", "weekend_flatten": "Đóng trước cuối tuần", "broker_stop_match": "Chạm SL (đối soát broker)", "broker_exit": "Broker đóng lệnh", "unknown": "Chưa rõ",
 }
 
 def enabled():
@@ -337,29 +338,93 @@ def _runner_qty_text(venue: str, symbol: str, size: float) -> str:
     return f"{price(size)} {base}"
 
 
+def _runner_message(pos, title, lines, now):
+    venue = pos.get("venue", "")
+    identity = pos.get("broker_order_id")
+    if not identity or str(identity).startswith("pending:"):
+        identity = "chờ xác nhận"
+    header = (f"{title} · <code>{esc(pos.get('symbol', '—'))}</code> · "
+              f"#{esc(identity)} · <b>[{esc(_runner_env_tag(venue, pos.get('account', '')))}]</b>")
+    message = "\n".join([header, *lines, f"🕒 {when(now)}"] if now is not None else [header, *lines])
+    if len(message) >= 4000:
+        plain = html.unescape(re.sub(r"</?[a-z][^>]*>", "", message))
+        parts, length = [], 0
+        for char in plain:
+            escaped = html.escape(char)
+            if length + len(escaped) > 3998:
+                break
+            parts.append(escaped)
+            length += len(escaped)
+        return "".join(parts) + "…"
+    return message
+
+
+def _runner_risk_dist(pos):
+    plan = pos.get("execution_plan") or {}
+    risk = plan.get("risk_dist")
+    if _is_finite_number(risk) and risk > 0:
+        return float(risk)
+    entry, initial = pos.get("entry"), plan.get("initial_stop")
+    if _is_finite_number(entry) and _is_finite_number(initial) and entry != initial:
+        return abs(entry - initial)
+    return None
+
+
+def _runner_stop_lines(pos, old_stop, new_stop):
+    lines = [f"🛑 SL <code>{price(old_stop)}</code> → <code>{price(new_stop)}</code> · Δ <code>{signed_price(new_stop - old_stop)}</code>"]
+    risk, entry = _runner_risk_dist(pos), pos.get("entry")
+    side = str(pos.get("side", "")).lower()
+    if risk and _is_finite_number(entry) and side in ("long", "short"):
+        direction = 1 if side == "long" else -1
+        old_r = direction * (old_stop - entry) / risk
+        new_r = direction * (new_stop - entry) / risk
+        lines.append(f"📐 SL <code>{old_r:+.2f}R → {new_r:+.2f}R</code> · Nâng <code>{new_r - old_r:+.2f}R</code> (risk gốc)")
+        plan = pos.get("execution_plan") or {}
+        if abs(new_r - 0.05) <= 0.005 and _is_finite_number(plan.get("be_activate_r")) and not plan.get("trail_activated") and not plan.get("tp1_done"):
+            lines.append(f"📌 BE (ngưỡng {plan['be_activate_r']:.2f}R)")
+        elif plan.get("tp1_done") and abs(new_r - 0.10) <= 0.005:
+            lines.append("📌 BE sau TP1")
+        elif (plan.get("trail_activated") or plan.get("tp1_done")) and new_r > 0.105 and _is_finite_number(plan.get("trail_activate_r")):
+            lines.append(f"📌 Trail swing (ngưỡng {plan['trail_activate_r']:.2f}R)")
+        size = pos.get("size")
+        if new_r >= 0 and _is_finite_number(size):
+            if pos.get("venue") == "mexc":
+                lines.append(f"🔒 Lãi khóa ước tính (chưa phí) <code>{direction * (new_stop - entry) * size:+.2f} USDT</code>")
+            elif pos.get("venue") == "exness" and str(pos.get("symbol", "")).endswith("USD"):
+                lines.append(f"🔒 Lãi khóa ước tính (chưa phí) <code>{direction * (new_stop - entry) * size:+.2f} USD</code>")
+    return lines
+
+
 def notify_runner_open(session, pos, entry_px: float, stop_px: float, target_px: float | None, now: int):
-    env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
     icon = "🟢 📈" if side == "LONG" else "🔴 📉"
     strat = _runner_strategy_label(str(pos.get("strategy") or ""))
-    qty_txt = _runner_qty_text(pos["venue"], pos["symbol"], float(pos["size"]))
+    qty_txt = _runner_qty_text(pos["venue"], pos["symbol"], pos["size"]) if _is_finite_number(pos.get("size")) else "—"
     tp_txt = price(target_px) if target_px is not None else "Theo chiến thuật"
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
-    risk_txt = f"{float(pos.get('risk') or 0.0):.2f} {ccy}"
+    risk_txt = f"{pos['risk']:.2f} {ccy}" if _is_finite_number(pos.get("risk")) else "—"
     key = f"runner:{pos['id']}:open"
-    queue(session, key, "\n".join([
-        f"{icon} <b>MỞ LỆNH {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
+    lines = [
         f"🧠 {esc(strat)}",
         f"🎯 Entry <code>{price(entry_px)}</code> · 🛑 SL <code>{price(stop_px)}</code> · 🏁 TP <code>{tp_txt}</code>",
-        f"📦 Khối lượng <code>{qty_txt}</code> · ⚠️ Rủi ro <code>{risk_txt}</code>",
-        f"🕒 {when(now)}",
-    ]))
+        f"📦 Khối lượng <code>{esc(qty_txt)}</code> · ⚠️ Rủi ro <code>{risk_txt}</code>"]
+    risk_dist = _runner_risk_dist({**pos, "entry": entry_px}) or abs(entry_px - stop_px)
+    if risk_dist and _is_finite_number(target_px):
+        lines.append(f"📐 R:R TP <code>1:{abs(target_px - entry_px) / risk_dist:.2f}</code>")
+    plan = pos.get("execution_plan") or {}
+    for field, label in (("entry_mode", "Kiểu vào"), ("fill_reason", "Lý do khớp")):
+        if plan.get(field):
+            lines.append(f"{label}: <code>{esc(plan[field])}</code>")
+    for field, label in (("open_fee", "Phí mở"), ("equity", "Equity"), ("balance", "Số dư")):
+        value = pos.get(field)
+        if _is_finite_number(value):
+            lines.append(f"{label}: <code>{value:.2f} {ccy}</code>")
+    queue(session, key, _runner_message(pos, f"{icon} <b>MỞ LỆNH {esc(side)}</b>", lines, now))
 
 
 def notify_runner_partial(session, pos, partial_res: dict, be_stop: float | None = None, now: int | None = None):
     if now is None and isinstance(be_stop, int) and not isinstance(be_stop, bool):
-        now = be_stop
-    env_tag = _runner_env_tag(pos["venue"], pos["account"])
+        now, be_stop = be_stop, None
     side = str(pos["side"]).upper()
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
     pnl = partial_res.get("realized_net")
@@ -367,37 +432,29 @@ def notify_runner_partial(session, pos, partial_res: dict, be_stop: float | None
     exit_px = partial_res.get("exit_price")
     px_txt = price(float(exit_px)) if _is_finite_number(exit_px) else "—"
     key = f"runner:{pos['id']}:tp1"
-    queue(session, key, "\n".join([
-        f"💰 <b>CHỐT TP1 (50%) {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
-        f"💵 Chốt tại <code>{px_txt}</code> · PnL phần chốt <code>{pnl_txt}</code>",
-        f"🕒 {when(now)}",
-    ]))
+    lines = [f"💵 Chốt tại <code>{px_txt}</code> · PnL phần chốt <code>{pnl_txt}</code>"]
+    for field, label in (("closed_size", "Đã chốt"), ("remaining_size", "Còn giữ")):
+        if _is_finite_number(partial_res.get(field)):
+            lines.append(f"📦 {label} <code>{esc(_runner_qty_text(pos['venue'], pos['symbol'], partial_res[field]))}</code>")
+    if _is_finite_number(be_stop):
+        lines.append(f"🛡 SL BE dự kiến <code>{price(be_stop)}</code> (chưa xác nhận)")
+    queue(session, key, _runner_message(pos, f"💰 <b>CHỐT TP1 {esc(side)}</b>", lines, now))
 
 
 def notify_runner_stop_update(session, pos, old_stop: float, new_stop: float, now: int):
-    env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
     key = f"runner:{pos['id']}:sl:{round(float(new_stop), 6)}"
-    queue(session, key, "\n".join([
-        f"🛡 <b>DỜI SL {side}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
-        f"🛑 SL <code>{price(old_stop)}</code> → <code>{price(new_stop)}</code>",
-        f"🕒 {when(now)}",
-    ]))
+    queue(session, key, _runner_message(pos, f"🛡 <b>DỜI SL {esc(side)}</b>", _runner_stop_lines(pos, old_stop, new_stop), now))
 
 
 def notify_runner_leg_stop_update(session, pos, leg: dict, now: int):
-    env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
     identity = hashlib.sha256(
         f"{pos['id']}:{leg['id']}:{round(float(leg['stop']), 6)}".encode()
     ).hexdigest()
     key = f"runner:leg-sl:{identity}"
-    queue(session, key, "\n".join([
-        f"🛡 <b>DỜI SL MỘT LEG {esc(side)}</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(env_tag)}]</b>",
-        f"🛑 Leg <code>{esc(leg['id'])}</code> · SL <code>{price(float(leg['old_stop']))}</code> → <code>{price(float(leg['stop']))}</code>",
-        "⚠️ Chưa xác nhận bảo vệ toàn vị thế",
-        f"🕒 {when(now)}",
-    ]))
+    lines = [f"Leg <code>{esc(leg['id'])}</code>", *_runner_stop_lines({**pos, "size": None}, float(leg['old_stop']), float(leg['stop'])), "⚠️ Chưa xác nhận bảo vệ toàn vị thế"]
+    queue(session, key, _runner_message(pos, f"🛡 <b>DỜI SL MỘT LEG {esc(side)}</b>", lines, now))
 
 
 def notify_runner_stop_alert(session, pos, pid, kind, token_hash, now):
@@ -438,10 +495,9 @@ def notify_runner_unknown_position(session, account, position):
 
 
 def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
-    env_tag = _runner_env_tag(pos["venue"], pos["account"])
     side = str(pos["side"]).upper()
     ccy = "USDT" if pos["venue"] == "mexc" else "USD"
-    risk = float(pos.get("risk") or 0.0)
+    risk = pos.get("risk") if _is_finite_number(pos.get("risk")) else 0.0
     if _is_finite_number(net_pnl):
         pnl_val = float(net_pnl)
         icon, tag = ("✅", "LÃI") if pnl_val > 0 else ("❌", "LỖ") if pnl_val < 0 else ("➖", "HÒA")
@@ -450,14 +506,37 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
     else:
         icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
     key = f"runner:{pos['id']}:close"
-    paper_id = str(pos.get("broker_order_id") or "") if pos["venue"] == "mexc" else ""
-    paper_id = f" · #{paper_id}" if paper_id.isdecimal() else ""
-    queue(session, key, "\n".join([
-        f"{icon} <b>ĐÓNG LỆNH {side} · {tag}</b> · <code>{esc(pos['symbol'])}</code>{paper_id} · <b>[{esc(env_tag)}]</b>",
-        f"📌 Lý do: <code>{esc(reason)}</code>",
-        f"💵 Net PnL <code>{pnl_txt}</code>",
-        f"🕒 {when(now)}",
-    ]))
+    plan = pos.get("execution_plan") or {}
+    if reason in ("broker_exit", "unknown") and plan.get("inferred_close_reason") not in (None, "unknown"):
+        reason = plan["inferred_close_reason"]
+    label = EXIT_LABELS.get(reason, reason or "Chưa rõ")
+    entry, stop, initial = pos.get("entry"), pos.get("stop"), plan.get("initial_stop")
+    risk_dist = _runner_risk_dist(pos)
+    if reason in ("stop_loss", "recovered_stop_loss", "broker_stop_match") and all(_is_finite_number(v) for v in (entry, stop, initial)) and risk_dist:
+        stop_r = (1 if side == "LONG" else -1) * (stop - entry) / risk_dist
+        if abs(stop - initial) <= risk_dist * 0.001:
+            label = "Chạm SL gốc"
+        elif 0 <= stop_r <= 0.105:
+            label = "Chạm SL đã dời BE"
+        elif plan.get("trail_activated"):
+            label = "Chạm SL trail"
+    lines = [f"📌 Lý do: <code>{esc(label)}</code>", f"💵 Net PnL <code>{pnl_txt}</code>"]
+    exit_px = pos.get("exit_price")
+    if _is_finite_number(entry) and _is_finite_number(exit_px):
+        lines.append(f"🎯 Entry → exit <code>{price(entry)} → {price(exit_px)}</code>")
+        if risk_dist and side in ("LONG", "SHORT"):
+            lines.append(f"📐 Giá đóng <code>{(1 if side == 'LONG' else -1) * (exit_px - entry) / risk_dist:+.2f}R</code> (risk gốc)")
+    opened = pos.get("opened_at")
+    closed = pos.get("closed_at") or now
+    if _is_finite_number(opened) and _is_finite_number(closed) and closed >= opened:
+        lines.append(f"⏱ Thời gian giữ <code>{int(closed - opened)} giây</code>")
+    for field, label in (("close_fee", "Phí đóng"), ("funding", "Funding"), ("swap", "Swap")):
+        value = pos.get(field)
+        if _is_finite_number(value):
+            lines.append(f"{label}: <code>{value:+.2f} {ccy}</code>")
+    if plan.get("net_pnl_incomplete") or plan.get("missing_close_costs"):
+        lines.append("⚠️ chưa đủ phí đóng/swap")
+    queue(session, key, _runner_message(pos, f"{icon} <b>ĐÓNG LỆNH {esc(side)} · {tag}</b>", lines, now))
 
 
 def unresolved_notifications():

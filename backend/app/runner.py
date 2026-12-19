@@ -678,7 +678,7 @@ def _adopt(ev, pos, found, now):
         if res.rowcount != 1:
             return {"status": "retry", "reason": "position no longer pending"}
         if res.rowcount == 1:
-            pos_notif = {**pos, **values}
+            pos_notif = {**pos, **values, **{key: found[key] for key in ("open_fee",) if key in found}}
             with OrmSession(bind=conn) as s:
                 if not found.get("closed"):
                     notify_runner_open(s, pos_notif, entry_px, stop_px, pos["target"], now)
@@ -687,7 +687,9 @@ def _adopt(ev, pos, found, now):
         _done(ev["id"], "closed")
         return _finalize(pos, found.get("net_pnl"), "broker_reconcile", now, "broker_exit",
                          paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
-                         broker_closed_at=found.get("broker_closed_at"))
+                         broker_closed_at=found.get("broker_closed_at"), deal_time=found.get("deal_time"),
+                         missing_close_costs=found.get("missing_close_costs"), inferred_reason=found.get("inferred_close_reason"),
+                         notification_details=found)
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
 
@@ -784,9 +786,10 @@ def close_position(position_id, reason, broker, now=None):
     return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason,
                      paper_notified=res.get("paper_exit_reason") not in (None, "runner"),
                      broker_closed_at=res.get("broker_closed_at"), deal_time=res.get("deal_time"),
-                     missing_close_costs=res.get("missing_close_costs"), inferred_reason=res.get("inferred_close_reason"))
+                     missing_close_costs=res.get("missing_close_costs"), inferred_reason=res.get("inferred_close_reason"),
+                     notification_details=res)
 
-def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_closed_at=None, deal_time=None, missing_close_costs=None, inferred_reason=None):
+def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_closed_at=None, deal_time=None, missing_close_costs=None, inferred_reason=None, notification_details=None):
     if net_pnl is not None and not math.isfinite(net_pnl):
         net_pnl = None
     with _locked(pos["account"]) as conn:
@@ -818,7 +821,9 @@ def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_cl
                         label_closed_order(trace, order_id=pos["order_id"], status="closed", closed_at=closed_at,
                                            net_pnl=net_pnl, initial_risk=pos["risk"], source=source)
                 if not paper_notified:
-                    notify_runner_close(s, pos, net_pnl, reason, now)
+                    details = {key: value for key, value in (notification_details or {}).items()
+                               if key in ("exit_price", "close_fee", "funding", "swap")}
+                    notify_runner_close(s, {**current, **details, "execution_plan": plan, "closed_at": closed_at}, net_pnl, reason, now)
                 s.flush()
     return {"status": "closed", "reason": reason}
 
@@ -1006,7 +1011,7 @@ def _commit_stop(pos, next_stop, new_stop, trail_activated, notify, now):
         should_notify = notify or (had_pending and pos["venue"] in ("exness", "mexc"))
         if upd.rowcount == 1 and should_notify:
             with OrmSession(bind=conn) as s:
-                notify_runner_stop_update(s, cur, float(cur["stop"]), next_stop, _now(now))
+                notify_runner_stop_update(s, {**cur, "execution_plan": plan}, float(cur["stop"]), next_stop, _now(now))
                 s.flush()
     return True
 
@@ -1270,7 +1275,8 @@ def recover(account, broker, now=None, *, entry_context=None):
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,
                       paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
                       broker_closed_at=found.get("broker_closed_at"), deal_time=found.get("deal_time"),
-                      missing_close_costs=found.get("missing_close_costs"), inferred_reason=found.get("inferred_close_reason"))
+                      missing_close_costs=found.get("missing_close_costs"), inferred_reason=found.get("inferred_close_reason"),
+                      notification_details=found)
         elif p["status"] == "pending":
             if p["venue"] == "exness" and (not found or not found.get("complete", True)):
                 _alert_unconfirmed_submission(p, now)

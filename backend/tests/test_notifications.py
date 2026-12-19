@@ -416,7 +416,7 @@ def test_runner_notifications_for_futures_and_forex(monkeypatch):
         msgs = {r.id: r.message for r in rows}
         assert "DEMO · EXNESS" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:open"]
         assert "0.09 lot" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:open"]
-        assert "CHỐT TP1 (50%)" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:tp1"]
+        assert "CHỐT TP1" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:tp1"]
         assert "DỜI SL" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:sl:1.07878"]
         assert "+1.50R" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:close"]
         assert "PAPER · MEXC" in msgs["runner:f104d4c7-33af-4246-883e-a7ee72618b3d:open"]

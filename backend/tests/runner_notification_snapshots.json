@@ -1,0 +1,126 @@
+{
+  "mexc": {
+    "open_tp": [
+      "runner:internal:open",
+      "🟢 📈 <b>MỞ LỆNH LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n🧠 &lt;strategy&gt;&amp;\n🎯 Entry <code>100</code> · 🛑 SL <code>90</code> · 🏁 TP <code>120</code>\n📦 Khối lượng <code>100 BTC</code> · ⚠️ Rủi ro <code>1000.00 USDT</code>\n📐 R:R TP <code>1:2.00</code>\nKiểu vào: <code>staged</code>\nLý do khớp: <code>&lt;fill&gt;&amp;</code>\nPhí mở: <code>2.00 USDT</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "open_pending_no_tp": [
+      "runner:internal:open",
+      "🟢 📈 <b>MỞ LỆNH LONG</b> · <code>BTC_USDT</code> · #chờ xác nhận · <b>[PAPER · MEXC]</b>\n🧠 &lt;strategy&gt;&amp;\n🎯 Entry <code>100</code> · 🛑 SL <code>90</code> · 🏁 TP <code>Theo chiến thuật</code>\n📦 Khối lượng <code>100 BTC</code> · ⚠️ Rủi ro <code>1000.00 USDT</code>\nKiểu vào: <code>staged</code>\nLý do khớp: <code>&lt;fill&gt;&amp;</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "open_missing_id": [
+      "runner:internal:open",
+      "🟢 📈 <b>MỞ LỆNH LONG</b> · <code>BTC_USDT</code> · #chờ xác nhận · <b>[PAPER · MEXC]</b>\n🧠 &lt;strategy&gt;&amp;\n🎯 Entry <code>100</code> · 🛑 SL <code>90</code> · 🏁 TP <code>120</code>\n📦 Khối lượng <code>100 BTC</code> · ⚠️ Rủi ro <code>1000.00 USDT</code>\n📐 R:R TP <code>1:2.00</code>\nKiểu vào: <code>staged</code>\nLý do khớp: <code>&lt;fill&gt;&amp;</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_be": [
+      "runner:internal:sl:100.5",
+      "🛡 <b>DỜI SL LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n🛑 SL <code>90</code> → <code>100.5</code> · Δ <code>+10.5</code>\n📐 SL <code>-1.00R → +0.05R</code> · Nâng <code>+1.05R</code> (risk gốc)\n📌 BE (ngưỡng 1.00R)\n🔒 Lãi khóa ước tính (chưa phí) <code>+50.00 USDT</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_trail": [
+      "runner:internal:sl:105.0",
+      "🛡 <b>DỜI SL LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n🛑 SL <code>100.5</code> → <code>105</code> · Δ <code>+4.5</code>\n📐 SL <code>+0.05R → +0.50R</code> · Nâng <code>+0.45R</code> (risk gốc)\n📌 Trail swing (ngưỡng 1.50R)\n🔒 Lãi khóa ước tính (chưa phí) <code>+500.00 USDT</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_tp1_be": [
+      "runner:internal:sl:101.0",
+      "🛡 <b>DỜI SL LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n🛑 SL <code>90</code> → <code>101</code> · Δ <code>+11</code>\n📐 SL <code>-1.00R → +0.10R</code> · Nâng <code>+1.10R</code> (risk gốc)\n📌 BE sau TP1\n🔒 Lãi khóa ước tính (chưa phí) <code>+100.00 USDT</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_leg": [
+      "runner:leg-sl:36f469dc3f76fd7e6a79bec4e99e955d09430336670a26286adf2dd8cdfe0e78",
+      "🛡 <b>DỜI SL MỘT LEG LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\nLeg <code>leg&lt;1&gt;</code>\n🛑 SL <code>100.5</code> → <code>105</code> · Δ <code>+4.5</code>\n📐 SL <code>+0.05R → +0.50R</code> · Nâng <code>+0.45R</code> (risk gốc)\n📌 Trail swing (ngưỡng 1.50R)\n⚠️ Chưa xác nhận bảo vệ toàn vị thế\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "tp1": [
+      "runner:internal:tp1",
+      "💰 <b>CHỐT TP1 LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n💵 Chốt tại <code>110</code> · PnL phần chốt <code>+50.00 USDT</code>\n📦 Đã chốt <code>50 BTC</code>\n📦 Còn giữ <code>50 BTC</code>\n🛡 SL BE dự kiến <code>101</code> (chưa xác nhận)\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_profit": [
+      "runner:internal:close",
+      "✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n📌 Lý do: <code>Thoát kênh</code>\n💵 Net PnL <code>+50.00 USDT (+0.05R)</code>\n🎯 Entry → exit <code>100 → 110</code>\n📐 Giá đóng <code>+1.00R</code> (risk gốc)\n⏱ Thời gian giữ <code>3600 giây</code>\nPhí đóng: <code>+2.00 USDT</code>\nFunding: <code>+1.00 USDT</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_loss_original_sl": [
+      "runner:internal:close",
+      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n📌 Lý do: <code>Chạm SL gốc</code>\n💵 Net PnL <code>-50.00 USDT (-0.05R)</code>\n🎯 Entry → exit <code>100 → 90</code>\n📐 Giá đóng <code>-1.00R</code> (risk gốc)\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_be": [
+      "runner:internal:close",
+      "✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n📌 Lý do: <code>Chạm SL đã dời BE</code>\n💵 Net PnL <code>+5.00 USDT (+0.01R)</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_trail": [
+      "runner:internal:close",
+      "✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n📌 Lý do: <code>Chạm SL trail</code>\n💵 Net PnL <code>+25.00 USDT (+0.03R)</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_incomplete": [
+      "runner:internal:close",
+      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n📌 Lý do: <code>Thoát kênh</code>\n💵 Net PnL <code>-5.00 USDT (-0.01R)</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n⚠️ chưa đủ phí đóng/swap\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_missing_risk": [
+      "runner:internal:sl:100.5",
+      "🛡 <b>DỜI SL LONG</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n🛑 SL <code>90</code> → <code>100.5</code> · Δ <code>+10.5</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_missing_risk": [
+      "runner:internal:close",
+      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>BTC_USDT</code> · #123 · <b>[PAPER · MEXC]</b>\n📌 Lý do: <code>Broker đóng lệnh</code>\n💵 Net PnL <code>-5.00 USDT</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ]
+  },
+  "exness": {
+    "open_tp": [
+      "runner:internal:open",
+      "🟢 📈 <b>MỞ LỆNH LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n🧠 &lt;strategy&gt;&amp;\n🎯 Entry <code>100</code> · 🛑 SL <code>90</code> · 🏁 TP <code>120</code>\n📦 Khối lượng <code>1.00 lot</code> · ⚠️ Rủi ro <code>1000.00 USD</code>\n📐 R:R TP <code>1:2.00</code>\nKiểu vào: <code>staged</code>\nLý do khớp: <code>&lt;fill&gt;&amp;</code>\nPhí mở: <code>2.00 USD</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "open_pending_no_tp": [
+      "runner:internal:open",
+      "🟢 📈 <b>MỞ LỆNH LONG</b> · <code>XAUUSD</code> · #chờ xác nhận · <b>[DEMO · EXNESS]</b>\n🧠 &lt;strategy&gt;&amp;\n🎯 Entry <code>100</code> · 🛑 SL <code>90</code> · 🏁 TP <code>Theo chiến thuật</code>\n📦 Khối lượng <code>1.00 lot</code> · ⚠️ Rủi ro <code>1000.00 USD</code>\nKiểu vào: <code>staged</code>\nLý do khớp: <code>&lt;fill&gt;&amp;</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "open_missing_id": [
+      "runner:internal:open",
+      "🟢 📈 <b>MỞ LỆNH LONG</b> · <code>XAUUSD</code> · #chờ xác nhận · <b>[DEMO · EXNESS]</b>\n🧠 &lt;strategy&gt;&amp;\n🎯 Entry <code>100</code> · 🛑 SL <code>90</code> · 🏁 TP <code>120</code>\n📦 Khối lượng <code>1.00 lot</code> · ⚠️ Rủi ro <code>1000.00 USD</code>\n📐 R:R TP <code>1:2.00</code>\nKiểu vào: <code>staged</code>\nLý do khớp: <code>&lt;fill&gt;&amp;</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_be": [
+      "runner:internal:sl:100.5",
+      "🛡 <b>DỜI SL LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n🛑 SL <code>90</code> → <code>100.5</code> · Δ <code>+10.5</code>\n📐 SL <code>-1.00R → +0.05R</code> · Nâng <code>+1.05R</code> (risk gốc)\n📌 BE (ngưỡng 1.00R)\n🔒 Lãi khóa ước tính (chưa phí) <code>+50.00 USD</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_trail": [
+      "runner:internal:sl:105.0",
+      "🛡 <b>DỜI SL LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n🛑 SL <code>100.5</code> → <code>105</code> · Δ <code>+4.5</code>\n📐 SL <code>+0.05R → +0.50R</code> · Nâng <code>+0.45R</code> (risk gốc)\n📌 Trail swing (ngưỡng 1.50R)\n🔒 Lãi khóa ước tính (chưa phí) <code>+500.00 USD</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_tp1_be": [
+      "runner:internal:sl:101.0",
+      "🛡 <b>DỜI SL LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n🛑 SL <code>90</code> → <code>101</code> · Δ <code>+11</code>\n📐 SL <code>-1.00R → +0.10R</code> · Nâng <code>+1.10R</code> (risk gốc)\n📌 BE sau TP1\n🔒 Lãi khóa ước tính (chưa phí) <code>+100.00 USD</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_leg": [
+      "runner:leg-sl:36f469dc3f76fd7e6a79bec4e99e955d09430336670a26286adf2dd8cdfe0e78",
+      "🛡 <b>DỜI SL MỘT LEG LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\nLeg <code>leg&lt;1&gt;</code>\n🛑 SL <code>100.5</code> → <code>105</code> · Δ <code>+4.5</code>\n📐 SL <code>+0.05R → +0.50R</code> · Nâng <code>+0.45R</code> (risk gốc)\n📌 Trail swing (ngưỡng 1.50R)\n⚠️ Chưa xác nhận bảo vệ toàn vị thế\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "tp1": [
+      "runner:internal:tp1",
+      "💰 <b>CHỐT TP1 LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n💵 Chốt tại <code>110</code> · PnL phần chốt <code>+50.00 USD</code>\n📦 Đã chốt <code>0.50 lot</code>\n📦 Còn giữ <code>0.50 lot</code>\n🛡 SL BE dự kiến <code>101</code> (chưa xác nhận)\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_profit": [
+      "runner:internal:close",
+      "✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Thoát kênh</code>\n💵 Net PnL <code>+50.00 USD (+0.05R)</code>\n🎯 Entry → exit <code>100 → 110</code>\n📐 Giá đóng <code>+1.00R</code> (risk gốc)\n⏱ Thời gian giữ <code>3600 giây</code>\nPhí đóng: <code>-2.00 USD</code>\nSwap: <code>-0.50 USD</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_loss_original_sl": [
+      "runner:internal:close",
+      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Chạm SL gốc</code>\n💵 Net PnL <code>-50.00 USD (-0.05R)</code>\n🎯 Entry → exit <code>100 → 90</code>\n📐 Giá đóng <code>-1.00R</code> (risk gốc)\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_be": [
+      "runner:internal:close",
+      "✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Chạm SL đã dời BE</code>\n💵 Net PnL <code>+5.00 USD (+0.01R)</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_trail": [
+      "runner:internal:close",
+      "✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Chạm SL trail</code>\n💵 Net PnL <code>+25.00 USD (+0.03R)</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_incomplete": [
+      "runner:internal:close",
+      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Thoát kênh</code>\n💵 Net PnL <code>-5.00 USD (-0.01R)</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n⚠️ chưa đủ phí đóng/swap\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "sl_missing_risk": [
+      "runner:internal:sl:100.5",
+      "🛡 <b>DỜI SL LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n🛑 SL <code>90</code> → <code>100.5</code> · Δ <code>+10.5</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ],
+    "close_missing_risk": [
+      "runner:internal:close",
+      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Broker đóng lệnh</code>\n💵 Net PnL <code>-5.00 USD</code>\n⏱ Thời gian giữ <code>3600 giây</code>\n🕒 01/01/1970 08:01:40 UTC+7"
+    ]
+  }
+}
