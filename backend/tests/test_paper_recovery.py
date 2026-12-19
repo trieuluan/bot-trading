@@ -138,7 +138,7 @@ def test_missing_history_waits_across_restart_then_reconciles(recovery):
         trade = session.get(PaperTrade, 1)
         assert trade.exit_time is None
         assert {k: v for k, v in trade.monitoring.items() if k != "maintenance_margin_rate"} == dict(
-            next_bar=cursor, status="history_pending", gap_logged=True
+            next_bar=cursor, status="history_pending", gap_logged=True, risk=abs(trade.entry - trade.stop)
         )
     with Session.begin() as session:
         save_candles(session, [Candle(cursor, 100, 101, 94, 100, 1)])

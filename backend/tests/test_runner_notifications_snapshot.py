@@ -39,7 +39,7 @@ def runner_messages(venue):
         capture("tp1", lambda: notifications.notify_runner_partial(None, pos, {"closed_size": 50, "remaining_size": 50, "exit_price": 110, "realized_net": 50}, 101.0, 3700))
         costs = {"close_fee": 2, "funding": 1} if venue == "mexc" else {"close_fee": -2, "swap": -0.5}
         capture("close_profit", lambda: notifications.notify_runner_close(None, {**pos, "exit_price": 110, **costs}, 50, "channel_exit", 3700))
-        capture("close_loss_original_sl", lambda: notifications.notify_runner_close(None, {**pos, "exit_price": 90}, -50, "stop_loss", 3700))
+        capture("close_loss_original_sl", lambda: notifications.notify_runner_close(None, {**pos, "exit_price": 90}, -1000, "stop_loss", 3700))
         capture("close_be", lambda: notifications.notify_runner_close(None, {**pos, "stop": 100.5}, 5, "broker_stop_match", 3700))
         capture("close_trail", lambda: notifications.notify_runner_close(None, {**trail, "stop": 105}, 25, "broker_stop_match", 3700))
         incomplete = {**pos, "execution_plan": {**pos["execution_plan"], "inferred_close_reason": "channel_exit", "net_pnl_incomplete": True}}

@@ -149,10 +149,6 @@ def exit_text(policy):
 def esc(value):
     return html.escape(str(value), quote=False)
 
-EXIT_ICONS = {"stop_loss": "🛑", "recovered_stop_loss": "🛑", "take_profit": "🎯", "recovered_take_profit": "🎯",
-              "manual": "✋", "liquidation": "💥", "time_stop": "⏱", "ladder_complete": "🪜",
-              "signal_invalidation": "⚠️", "funding_exit": "💸"}
-
 def _is_finite_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -173,142 +169,63 @@ def strategy_html(trade, audit, session=None):
         return f"{esc(label)} · [PAPER · MEXC]"
     return "Thủ công"
 
+def _paper_pos(trade):
+    monitoring = trade.monitoring if isinstance(getattr(trade, "monitoring", None), dict) else {}
+    risk = monitoring.get("risk")
+    risk = float(risk) if _is_finite_number(risk) and risk > 0 else None
+    sign = 1 if trade.side == "long" else -1
+    return {"venue": "mexc", "account": "", "broker_order_id": trade.id, "symbol": trade.symbol,
+            "side": trade.side, "entry": trade.entry, "stop": getattr(trade, "stop", None), "size": trade.quantity,
+            "execution_plan": {"risk_dist": risk, "initial_stop": trade.entry - sign * risk if risk else None,
+                               "trail_activated": monitoring.get("trail_activated", False)}}
+
 def notify_open(session, trade, audit, balance, reason=None):
     notional = trade.entry * trade.quantity
-    risk = abs(trade.entry - trade.stop) * trade.quantity
-    reward = abs(trade.target - trade.entry) * trade.quantity
+    pos = _paper_pos(trade)
+    risk_dist = _runner_risk_dist(pos)
+    risk = risk_dist * trade.quantity if risk_dist else None
+    reward = abs(trade.target - trade.entry) * trade.quantity if trade.target is not None else None
     icon, side = ("🟢 📈", "LONG") if trade.side == "long" else ("🔴 📉", "SHORT")
-    queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-0-open", "\n".join([
-        f"{icon} <b>MỞ LỆNH {side}</b> · {esc(trade.symbol)} · #{trade.id} ({'AUTO' if trade.origin == 'auto' else 'THỦ CÔNG'})",
+    lines = [
         f"🧠 {strategy_html(trade, audit, session)}",
-        "",
-        f"▫️ Entry <code>{price(trade.entry)}</code>",
-        f"🛑 SL <code>{price(trade.stop)}</code>  <i>(-{risk:,.2f} USDT)</i>",
-        f"🎯 TP <code>{price(trade.target)}</code>  <i>(+{reward:,.2f} USDT" + (f" · {reward / risk:.2f}R" if risk else "") + ")</i>",
-        "",
+        f"🎯 Entry <code>{price(trade.entry)}</code> · 🛑 SL <code>{price(trade.stop)}</code> · 🏁 TP <code>{price(trade.target) if trade.target is not None else 'Theo chiến thuật'}</code>",
+        f"📦 Khối lượng <code>{esc(_runner_qty_text('mexc', trade.symbol, trade.quantity))}</code> · ⚠️ Rủi ro <code>{f'{risk:.2f} USDT' if risk else '—'}</code>",
+        *([f"📐 R:R TP <code>1:{reward / risk:.2f}</code>"] if risk and reward is not None else []),
+        *([f"🎯 PnL gộp tại TP: <code>+{reward:.2f} USDT</code>"] if reward is not None else []),
         f"💰 Giá trị <b>{notional:,.2f}</b> USDT · KL {trade.quantity:g} ({trade.contracts:g} hợp đồng)",
         f"🔒 Ký quỹ {notional / (trade.leverage or 1):,.2f} USDT · x{trade.leverage} Cross · Phí mở {trade.entry_fee:.2f}",
         *([entry_line(audit)] if trade.origin == "auto" else []),
         f"🧭 Thoát: {esc(exit_text((audit or {}).get('exit_policy')))}",
         *([f"<blockquote expandable>Lý do: {esc(reason)}</blockquote>"] if reason else []),
-        f"👛 Ví chung {balance:,.2f} USDT · {when(trade.entry_time)}",
+        f"👛 Ví chung {balance:,.2f} USDT",
         "<i>SL/TP ước tính gộp, chưa trừ phí/funding.</i>",
-    ]))
-
-def notify_partial(session, trade, fill, quantity, net, left, candle_time):
-    audit = audit_of(session, trade)
-    queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-1-partial-{candle_time}", "\n".join([
-        f"🟡 <b>CHỐT MỘT PHẦN {trade.side.upper()}</b> · {esc(trade.symbol)} · #{trade.id}",
-        f"🧠 {strategy_html(trade, audit, session)}",
-        "",
-        f"💵 Chốt {quantity:g} tại <code>{price(fill)}</code> (entry <code>{price(trade.entry)}</code>)",
-        f"{'✅' if net > 0 else '❌' if net < 0 else '➖'} PnL sau phí <b>{net:+,.2f} USDT</b> <i>(chưa phân bổ funding)</i>",
-        f"📦 Còn giữ {left:g} · 🛑 SL <code>{price(trade.stop)}</code> · 🎯 TP <code>{price(trade.target)}</code>",
-        f"🕒 Nến {when(candle_time + 900)}",
-    ]))
-
-def notify_stop_update(session, trade, old_stop, new_stop, candle_time, old_target=None, ref_price=None):
-    """Một tin mỗi nến cho dời SL và/hoặc TP (trade.target đã là giá trị mới)."""
-    audit = audit_of(session, trade)
-    sign = 1 if trade.side == "long" else -1
-    stop_moved = new_stop != old_stop
-    target_moved = old_target is not None and trade.target != old_target
-    if not stop_moved and not target_moved:
-        return
-    risk = (trade.monitoring or {}).get("risk")
-    def level_r(level):
-        return f"{sign * (level - trade.entry) / risk:+.2f}R" if risk and risk > 0 else "chưa có R gốc"
-
-    def move_r(old, new, kind="sl"):
-        if not risk or risk <= 0:
-            return "chưa có R gốc"
-        change = sign * (new - old) / risk
-        verb = ("nâng" if change > 0 else "hạ") if kind == "sl" else ("nới thêm" if change > 0 else "thu hẹp")
-        return f"{level_r(old)} → {level_r(new)} ({verb} {change:+.2f}R)"
-
-    def distance(level, label):
-        if ref_price is None or ref_price <= 0:
-            return []
-        gap = abs(level - ref_price)
-        r_gap = f" · {gap / risk:.2f}R" if risk and risk > 0 else ""
-        side = "phía trên" if level > ref_price else "phía dưới" if level < ref_price else "đúng tại"
-        return [f"📏 Khoảng cách tới {label}: <b>{price(gap)}</b> "
-                f"({gap / ref_price * 100:.2f}%{r_gap}), {side} close nến"]
-    est_pnl = sign * (new_stop - trade.entry) * trade.quantity
-    title = "SL/TP" if stop_moved and target_moved else "SL" if stop_moved else "TP"
-    icon = "🎯" if not stop_moved else "🛡" if est_pnl >= 0 else "📍"
-    lines = [
-        f"{icon} <b>DỜI {title} {trade.side.upper()}</b> · {esc(trade.symbol)} · #{trade.id}",
-        f"🧠 {strategy_html(trade, audit, session)}",
-        "",
     ]
-    if stop_moved:
-        lines.append(
-            f"🛑 SL: <code>{price(old_stop)}</code> → <code>{price(new_stop)}</code> "
-            f"<i>(Δ giá {signed_price(new_stop - old_stop)})</i>"
-        )
-        lines.append(f"R tại SL: {move_r(old_stop, new_stop)}")
-        if est_pnl > 0:
-            sl_badge = f"✅ Khóa lãi gộp: <b>{est_pnl:+,.2f} USDT</b> ({level_r(new_stop)})"
-        elif est_pnl == 0:
-            sl_badge = "⚖️ Hòa vốn giá: <b>0.00 USDT</b> (chưa trừ chi phí)"
-        else:
-            sl_badge = f"🔻 PnL gộp tại SL: <b>{est_pnl:+,.2f} USDT</b> ({level_r(new_stop)})"
-        lines.append(sl_badge)
-        lines.extend(distance(new_stop, "SL"))
-    if target_moved:
-        delta_tp = sign * (trade.target - old_target)
-        est_tp = sign * (trade.target - trade.entry) * trade.quantity
-        tp_verb = "Tăng mục tiêu" if delta_tp > 0 else "Giảm mục tiêu"
-        lines.append(
-            f"🎯 TP: <code>{price(old_target)}</code> → <code>{price(trade.target)}</code> "
-            f"<i>(Δ giá {signed_price(trade.target - old_target)})</i>"
-        )
-        lines.append(f"{tp_verb}: {move_r(old_target, trade.target, kind='tp')}")
-        lines.append(f"🎯 PnL gộp tại TP: <b>{est_tp:+,.2f} USDT</b> ({level_r(trade.target)})")
-        lines.extend(distance(trade.target, "TP"))
-    lines.append("")
-    lines.append(f"▫️ Entry <code>{price(trade.entry)}</code>"
-                 + ("" if target_moved else f" · TP <code>{price(trade.target)}</code>")
-                 + ("" if stop_moved else f" · SL <code>{price(new_stop)}</code>"))
-    if ref_price is not None:
-        lines.append(f"▫️ Close nến tham chiếu <code>{price(ref_price)}</code> (không phải giá live)")
-    lines.append("<i>PnL gộp trên phần đang giữ, chưa trừ phí, funding và trượt giá. R theo rủi ro giá ban đầu.</i>")
-    lines += [f"📦 Khối lượng giữ: {trade.quantity:g}", f"🕒 Nến {when(candle_time + 900)}"]
-    queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-1-stop-{candle_time}", "\n".join(lines))
+    queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-0-open", _runner_message(pos, f"{icon} <b>MỞ LỆNH {side}</b>", lines, trade.entry_time))
 
 def notify_close(session, trade):
     audit = audit_of(session, trade)
     net = trade.net_pnl or 0
     realized = (trade.monitoring or {}).get("realized_net", 0)
-    risk = (trade.monitoring or {}).get("risk")
-    original = (trade.monitoring or {}).get("original_quantity") or trade.quantity
-    r_text = f" · {net / (risk * original):+.2f}R" if risk else ""
+    pos = _paper_pos(trade)
+    risk = _runner_risk_dist(pos)
+    original = (trade.monitoring or {}).get("original_quantity")
+    if not original and not realized:
+        original = trade.quantity
+    r_text = f" ({net / (risk * original):+.2f}R)" if risk and _is_finite_number(original) and original > 0 else ""
     icon, word = ("✅", "LÃI") if net > 0 else ("❌", "LỖ") if net < 0 else ("➖", "HÒA")
-    reason = EXIT_LABELS.get(trade.exit_reason, trade.exit_reason)
-    queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-2-close", "\n".join([
-        f"{icon} <b>ĐÓNG LỆNH {trade.side.upper()} · {word}</b> · {esc(trade.symbol)} · #{trade.id}",
-        f"{EXIT_ICONS.get(trade.exit_reason, '🔔')} {esc(reason)}",
+    reason = _close_label(pos, trade.exit_reason)
+    lines = [
+        f"📌 Lý do: <code>{esc(reason)}</code>",
+        f"💵 Net PnL <code>{net:+.2f} USDT{r_text}</code>",
+        f"🎯 Entry → exit <code>{price(trade.entry)} → {price(trade.exit)}</code>",
+        *([f"📐 Giá đóng <code>{(1 if trade.side == 'long' else -1) * (trade.exit - trade.entry) / risk:+.2f}R</code> (risk gốc)"] if risk else []),
+        f"⏱ Thời gian giữ <code>{_holding_time(max(0, trade.exit_time - trade.entry_time))}</code>",
+        f"Phí đóng: <code>{trade.exit_fee:+.2f} USDT</code>",
+        f"Funding: <code>{trade.funding_cost:+.2f} USDT</code>",
+        *([f"Đã chốt từng phần <code>{realized:+.2f} USDT</code>"] if realized else []),
         f"🧠 {strategy_html(trade, audit, session)}",
-        "",
-        f"💰 PnL ròng <b>{net:+,.2f} USDT</b>{r_text}",
-        f"▫️ <code>{price(trade.entry)}</code> → <code>{price(trade.exit)}</code> · Giữ {max(0, (trade.exit_time - trade.entry_time) // 60)} phút",
-        f"🧾 Phí đóng {trade.exit_fee:.2f} · Funding {trade.funding_cost:.2f}"
-        + (f" · Đã chốt từng phần {realized:+,.2f}" if realized else ""),
-        f"🕒 {when(trade.exit_time)}",
-    ]))
-
-def notify_blocked(session, symbol, candle_time, setup, kind, detail, strategy=None):
-    """Tín hiệu hợp lệ nhưng không vào được lệnh (hết ký quỹ / chạm trần rủi ro). Một tin mỗi cặp mỗi nến."""
-    title = {"margin": "THIẾU KÝ QUỸ", "risk_cap": "CHẠM TRẦN RỦI RO", "daily_loss": "CHẠM TRẦN LỖ NGÀY"}[kind]
-    queue(session, f"{candle_time:010d}-{symbol}-blocked-{kind}", "\n".join([
-        f"⛔ <b>BỎ LỠ TÍN HIỆU {setup.side.upper()} · {title}</b> · {esc(symbol)}",
-        *([f"🧠 {esc(strategy)}"] if strategy else []),
-        "",
-        f"▫️ Entry <code>{price(setup.entry)}</code> · 🛑 SL <code>{price(setup.stop)}</code> · 🎯 TP <code>{price(setup.target)}</code>",
-        f"⚠️ {esc(detail)}",
-        f"🕒 Nến {when(candle_time + 900)}",
-    ]))
+    ]
+    queue(session, f"{trade.entry_time:010d}-{trade.symbol}-{trade.id}-2-close", _runner_message(pos, f"{icon} <b>ĐÓNG LỆNH {esc(trade.side.upper())} · {word}</b>", lines, trade.exit_time))
 
 
 def _runner_env_tag(venue: str, account: str) -> str:
@@ -494,18 +411,17 @@ def notify_runner_unknown_position(session, account, position):
     ]))
 
 
-def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
+def _holding_time(seconds):
+    minutes = int(seconds) // 60
+    days, hours = divmod(minutes // 60, 24)
+    mins = minutes % 60
+    if days:
+        return f"{days} ngày {hours}h" + (f"{mins:02d}" if mins else "")
+    return f"{hours}h{mins:02d}"
+
+
+def _close_label(pos, reason):
     side = str(pos["side"]).upper()
-    ccy = "USDT" if pos["venue"] == "mexc" else "USD"
-    risk = pos.get("risk") if _is_finite_number(pos.get("risk")) else 0.0
-    if _is_finite_number(net_pnl):
-        pnl_val = float(net_pnl)
-        icon, tag = ("✅", "LÃI") if pnl_val > 0 else ("❌", "LỖ") if pnl_val < 0 else ("➖", "HÒA")
-        r_str = f" ({pnl_val / risk:+.2f}R)" if risk > 0 else ""
-        pnl_txt = f"{pnl_val:+.2f} {ccy}{r_str}"
-    else:
-        icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
-    key = f"runner:{pos['id']}:close"
     plan = pos.get("execution_plan") or {}
     if reason in ("broker_exit", "unknown") and plan.get("inferred_close_reason") not in (None, "unknown"):
         reason = plan["inferred_close_reason"]
@@ -520,6 +436,25 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
             label = "Chạm SL đã dời BE"
         elif plan.get("trail_activated"):
             label = "Chạm SL trail"
+    return label
+
+
+def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
+    side = str(pos["side"]).upper()
+    ccy = "USDT" if pos["venue"] == "mexc" else "USD"
+    risk = pos.get("risk") if _is_finite_number(pos.get("risk")) else 0.0
+    if _is_finite_number(net_pnl):
+        pnl_val = float(net_pnl)
+        icon, tag = ("✅", "LÃI") if pnl_val > 0 else ("❌", "LỖ") if pnl_val < 0 else ("➖", "HÒA")
+        r_str = f" ({pnl_val / risk:+.2f}R)" if risk > 0 else ""
+        pnl_txt = f"{pnl_val:+.2f} {ccy}{r_str}"
+    else:
+        icon, tag, pnl_txt = "⚪", "ĐÓNG", "—"
+    key = f"runner:{pos['id']}:close"
+    plan = pos.get("execution_plan") or {}
+    label = _close_label(pos, reason)
+    entry = pos.get("entry")
+    risk_dist = _runner_risk_dist(pos)
     lines = [f"📌 Lý do: <code>{esc(label)}</code>", f"💵 Net PnL <code>{pnl_txt}</code>"]
     exit_px = pos.get("exit_price")
     if _is_finite_number(entry) and _is_finite_number(exit_px):
@@ -529,7 +464,7 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
     opened = pos.get("opened_at")
     closed = pos.get("closed_at") or now
     if _is_finite_number(opened) and _is_finite_number(closed) and closed >= opened:
-        lines.append(f"⏱ Thời gian giữ <code>{int(closed - opened)} giây</code>")
+        lines.append(f"⏱ Thời gian giữ <code>{_holding_time(closed - opened)}</code>")
     for field, label in (("close_fee", "Phí đóng"), ("funding", "Funding"), ("swap", "Swap")):
         value = pos.get(field)
         if _is_finite_number(value):
