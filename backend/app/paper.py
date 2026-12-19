@@ -750,7 +750,7 @@ def create_position(
             "next_bar": (int(time.time()) // 900 + 1) * 900,
             "status": "watching",
             "maintenance_margin_rate": float(info.get("maintenanceMarginRate") or 0),
-            **({"risk": abs(price - stop)} if signal_frame or exit_policy != "fixed" else {}),
+            "risk": abs(price - stop),
             **({"signal_frame": signal_frame, "entry_mode": "htf_close"} if signal_frame else {}),
             **({} if exit_policy == "fixed" else {"exit_policy": exit_policy,
                                                   "exit_params": exit_params, "exit_rule": exit_rule}),

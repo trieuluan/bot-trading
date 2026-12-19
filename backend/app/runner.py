@@ -644,6 +644,8 @@ def _adopt(ev, pos, found, now):
             values["risk"] = float(pos["risk"]) * (new_dist / old_dist)
     if plan is not None:
         plan["stage"] = "open"
+        plan["initial_stop"] = stop_px
+        plan["risk_dist"] = abs(entry_px - stop_px)
         if found.get("fill_price") is not None:
             plan["fill_entry"] = entry_px
         if stop_px != float(pos["stop"]):

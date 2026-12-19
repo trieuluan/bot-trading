@@ -263,8 +263,10 @@ def orders():
             entry_fee = _num(trade.entry_fee) or 0.0
             funding_cost = _num(trade.funding_cost) or 0.0
             risk_amt = _num(rp.risk) if rp and rp.risk else None
-            if risk_amt is None and trade.entry and trade.stop and qty > 0:
-                risk_amt = abs(float(trade.entry) - float(trade.stop)) * qty + abs(entry_fee)
+            risk_dist = _num((trade.monitoring or {}).get("risk"))
+            has_initial_risk = risk_amt is not None or (risk_dist is not None and risk_dist > 0)
+            if risk_amt is None and qty > 0 and risk_dist is not None and risk_dist > 0:
+                risk_amt = risk_dist * qty + abs(entry_fee)
             fut_mark_tuple = live_marks.get(("futures", trade.symbol)) if is_open else None
             mark_px = None
             if fut_mark_tuple is not None:
@@ -297,6 +299,7 @@ def orders():
                     "fee": trade.entry_fee + trade.exit_fee if trade.exit_time is not None else trade.entry_fee,
                     "funding": trade.funding_cost,
                     "net_pnl": trade.net_pnl,
+                    "r_multiple": trade.net_pnl / risk_amt if has_initial_risk and trade.net_pnl is not None and risk_amt and risk_amt > 0 else None,
                     "opened_at": trade.entry_time,
                     "closed_at": trade.exit_time,
                     "reason": trade.exit_reason,
@@ -470,16 +473,9 @@ def orders():
                     fx_comm = float(meta_costs.get("commission") or 0.0)
                     fx_swap = float(meta_costs.get("swap") or 0.0)
 
-                    # Actual SL dollar risk for the real filled lot size (+ entry commission).
-                    if (
-                        usd_per_price_unit is not None
-                        and pos_entry is not None
-                        and pos_stop is not None
-                        and abs(pos_entry - pos_stop) > 0
-                    ):
-                        fx_risk_amt = abs(pos_entry - pos_stop) * usd_per_price_unit + abs(fx_comm)
-                    else:
-                        fx_risk_amt = _num(rp_fx.risk) if rp_fx and rp_fx.risk else None
+                    fx_risk_amt = _num(rp_fx.risk) if rp_fx else None
+                    initial_stop = _num((rp_fx.execution_plan or {}).get("initial_stop")) if rp_fx else None
+                    initial_dist = abs(pos_entry - initial_stop) if pos_entry is not None and initial_stop is not None else None
 
                     fx_mark_tuple = live_marks.get(("forex", symbol)) if position.get("status") == "open" else None
                     fx_mark = None
@@ -499,10 +495,8 @@ def orders():
                             fx_floating_pnl = round(sign * (fx_mark - pos_entry) * usd_per_price_unit + fx_comm + fx_swap, 2)
                             if fx_risk_amt and fx_risk_amt > 0:
                                 fx_floating_r = round(fx_floating_pnl / fx_risk_amt, 3)
-                        elif pos_stop is not None and abs(pos_entry - pos_stop) > 0:
-                            fx_floating_r = round(sign * (fx_mark - pos_entry) / abs(pos_entry - pos_stop), 3)
-                            if fx_risk_amt and fx_risk_amt > 0:
-                                fx_floating_pnl = round(fx_floating_r * fx_risk_amt, 2)
+                        elif initial_dist and initial_dist > 0:
+                            fx_floating_r = round(sign * (fx_mark - pos_entry) / initial_dist, 3)
 
                     row = normalized(
                         "forex_broker",
@@ -522,6 +516,7 @@ def orders():
                             "size": position.get("volume"),
                             # Keep live read-only with net_pnl=None; demo uses deal-verified net PnL.
                             "net_pnl": position.get("pnl") if environment == "demo" and position.get("status") == "closed" else None,
+                            "r_multiple": position.get("pnl") / fx_risk_amt if environment == "demo" and position.get("status") == "closed" and position.get("pnl") is not None and fx_risk_amt and fx_risk_amt > 0 else None,
                             "opened_at": position.get("open_time"),
                             "closed_at": position.get("close_time"),
                             "reason": position.get("close_reason"),
@@ -562,18 +557,20 @@ def orders():
             )
             fx_r_float_r = None
             fx_r_float_pnl = None
+            fx_initial_stop = _num((rp.execution_plan or {}).get("initial_stop"))
             if (
                 rp.status == "open"
                 and fx_r_mark is not None
                 and rp.entry is not None
-                and rp.stop is not None
                 and rp.side in ("long", "short")
-                and abs(float(rp.entry) - float(rp.stop)) > 0
             ):
                 sign = 1.0 if rp.side == "long" else -1.0
-                fx_r_float_r = round(sign * (fx_r_mark - float(rp.entry)) / abs(float(rp.entry) - float(rp.stop)), 3)
-                if fx_r_risk and fx_r_risk > 0:
-                    fx_r_float_pnl = round(fx_r_float_r * fx_r_risk, 2)
+                if fx_r_usd_unit is not None:
+                    fx_r_float_pnl = round(sign * (fx_r_mark - float(rp.entry)) * fx_r_usd_unit, 2)
+                    if fx_r_risk and fx_r_risk > 0:
+                        fx_r_float_r = round(fx_r_float_pnl / fx_r_risk, 3)
+                elif fx_initial_stop is not None and abs(float(rp.entry) - fx_initial_stop) > 0:
+                    fx_r_float_r = round(sign * (fx_r_mark - float(rp.entry)) / abs(float(rp.entry) - fx_initial_stop), 3)
 
             row = normalized(
                 "forex_demo_runner",

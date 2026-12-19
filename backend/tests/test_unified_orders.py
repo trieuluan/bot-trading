@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+import pytest
 
 from backend.app.db import (
     EvaluationTrace,
@@ -308,3 +309,61 @@ def test_exness_pending_broker_order_id_merges_without_duplicate_manual_row(monk
     assert len(items) == 1
     assert items[0]["ticket"] == "26722532"
     assert items[0]["strategy"] == "donchian_ts_momentum"
+
+
+@pytest.mark.parametrize("side,stop,mark", [("long", 90, 110), ("long", 100, 110), ("short", 110, 90), ("short", 100, 90)])
+def test_unified_orders_initial_risk_after_stop_move(monkeypatch, side, stop, mark):
+    from backend.app import unified_orders
+    from backend.app.db import ExnessExecutionState, RunnerPosition
+
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
+    monkeypatch.setattr(unified_orders, "_latest_open_marks", lambda *args: {("forex", "EURUSD"): (mark, mark, 100)})
+    position = {"position_id": "123", "side": side, "open_price": 100, "stop": stop,
+                "volume": 0.001, "status": "open", "open_time": 100}
+    monkeypatch.setattr(unified_orders, "execution_account_rows", lambda *args: (None, None, None, [position]))
+    with Session.begin() as session:
+        session.add(ExnessExecutionState(account="demo", enabled=True, started_at=1, snapshot={"broker": {"positions": [{"instrument": "EURUSD", "position_id": "123"}]}}))
+        session.add(RunnerPosition(id="runner", venue="exness", account="demo", symbol="EURUSD", strategy="test",
+                                   side=side, status="open", size=100, entry=100, stop=stop, risk=1000,
+                                   notional=10000, order_id="order", broker_order_id="123", opened_at=100,
+                                   execution_plan={"initial_stop": 90 if side == "long" else 110}))
+    row = next(row for row in unified_orders.orders() if row["ticket"] == "123")
+    assert row["risk_amount"] == 1000
+    assert row["floating_pnl"] == 1000
+    assert row["floating_r"] == 1
+    assert row["stop"] == stop
+
+
+def test_unified_orders_paper_initial_risk_after_stop_move(monkeypatch):
+    from backend.app import unified_orders
+
+    monkeypatch.setattr(unified_orders, "_latest_open_marks", lambda *args: {("futures", "BTC_USDT"): (110, 110, 100)})
+    with Session.begin() as session:
+        session.add(PaperTrade(id=1, symbol="BTC_USDT", side="long", entry_time=100, entry=100,
+                               quantity=2, contracts=2, stop=100, target=120, entry_fee=0,
+                               exit_fee=0, funding_cost=0, monitoring={"risk": 10}))
+    row = next(row for row in unified_orders.orders() if row["ticket"] == "1")
+    assert row["risk_amount"] == 20
+    assert row["floating_r"] == 1
+
+
+@pytest.mark.parametrize("status,conversion", [("open", False), ("closed", True)])
+def test_unified_orders_initial_risk_fallback_and_closed(monkeypatch, status, conversion):
+    from backend.app import unified_orders
+    from backend.app.db import ExnessExecutionState, RunnerPosition
+
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
+    monkeypatch.setattr(unified_orders, "_latest_open_marks", lambda *args: {("forex", "EURUSD"): (90, 90, 100)})
+    monkeypatch.setattr(unified_orders, "_fx_quote_to_usd", lambda *args: 1 if conversion else None)
+    position = {"position_id": "123", "side": "short", "open_price": 100, "stop": 100,
+                "volume": 0.001, "status": status, "open_time": 100, "pnl": 1000}
+    monkeypatch.setattr(unified_orders, "execution_account_rows", lambda *args: (None, None, None, [position]))
+    with Session.begin() as session:
+        session.add(ExnessExecutionState(account="demo", enabled=True, started_at=1, snapshot={"broker": {"positions": [{"instrument": "EURUSD", "position_id": "123"}]}}))
+        session.add(RunnerPosition(id="runner", venue="exness", account="demo", symbol="EURUSD", strategy="test",
+                                   side="short", status=status, size=100, entry=100, stop=100, risk=1000,
+                                   notional=10000, order_id="order", broker_order_id="123", opened_at=100,
+                                   execution_plan={"initial_stop": 110}))
+    row = next(row for row in unified_orders.orders() if row["ticket"] == "123")
+    assert row["risk_amount"] == 1000
+    assert row["floating_r" if status == "open" else "r_multiple"] == 1
