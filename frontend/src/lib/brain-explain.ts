@@ -42,6 +42,79 @@ export interface FormattedChecklistView {
   tooltip: TooltipSpec;
 }
 
+export interface ShadowTraceSummary {
+  orderId: string;
+  traceId: string;
+  side: 'long' | 'short' | null;
+  entry: number | null;
+  stop: number | null;
+  target: number | null;
+  rValue: number | null;
+  isFloating: boolean;
+  isClosed: boolean;
+  openedAt: number | null;
+}
+
+export interface TraceOrderCellView {
+  kind: 'real' | 'shadow' | 'none';
+  label: string;
+  rValue?: number | null;
+}
+
+export interface StrategyVerdictView {
+  badgeText: string;
+  badgeTone: 'bull' | 'warn' | 'err' | 'info' | 'idle' | 'shadow';
+  title: string;
+  detail: string;
+}
+
+export function isShadowOrderRow(order: {
+  environment?: string | null;
+  is_shadow_tracking?: boolean | null;
+}): boolean {
+  return (order.environment ?? '').toLowerCase() === 'shadow' || Boolean(order.is_shadow_tracking);
+}
+
+export function resolveActiveOverlayOrder<
+  T extends {
+    environment?: string | null;
+    is_shadow_tracking?: boolean | null;
+    strategy?: string | null;
+  },
+>(params: {
+  inspectedOrder: T | null;
+  hasInspectedFocus: boolean;
+  pairActiveOrders: T[];
+  selectedStrategyId: StrategyId;
+}): T | null {
+  const { inspectedOrder, hasInspectedFocus, pairActiveOrders, selectedStrategyId } = params;
+  if (inspectedOrder) return inspectedOrder;
+  if (hasInspectedFocus) return null;
+  return (
+    pairActiveOrders.find(
+      (o) => !isShadowOrderRow(o) && (o.strategy ?? '').split(' ')[0] === selectedStrategyId,
+    ) ?? null
+  );
+}
+
+export function sanitizeEvaluationForShadowPipeline(
+  evaluation: StrategyEvaluation,
+  isShadowInspection: boolean,
+): StrategyEvaluation {
+  if (!isShadowInspection || !evaluation.execution) return evaluation;
+  const status = evaluation.execution.position_status;
+  if (status !== 'open' && status !== 'staging') return evaluation;
+  return {
+    ...evaluation,
+    execution: {
+      ...evaluation.execution,
+      position_status: 'shadow_tracking',
+      order_ticket: null,
+      position_id: null,
+    },
+  };
+}
+
 export function stepToneClasses(tone: StepTone): string {
   switch (tone) {
     case 'ok':
@@ -61,6 +134,21 @@ export function formatEvalStateVi(state: EvalState): string {
   switch (state) {
     case 'ready':
       return 'Sẵn sàng vào lệnh';
+    case 'blocked':
+      return 'Bị chặn';
+    case 'no_signal':
+      return 'Chưa có tín hiệu';
+    case 'unavailable':
+      return 'Chưa đủ dữ liệu';
+    default:
+      return 'Không hợp lệ';
+  }
+}
+
+export function formatEvalStateCompactVi(state: EvalState, side?: 'long' | 'short' | null): string {
+  switch (state) {
+    case 'ready':
+      return side ? `Sẵn sàng · ${side.toUpperCase()}` : 'Sẵn sàng';
     case 'blocked':
       return 'Bị chặn';
     case 'no_signal':
@@ -107,7 +195,8 @@ export function formatBlockedReasonVi(reason: string | null | undefined): string
     return `Sát cản H4/D1: còn ${r2r[1]}R (cần >= ${r2r[2]}R)`;
   }
   if (reason === 'C6 not passed') return 'Chưa xác minh quyền SL sàn Demo (C6)';
-  if (reason === 'pair occupied' || reason === 'pair already occupied') return 'Cặp này đang có lệnh mở';
+  if (reason === 'pair occupied' || reason === 'pair already occupied')
+    return 'Cặp này đang có lệnh mở';
   if (reason === 'plugin already holds this pair') return 'Chiến thuật đang giữ lệnh trên cặp này';
   if (reason === 'order risk limit') return 'Vượt trần rủi ro 1 lệnh';
   if (reason === 'portfolio risk limit') return 'Chạm trần tổng rủi ro ví (4%)';
@@ -121,7 +210,8 @@ export function formatBlockedReasonVi(reason: string | null | undefined): string
   if (reason.startsWith('epoch pending')) return 'Chờ nến H4 kế để áp trần rủi ro mới';
   if (reason.startsWith('missing_candle')) return 'Thiếu chuỗi nến liên tục (khóa an toàn)';
   if (reason.startsWith('health:')) return 'Tạm dừng vào mới do trễ giá hoặc nến';
-  if (reason.startsWith('brain_gate:')) return `Cổng vật lý chặn (${reason.slice('brain_gate:'.length)})`;
+  if (reason.startsWith('brain_gate:'))
+    return `Cổng vật lý chặn (${reason.slice('brain_gate:'.length)})`;
   return reason;
 }
 
@@ -152,28 +242,32 @@ export function strategyTooltip(id: StrategyId, timeframe: string): TooltipSpec 
     case 'donchian_ts_momentum':
       return {
         title: `Donchian TS Momentum (${timeframe})`,
-        description: 'Chiến thuật bám xu hướng theo phá vỡ đỉnh/đáy 20 nến H4. Thoát lệnh động khi đóng nến ngược kênh 10 nến (không đặt TP cố định).',
+        description:
+          'Chiến thuật bám xu hướng theo phá vỡ đỉnh/đáy 20 nến H4. Thoát lệnh động khi đóng nến ngược kênh 10 nến (không đặt TP cố định).',
         benchmark: 'Cần >= 55 nến H4 · Miễn kiểm tra cản (Room-to-Run)',
         rawCode: 'donchian_ts_momentum',
       };
     case 'ema_pullback':
       return {
         title: `EMA 50/200 Pullback (${timeframe})`,
-        description: 'Bắt nhịp hồi về EMA 50 theo xu hướng lớn EMA 50/200 trên H4. Kiểm tra thoáng cản >= 1.2R, vào lệnh qua M15, chốt từng phần nếu plan có TP1; TP2 theo cản hoặc mục tiêu dự phòng.',
+        description:
+          'Bắt nhịp hồi về EMA 50 theo xu hướng lớn EMA 50/200 trên H4. Kiểm tra thoáng cản >= 1.2R, vào lệnh qua M15, chốt từng phần nếu plan có TP1; TP2 theo cản hoặc mục tiêu dự phòng.',
         benchmark: 'Cần >= 201 nến H4 · Dư địa cản >= 1.20R',
         rawCode: 'ema_pullback',
       };
     case 'bb_squeeze_breakout':
       return {
         title: `Bollinger Squeeze Breakout (${timeframe})`,
-        description: 'Đo trạng thái dải Bollinger nén hẹp nhất trong 100 nến H4 rồi đánh bung ra ngoài biên. Kiểm tra cản >= 1.2R và rình M15 tối đa 4 nến.',
+        description:
+          'Đo trạng thái dải Bollinger nén hẹp nhất trong 100 nến H4 rồi đánh bung ra ngoài biên. Kiểm tra cản >= 1.2R và rình M15 tối đa 4 nến.',
         benchmark: 'Cần >= 121 nến H4 · Dư địa cản >= 1.20R',
         rawCode: 'bb_squeeze_breakout',
       };
     case 'rsi2_mean_reversion':
       return {
         title: `RSI-2 Mean Reversion (${timeframe})`,
-        description: 'Bắt nhịp quá bán/quá mua ngắn hạn (RSI(2) < 10 hoặc > 90) thuận theo xu hướng dài hạn SMA 200 trên khung Ngày (D1). Thoát khi cắt lại SMA 5 hoặc tối đa 5 ngày.',
+        description:
+          'Bắt nhịp quá bán/quá mua ngắn hạn (RSI(2) < 10 hoặc > 90) thuận theo xu hướng dài hạn SMA 200 trên khung Ngày (D1). Thoát khi cắt lại SMA 5 hoặc tối đa 5 ngày.',
         benchmark: 'Cần >= 201 nến D1 · Canh điểm vào trên H1 (4 nến)',
         rawCode: 'rsi2_mean_reversion',
       };
@@ -188,16 +282,169 @@ export function formatShortOrderId(raw: string | number | null | undefined): str
   return clean.length > 12 ? `#${clean.slice(0, 8)}…` : `#${clean}`;
 }
 
-export function resolveBrainPositionBadge(evaluation: StrategyEvaluation, isClosed = false) {
+export function resolveBrainPositionBadge(
+  evaluation: StrategyEvaluation,
+  isClosed = false,
+  isShadowInspection = false,
+) {
+  if (isClosed || isShadowInspection) return null;
   const execution = evaluation.execution;
-  const status = isClosed ? null : execution?.position_status;
+  const status = execution?.position_status;
   if (status !== 'open' && status !== 'staging') return null;
   const rawId = execution?.order_ticket || execution?.position_id;
   const ticket = rawId ? formatShortOrderId(rawId) : '';
   return {
     label: `${status === 'open' ? 'Đang giữ lệnh' : 'Đang canh vào'}${ticket ? ` ${ticket}` : ''}`,
-    subtitle: status === 'open' ? `Đánh giá vào lệnh mới: ${formatEvalStateVi(evaluation.state).toLowerCase()}` : 'Chờ khớp điểm vào trên M15/H1',
+    subtitle:
+      status === 'open'
+        ? `Đánh giá vào lệnh mới: ${formatEvalStateVi(evaluation.state).toLowerCase()}`
+        : 'Chờ khớp điểm vào trên M15/H1',
     caption: status === 'open' ? `Các bước 1–6 là của lệnh${ticket ? ` ${ticket}` : ''}` : null,
+  };
+}
+
+export function formatTraceOrderCellVi(
+  orderId: string | number | null | undefined,
+  shadow?: ShadowTraceSummary | null,
+): TraceOrderCellView {
+  const raw = orderId === null || orderId === undefined ? '' : String(orderId).trim();
+  if (raw && raw.toLowerCase() !== 'null') {
+    return { kind: 'real', label: formatShortOrderId(orderId) };
+  }
+  if (shadow) {
+    if (typeof shadow.rValue === 'number' && Number.isFinite(shadow.rValue)) {
+      const sign = shadow.rValue > 0 ? '+' : '';
+      return {
+        kind: 'shadow',
+        label: `Đối chứng ${sign}${shadow.rValue.toFixed(2)}R`,
+        rValue: shadow.rValue,
+      };
+    }
+    return { kind: 'shadow', label: 'Đối chứng', rValue: null };
+  }
+  return { kind: 'none', label: '—' };
+}
+
+export function formatStrategyVerdictVi(params: {
+  evaluation: StrategyEvaluation;
+  pairDecimals: number;
+  strategyName: string;
+  isDraftSize: boolean;
+  positionBadge: ReturnType<typeof resolveBrainPositionBadge>;
+  inspectionNotice?: {
+    label: string;
+    isClosed?: boolean;
+    isShadow?: boolean;
+    shadowSummary?: ShadowTraceSummary | null;
+  } | null;
+}): StrategyVerdictView {
+  const { evaluation, pairDecimals, strategyName, isDraftSize, positionBadge, inspectionNotice } =
+    params;
+
+  if (inspectionNotice?.isShadow) {
+    const blockedRaw = evaluation.blockedReason ?? '';
+    const badgeText = blockedRaw.startsWith('room_to_run:')
+      ? 'Đối chứng Shadow · Chặn Bước 3'
+      : evaluation.state === 'blocked'
+        ? 'Đối chứng Shadow · Chặn Bước 6'
+        : 'Đối chứng Shadow';
+    const title = blockedRaw
+      ? `${formatBlockedReasonVi(blockedRaw)} (không mở lệnh thật)`
+      : 'Kèo giả lập đối chứng (không mở lệnh thật)';
+
+    const s = inspectionNotice.shadowSummary ?? null;
+    const sideRaw = s?.side ?? evaluation.side;
+    const sideTxt = sideRaw ? sideRaw.toUpperCase() : '—';
+    const entryVal = s?.entry ?? evaluation.entry;
+    const stopVal = s?.stop ?? evaluation.stop;
+    const targetVal = s?.target ?? evaluation.target;
+    const rTxt =
+      s && typeof s.rValue === 'number' && Number.isFinite(s.rValue)
+        ? `${s.isFloating ? 'Tạm ' : ''}${s.rValue > 0 ? '+' : ''}${s.rValue.toFixed(2)}R`
+        : s?.isClosed
+          ? 'Đã đóng'
+          : 'Đang theo dõi';
+    const slTxt = stopVal !== null ? formatPairPrice(stopVal, pairDecimals) : '—';
+    const tpTxt =
+      targetVal !== null
+        ? formatPairPrice(targetVal, pairDecimals)
+        : evaluation.strategyId === 'donchian_ts_momentum'
+          ? 'Kênh 10'
+          : '—';
+
+    return {
+      badgeText,
+      badgeTone: 'shadow',
+      title,
+      detail: `Giả lập ${sideTxt} @ ${formatPairPrice(entryVal, pairDecimals)} → ${rTxt} (SL ${slTxt} · TP ${tpTxt})`,
+    };
+  }
+
+  if (positionBadge && !inspectionNotice?.isClosed) {
+    const exec = evaluation.execution;
+    const parts: string[] = [];
+    if (exec?.position_side) parts.push(exec.position_side.toUpperCase());
+    if (exec?.fill_entry != null) {
+      parts.push(`Entry ${formatPairPrice(exec.fill_entry, pairDecimals)}`);
+    } else if (evaluation.entry != null) {
+      parts.push(`Entry ${formatPairPrice(evaluation.entry, pairDecimals)}`);
+    }
+    if (exec?.current_stop != null) {
+      parts.push(`SL ${formatPairPrice(exec.current_stop, pairDecimals)}`);
+    } else if (evaluation.stop != null) {
+      parts.push(`SL ${formatPairPrice(evaluation.stop, pairDecimals)}`);
+    }
+    parts.push(positionBadge.subtitle);
+    return {
+      badgeText: `▣ ${positionBadge.label}`,
+      badgeTone: 'info',
+      title: `${strategyName} (${evaluation.timeframe})`,
+      detail: parts.join(' · '),
+    };
+  }
+
+  if (evaluation.state === 'ready') {
+    const tpTxt =
+      evaluation.target !== null
+        ? formatPairPrice(evaluation.target, pairDecimals)
+        : evaluation.strategyId === 'donchian_ts_momentum'
+          ? 'Thoát kênh 10 nến'
+          : 'Chưa có TP';
+    return {
+      badgeText: formatEvalStateCompactVi('ready', evaluation.side),
+      badgeTone: 'bull',
+      title: `${strategyName} (${evaluation.timeframe})`,
+      detail: `Entry ${formatPairPrice(evaluation.entry, pairDecimals)} · SL ${formatPairPrice(evaluation.stop, pairDecimals)} · TP ${tpTxt} · ${formatOrderSizeVi(evaluation.size, evaluation.sizeUnit, isDraftSize)}`,
+    };
+  }
+
+  if (evaluation.state === 'blocked') {
+    const hasLevels = evaluation.entry !== null && evaluation.stop !== null;
+    const levelsTxt = hasLevels
+      ? ` · Nháp ${formatPairPrice(evaluation.entry, pairDecimals)} / SL ${formatPairPrice(evaluation.stop, pairDecimals)}`
+      : ' · Không mở lệnh thật';
+    return {
+      badgeText: 'Bị chặn',
+      badgeTone: 'warn',
+      title: formatBlockedReasonVi(evaluation.blockedReason),
+      detail: `${strategyName} (${evaluation.timeframe})${levelsTxt}`,
+    };
+  }
+
+  if (evaluation.state === 'unavailable' || evaluation.state === 'invalid') {
+    return {
+      badgeText: formatEvalStateCompactVi(evaluation.state),
+      badgeTone: 'err',
+      title: `${strategyName} (${evaluation.timeframe})`,
+      detail: evaluation.summary,
+    };
+  }
+
+  return {
+    badgeText: 'Chưa có tín hiệu',
+    badgeTone: 'idle',
+    title: `${strategyName} (${evaluation.timeframe})`,
+    detail: evaluation.summary,
   };
 }
 
@@ -214,30 +461,38 @@ export function buildPipelineStepsVi(
   const hasStagingPos = posStatus === 'staging';
   const blockedRaw = evaluation.blockedReason ?? '';
   const blockedRoom = blockedRaw.startsWith('room_to_run:');
-  const blockedData = evaluation.state === 'invalid' || blockedRaw.startsWith('missing_candle') || blockedRaw.startsWith('health:');
-  const hasSignal = evaluation.state === 'ready' || evaluation.state === 'blocked' || hasOpenPos || hasStagingPos;
+  const blockedData =
+    evaluation.state === 'invalid' ||
+    blockedRaw.startsWith('missing_candle') ||
+    blockedRaw.startsWith('health:');
+  const hasSignal =
+    evaluation.state === 'ready' || evaluation.state === 'blocked' || hasOpenPos || hasStagingPos;
   const warnings = evaluation.wouldBlock ?? [];
-  const costRatio = typeof evaluation.features?.cost_to_risk === 'number' ? evaluation.features.cost_to_risk : null;
+  const costRatio =
+    typeof evaluation.features?.cost_to_risk === 'number' ? evaluation.features.cost_to_risk : null;
 
   // Step 1: Nến đóng
-  const step1Tone: StepTone = evaluation.state === 'invalid' || blockedRaw.startsWith('missing_candle')
-    ? 'err'
-    : evaluation.state === 'unavailable'
-      ? 'idle'
-      : 'ok';
+  const step1Tone: StepTone =
+    evaluation.state === 'invalid' || blockedRaw.startsWith('missing_candle')
+      ? 'err'
+      : evaluation.state === 'unavailable'
+        ? 'idle'
+        : 'ok';
   const step1: PipelineStepView = {
     id: 'step-1',
     title: '1. Nến đóng',
     badge: `${evaluation.timeframe} UTC`,
-    sub: evaluation.state === 'unavailable'
-      ? 'Chưa đủ lịch sử nến'
-      : `As-of ${evaluation.traces[0]?.as_of ?? lastClosedUtcIso}`,
+    sub:
+      evaluation.state === 'unavailable'
+        ? 'Chưa đủ lịch sử nến'
+        : `As-of ${evaluation.traces[0]?.as_of ?? lastClosedUtcIso}`,
     tone: step1Tone,
     tooltip: {
       title: `1. Nến đóng (${evaluation.timeframe} UTC)`,
-      description: evaluation.state === 'unavailable'
-        ? 'Cần đủ lịch sử nến đóng liên tục (ví dụ >= 201 nến cho EMA200/SMA200) thì bot mới chấm tín hiệu để tránh tính sai chỉ báo.'
-        : 'Bot chỉ đánh giá sau khi cây nến khung chính đóng hẳn — không nhìn nến đang chạy dở để tránh tín hiệu giả.',
+      description:
+        evaluation.state === 'unavailable'
+          ? 'Cần đủ lịch sử nến đóng liên tục (ví dụ >= 201 nến cho EMA200/SMA200) thì bot mới chấm tín hiệu để tránh tính sai chỉ báo.'
+          : 'Bot chỉ đánh giá sau khi cây nến khung chính đóng hẳn — không nhìn nến đang chạy dở để tránh tín hiệu giả.',
       benchmark: 'Độ trễ dữ liệu cho phép <= 120s · Thiếu/đứt nến = khóa an toàn',
       rawCode: `state=${evaluation.state} · as_of=${evaluation.traces[0]?.as_of ?? '—'}`,
     },
@@ -258,16 +513,19 @@ export function buildPipelineStepsVi(
     id: 'step-2',
     title: '2. Cảm biến & Vật lý',
     badge: blockedData ? 'Lỗi feed' : warnings.length > 0 ? `${warnings.length} lưu ý` : 'An toàn',
-    sub: warnings.length > 0
-      ? warnings.map((w) => formatWouldBlockVi(w, costRatio)).join(', ')
-      : `${evaluation.checklist.length} điều kiện chiến thuật`,
+    sub:
+      warnings.length > 0
+        ? warnings.map((w) => formatWouldBlockVi(w, costRatio)).join(', ')
+        : `${evaluation.checklist.length} điều kiện chiến thuật`,
     tone: step2Tone,
     tooltip: {
       title: '2. Bộ lọc Vật lý Nấc 1 (Tin vĩ mô · Giao phiên · Chi phí)',
-      description: warnings.length > 0
-        ? 'Các cảnh báo vật lý được ghi nhận; chúng có thể chặn lệnh khi chế độ thực thi bộ lọc được bật.'
-        : 'Các cảm biến hiện có kiểm tra tin vĩ mô, giao phiên và chi phí; không có cảnh báo không đồng nghĩa mọi dữ liệu đều sẵn có.',
-      benchmark: 'Ngưỡng Cost/R chuẩn <= 8.0% · Tin lớn ±4h khi có lịch · Rollover 21–23h UTC (Exness)',
+      description:
+        warnings.length > 0
+          ? 'Các cảnh báo vật lý được ghi nhận; chúng có thể chặn lệnh khi chế độ thực thi bộ lọc được bật.'
+          : 'Các cảm biến hiện có kiểm tra tin vĩ mô, giao phiên và chi phí; không có cảnh báo không đồng nghĩa mọi dữ liệu đều sẵn có.',
+      benchmark:
+        'Ngưỡng Cost/R chuẩn <= 8.0% · Tin lớn ±4h khi có lịch · Rollover 21–23h UTC (Exness)',
       rawCode: warnings.length > 0 ? `would_block=${JSON.stringify(warnings)}` : 'would_block=[]',
     },
   };
@@ -303,8 +561,12 @@ export function buildPipelineStepsVi(
         : exemptRoom
           ? 'Donchian là chiến thuật bám sóng phá vỡ (thoát theo kênh 10 nến) nên không chặn cản.'
           : `Đo khoảng trống (R) từ Entry tới đỉnh/đáy H4/D1 chưa bị phá gần nhất.${policy?.structure_tp_enabled ? ' TP cấu trúc có thể đặt trước cản hoặc dùng mục tiêu dự phòng.' : ''}`,
-      benchmark: exemptRoom ? 'Miễn ngưỡng Room-to-Run' : `Chỉ tính cản chưa bị phá · Ngưỡng ${policy?.room_to_run_min_r != null ? `>= ${policy.room_to_run_min_r}R` : 'chưa có dữ liệu'}`,
-      rawCode: blockedRoom ? blockedRaw : `tp_source=${exec?.tp_source ?? 'none'} · room=${exec?.room_to_run_r ?? 'null'}`,
+      benchmark: exemptRoom
+        ? 'Miễn ngưỡng Room-to-Run'
+        : `Chỉ tính cản chưa bị phá · Ngưỡng ${policy?.room_to_run_min_r != null ? `>= ${policy.room_to_run_min_r}R` : 'chưa có dữ liệu'}`,
+      rawCode: blockedRoom
+        ? blockedRaw
+        : `tp_source=${exec?.tp_source ?? 'none'} · room=${exec?.room_to_run_r ?? 'null'}`,
     },
   };
 
@@ -359,15 +621,25 @@ export function buildPipelineStepsVi(
   } else if (hasStagingPos) {
     step5Badge = 'Sẵn sàng';
   }
-  const tp1R = exec?.tp1 != null && exec.signal_entry != null && exec.risk_dist != null && exec.risk_dist > 0
-    ? `+${(Math.abs(exec.tp1 - exec.signal_entry) / exec.risk_dist).toFixed(2)}R`
-    : 'chưa rõ mức R';
-  const fraction = exec?.partial_fraction != null ? `${exec.partial_fraction * 100}%` : 'tỷ lệ chưa rõ';
-  const trail = exec?.trail_enabled === true
-    ? `Trail SL từ +${exec.trail_activate_r ?? '—'}R${exec.trail_swing_only === true ? ` theo Swing ${evaluation.timeframe}` : exec.trail_swing_only === false ? ' không theo swing' : ''}`
-    : exec?.trail_enabled === false ? 'Trail SL tắt' : 'Chưa có dữ liệu trail SL';
+  const tp1R =
+    exec?.tp1 != null && exec.signal_entry != null && exec.risk_dist != null && exec.risk_dist > 0
+      ? `+${(Math.abs(exec.tp1 - exec.signal_entry) / exec.risk_dist).toFixed(2)}R`
+      : 'chưa rõ mức R';
+  const fraction =
+    exec?.partial_fraction != null ? `${exec.partial_fraction * 100}%` : 'tỷ lệ chưa rõ';
+  const trail =
+    exec?.trail_enabled === true
+      ? `Trail SL từ +${exec.trail_activate_r ?? '—'}R${exec.trail_swing_only === true ? ` theo Swing ${evaluation.timeframe}` : exec.trail_swing_only === false ? ' không theo swing' : ''}`
+      : exec?.trail_enabled === false
+        ? 'Trail SL tắt'
+        : 'Chưa có dữ liệu trail SL';
   const be = exec?.be_activate_r != null ? ` · Dời SL về +0.05R từ +${exec.be_activate_r}R` : '';
-  const partial = exec?.partial_enabled === true ? `TP1: ${tp1R} (${fraction})` : exec?.partial_enabled === false ? 'Không chốt từng phần' : 'Chưa có dữ liệu chốt từng phần';
+  const partial =
+    exec?.partial_enabled === true
+      ? `TP1: ${tp1R} (${fraction})`
+      : exec?.partial_enabled === false
+        ? 'Không chốt từng phần'
+        : 'Chưa có dữ liệu chốt từng phần';
   const step5: PipelineStepView = {
     id: 'step-5',
     title: '5. SL/TP Động',
@@ -388,15 +660,21 @@ export function buildPipelineStepsVi(
 
   // Step 6: Môi trường đặt lệnh
   const isDraft = !hasOpenPos && !hasStagingPos;
-  const step6AdmissionBlocked = evaluation.state === 'blocked' && !blockedRoom && !isPhysicsBlocked && !blockedData;
+  const step6AdmissionBlocked =
+    evaluation.state === 'blocked' && !blockedRoom && !isPhysicsBlocked && !blockedData;
   let step6Tone: StepTone = 'idle';
   let step6Badge = pair.env === 'shadow' ? 'Chỉ Trace' : 'Chờ tín hiệu';
-  let step6Sub = evaluation.size !== null ? formatOrderSizeVi(evaluation.size, evaluation.sizeUnit, isDraft) : 'Không mở lệnh';
+  let step6Sub =
+    evaluation.size !== null
+      ? formatOrderSizeVi(evaluation.size, evaluation.sizeUnit, isDraft)
+      : 'Không mở lệnh';
 
   if (pair.env !== 'shadow') {
     if (hasOpenPos) {
       step6Tone = 'ok';
-      step6Badge = overview.pendingOrderId ? formatShortOrderId(overview.pendingOrderId) : 'Đang mở';
+      step6Badge = overview.pendingOrderId
+        ? formatShortOrderId(overview.pendingOrderId)
+        : 'Đang mở';
     } else if (hasStagingPos) {
       step6Tone = 'info';
       step6Badge = 'Đã giữ chỗ';
@@ -433,7 +711,11 @@ function fmtNum(val: unknown, decimals: number): string {
   return val.toFixed(decimals);
 }
 
-function extractChipsFromObject(rawObj: Record<string, unknown>, id: string, decimals: number): string[] {
+function extractChipsFromObject(
+  rawObj: Record<string, unknown>,
+  id: string,
+  decimals: number,
+): string[] {
   const mapLabel: Record<string, string> = {
     close: 'Đóng cửa',
     upper: id === 'channel_exit' ? 'Đỉnh kênh 10' : 'Đỉnh kênh',
@@ -477,17 +759,31 @@ export function formatChecklistBlockVi(
   };
 
   const expectedMap: Record<string, string> = {
-    'close outside previous channel': 'Giá đóng cửa vượt hẳn ra ngoài đỉnh hoặc đáy kênh 20 nến trước đó',
-    'close beyond opposite channel': 'Đang giữ lệnh và giá đóng cửa quay ngược chạm biên kênh 10 nến',
-    'trend existed before pullback': 'EMA 50 & EMA 200 tách xu hướng ổn định và giá vừa hồi về vùng EMA 50',
-    'close outside previous bands': 'Đang trong trạng thái nén và giá đóng vượt ngoài dải Bollinger',
-    'rsi extreme on trend side of SMA': 'Giá cùng phía với SMA 200 và RSI(2) < 10 (Mua) hoặc > 90 (Bán)',
-    'close crossed exit SMA or max_hold': 'Đang giữ lệnh và giá cắt lại SMA 5 hoặc đã giữ đủ 5 ngày',
+    'close outside previous channel':
+      'Giá đóng cửa vượt hẳn ra ngoài đỉnh hoặc đáy kênh 20 nến trước đó',
+    'close beyond opposite channel':
+      'Đang giữ lệnh và giá đóng cửa quay ngược chạm biên kênh 10 nến',
+    'trend existed before pullback':
+      'EMA 50 & EMA 200 tách xu hướng ổn định và giá vừa hồi về vùng EMA 50',
+    'close outside previous bands':
+      'Đang trong trạng thái nén và giá đóng vượt ngoài dải Bollinger',
+    'rsi extreme on trend side of SMA':
+      'Giá cùng phía với SMA 200 và RSI(2) < 10 (Mua) hoặc > 90 (Bán)',
+    'close crossed exit SMA or max_hold':
+      'Đang giữ lệnh và giá cắt lại SMA 5 hoặc đã giữ đủ 5 ngày',
   };
 
   let chips: string[] = [];
-  if (block.observed_raw && typeof block.observed_raw === 'object' && !Array.isArray(block.observed_raw)) {
-    chips = extractChipsFromObject(block.observed_raw as Record<string, unknown>, block.id, decimals);
+  if (
+    block.observed_raw &&
+    typeof block.observed_raw === 'object' &&
+    !Array.isArray(block.observed_raw)
+  ) {
+    chips = extractChipsFromObject(
+      block.observed_raw as Record<string, unknown>,
+      block.id,
+      decimals,
+    );
   } else if (typeof block.observed_raw === 'number') {
     chips = [`Bề rộng dải: ${(block.observed_raw * 100).toFixed(2)}%`];
   } else if (block.observed && block.observed !== '—') {
@@ -529,7 +825,9 @@ export function formatChecklistBlockVi(
     tooltip: {
       title: titleMap[block.id] ?? block.id,
       description: expectedText,
-      benchmark: notApplicable ? 'Chỉ kiểm tra sau khi vị thế đã mở' : `Kiểm tra tại ${block.as_of}`,
+      benchmark: notApplicable
+        ? 'Chỉ kiểm tra sau khi vị thế đã mở'
+        : `Kiểm tra tại ${block.as_of}`,
       rawCode: `block_id=${block.id}`,
     },
   };
@@ -585,7 +883,8 @@ export function buildSensorChipsVi(
       tone: er >= 0.35 ? 'ok' : 'idle',
       tooltip: {
         title: 'Chỉ số hiệu suất xu hướng ER(20)',
-        description: 'Đo từ 0.00 đến 1.00 xem 20 nến H4 gần nhất giá đi một mạch hay giằng co hai đầu.',
+        description:
+          'Đo từ 0.00 đến 1.00 xem 20 nến H4 gần nhất giá đi một mạch hay giằng co hai đầu.',
         benchmark: '< 0.20: Đi ngang nhiều nhiễu · 0.20–0.35: Bình thường · >= 0.35: Xu hướng mượt',
         rawCode: `er_h4=${er.toFixed(3)}`,
       },
@@ -601,7 +900,8 @@ export function buildSensorChipsVi(
       tone: high ? 'warn' : 'ok',
       tooltip: {
         title: 'Tỷ lệ Chi phí / Khoảng cắt lỗ (Cost/R)',
-        description: 'Tổng Spread + Commission + Trượt giá dự kiến chiếm bao nhiêu % khoảng SL (1R). Khi biên độ nến hẹp ở phiên Á, chỉ số này dễ vọt lên cao.',
+        description:
+          'Tổng Spread + Commission + Trượt giá dự kiến chiếm bao nhiêu % khoảng SL (1R). Khi biên độ nến hẹp ở phiên Á, chỉ số này dễ vọt lên cao.',
         benchmark: 'Đẹp: <= 8.0% · Cao (cảnh báo Vàng): > 8.0%',
         rawCode: `cost_to_risk=${f.cost_to_risk.toFixed(4)}`,
       },
@@ -623,7 +923,8 @@ export function buildSensorChipsVi(
       tone: sess === 'rollover' ? 'warn' : 'idle',
       tooltip: {
         title: `Phiên giao dịch lúc đóng nến (${sess})`,
-        description: 'Chia theo giờ UTC: Á (00–07h), Âu (07–13h), Giao Âu–Mỹ (13–17h), Mỹ (17–21h), Giao phiên rollover Exness (21–23h).',
+        description:
+          'Chia theo giờ UTC: Á (00–07h), Âu (07–13h), Giao Âu–Mỹ (13–17h), Mỹ (17–21h), Giao phiên rollover Exness (21–23h).',
         benchmark: 'Âu & Âu+Mỹ thanh khoản cao, spread thấp · 21–23h dễ giãn spread',
         rawCode: `utc_session="${sess}"`,
       },
@@ -670,9 +971,10 @@ export function buildSensorChipsVi(
       tone: corr >= 0.7 ? 'warn' : 'idle',
       tooltip: {
         title: 'Tương quan 90 ngày với BTC/USDT',
-        description: corr >= 0.7
-          ? 'Đồng coin này chạy rất sát BTC (>= 0.70) nên bị tính vào trần tối đa 3 lệnh cùng chiều nhóm BTC.'
-          : 'Đồng coin đi tương đối độc lập với BTC (< 0.70), không chiếm suất giới hạn BTC-beta.',
+        description:
+          corr >= 0.7
+            ? 'Đồng coin này chạy rất sát BTC (>= 0.70) nên bị tính vào trần tối đa 3 lệnh cùng chiều nhóm BTC.'
+            : 'Đồng coin đi tương đối độc lập với BTC (< 0.70), không chiếm suất giới hạn BTC-beta.',
         benchmark: '< 0.70: Độc lập · >= 0.70: Thuộc rổ BTC-beta (tối đa 3 lệnh cùng chiều)',
         rawCode: `btc_correlation=${corr.toFixed(3)}`,
       },
@@ -686,7 +988,8 @@ export function buildSensorChipsVi(
       tone: 'warn',
       tooltip: {
         title: `Cảnh báo quan sát (${wb})`,
-        description: 'Cổng Nấc 1 ghi dấu hiệu này để thu thập thống kê (observe mode) — chưa khóa lệnh cứng nhằm tránh mất dữ liệu đối chứng.',
+        description:
+          'Cổng Nấc 1 ghi dấu hiệu này để thu thập thống kê (observe mode) — chưa khóa lệnh cứng nhằm tránh mất dữ liệu đối chứng.',
         benchmark: 'Màu vàng cam = Chỉ cảnh báo quan sát, chưa tự chặn',
         rawCode: `would_block: "${wb}"`,
       },

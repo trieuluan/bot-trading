@@ -9,6 +9,7 @@ interface InfoTooltipProps {
   children: ReactNode;
   className?: string;
   pinOnClick?: boolean;
+  interactive?: boolean;
 }
 
 export function InfoTooltip({
@@ -19,6 +20,7 @@ export function InfoTooltip({
   children,
   className = '',
   pinOnClick = true,
+  interactive = false,
 }: InfoTooltipProps) {
   const triggerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -38,7 +40,9 @@ export function InfoTooltip({
     const left = Math.max(12, Math.min(window.innerWidth - popWidth - 12, rect.left));
     const spaceBelow = window.innerHeight - rect.bottom;
     const placeAbove = spaceBelow < popoverEstHeight && rect.top > popoverEstHeight;
-    const top = placeAbove ? Math.max(12, rect.top - 8) : Math.min(window.innerHeight - 12, rect.bottom + 8);
+    const top = placeAbove
+      ? Math.max(12, rect.top - 8)
+      : Math.min(window.innerHeight - 12, rect.bottom + 8);
     setCoords({ top, left, placeAbove });
   }, [popoverWidth, popoverEstHeight]);
 
@@ -114,31 +118,41 @@ export function InfoTooltip({
       {open && (
         <div
           ref={popoverRef}
-          role="tooltip"
+          role={interactive ? 'dialog' : 'tooltip'}
+          onClick={(e) => {
+            if (interactive) e.stopPropagation();
+          }}
           style={{
             top: coords.top,
             left: coords.left,
             width: popoverWidth,
             transform: coords.placeAbove ? 'translateY(-100%)' : 'none',
           }}
-          className="pointer-events-none fixed z-50 max-w-[calc(100vw-24px)] rounded-xl border border-border-active bg-surface-1 p-3 text-left text-xs shadow-[0_12px_28px_rgba(0,0,0,0.42)]"
+          className={`${interactive && pinned ? 'pointer-events-auto' : 'pointer-events-none'} fixed z-50 max-w-[calc(100vw-24px)]`}
         >
-          {customContent ? (
-            customContent
-          ) : spec ? (
-            <>
-              <div className="font-semibold text-text-primary">{spec.title}</div>
-              <p className="mt-1 leading-relaxed text-text-secondary">{spec.description}</p>
-              {spec.benchmark && (
-                <div className="mt-2 border-t border-border-subtle pt-1.5 font-mono text-xs text-text-primary">
-                  {spec.benchmark}
-                </div>
-              )}
-              {spec.rawCode && (
-                <div className="mt-1 font-mono text-xs text-text-muted">Mã: {spec.rawCode}</div>
-              )}
-            </>
-          ) : null}
+          <div
+            style={{
+              transformOrigin: coords.placeAbove ? 'bottom left' : 'top left',
+            }}
+            className="rounded-xl border border-border-active bg-surface-1 p-3 text-left text-xs shadow-[0_12px_28px_rgba(0,0,0,0.42)] animate-in fade-in-0 zoom-in-95 duration-100 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:animate-none"
+          >
+            {customContent ? (
+              customContent
+            ) : spec ? (
+              <>
+                <div className="font-semibold text-text-primary">{spec.title}</div>
+                <p className="mt-1 leading-relaxed text-text-secondary">{spec.description}</p>
+                {spec.benchmark && (
+                  <div className="mt-2 border-t border-border-subtle pt-1.5 font-mono text-xs text-text-primary">
+                    {spec.benchmark}
+                  </div>
+                )}
+                {spec.rawCode && (
+                  <div className="mt-1 font-mono text-xs text-text-muted">Mã: {spec.rawCode}</div>
+                )}
+              </>
+            ) : null}
+          </div>
         </div>
       )}
     </div>

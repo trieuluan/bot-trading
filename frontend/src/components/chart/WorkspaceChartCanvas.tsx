@@ -28,7 +28,12 @@ import type {
 } from '../../types/brain';
 import { formatAccountMoney, type LiveChartTick, type LiveFormingCandle } from '../../lib/c7-api';
 import { stopLabelData } from '../../lib/stop-label';
-import { placeChartChip, priceLabelColors, resolveSlSemanticTone, type PriceLevelTag } from '../../lib/price-label-layout';
+import {
+  placeChartChip,
+  priceLabelColors,
+  resolveSlSemanticTone,
+  type PriceLevelTag,
+} from '../../lib/price-label-layout';
 import { ChartPriceLabelRail } from './ChartPriceLabelRail';
 import { formatPairPrice } from '../../lib/brain-data';
 import { formatChartCrosshairTime, formatChartTickMark } from '../../lib/timezone';
@@ -50,10 +55,7 @@ import {
   type ChartLayerKey,
   type ChartLayerToggles,
 } from './ChartLayerPanel';
-import {
-  ChartPositionClusterTag,
-  computeLiveOrderMetrics,
-} from './ChartPositionClusterTag';
+import { ChartPositionClusterTag, computeLiveOrderMetrics } from './ChartPositionClusterTag';
 import { SignalInspectPopover, type SignalInspectTarget } from './SignalInspectPopover';
 
 export interface ChartPositionOverlay {
@@ -281,7 +283,13 @@ export function WorkspaceChartCanvas({
         borderColor: palette.border,
         rightOffset: 16,
         tickMarkFormatter: (time: Time, tickMarkType: number) =>
-          formatChartTickMark(time as number | string, tickMarkType, tzMode, activeTimeZone, timeframe),
+          formatChartTickMark(
+            time as number | string,
+            tickMarkType,
+            tzMode,
+            activeTimeZone,
+            timeframe,
+          ),
       },
       rightPriceScale: {
         borderColor: palette.border,
@@ -430,7 +438,13 @@ export function WorkspaceChartCanvas({
       },
       timeScale: {
         tickMarkFormatter: (time: Time, tickMarkType: number) =>
-          formatChartTickMark(time as number | string, tickMarkType, tzMode, activeTimeZone, timeframe),
+          formatChartTickMark(
+            time as number | string,
+            tickMarkType,
+            tzMode,
+            activeTimeZone,
+            timeframe,
+          ),
       },
     });
   }, [tzMode, activeTimeZone, timeframe]);
@@ -468,7 +482,10 @@ export function WorkspaceChartCanvas({
     priceLinesRef.current = [];
 
     const posOvl = activePositionOverlay;
+    const isShadowInspect = Boolean(posOvl?.isShadow);
     const activeEntryPx = posOvl?.entry ?? evaluation.entry;
+    const activeStopPx = posOvl?.stop ?? evaluation.stop;
+    const activeTargetPx = posOvl ? posOvl.target : evaluation.target;
     const riskDist =
       posOvl && Number.isFinite(posOvl.entry) && Number.isFinite(posOvl.stop)
         ? Math.abs(posOvl.entry - posOvl.stop)
@@ -514,7 +531,7 @@ export function WorkspaceChartCanvas({
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
           price: activeEntryPx,
-          color: palette.entry,
+          color: isShadowInspect ? (isLightTheme ? '#7c3aed' : '#c4b5fd') : palette.entry,
           lineWidth: 2,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
@@ -523,9 +540,13 @@ export function WorkspaceChartCanvas({
       );
     }
 
-    if (overlays.slTp && evaluation.stop !== null) {
+    if (overlays.slTp && activeStopPx !== null) {
       const exec = evaluation.execution;
-      if (exec?.trail_activated && exec.initial_stop != null && Math.abs(exec.initial_stop - evaluation.stop) > 1e-9) {
+      if (
+        exec?.trail_activated &&
+        exec.initial_stop != null &&
+        Math.abs(exec.initial_stop - activeStopPx) > 1e-9
+      ) {
         priceLinesRef.current.push(
           candleSeries.createPriceLine({
             price: exec.initial_stop,
@@ -537,16 +558,29 @@ export function WorkspaceChartCanvas({
           }),
         );
       }
-      const slRiskDist = exec?.initial_stop != null && activeEntryPx !== null
-        ? Math.abs(activeEntryPx - exec.initial_stop)
-        : riskDist;
-      const slData = stopLabelData(evaluation.stop, exec?.initial_stop, exec?.trail_activated, activeEntryPx, slRiskDist, posSign, posOvl?.riskAmount ?? null, posOvl?.usdPerPriceUnit ?? null, moneyCcy, Boolean(posOvl && !posOvl.isShadow));
+      const slRiskDist =
+        exec?.initial_stop != null && activeEntryPx !== null
+          ? Math.abs(activeEntryPx - exec.initial_stop)
+          : riskDist;
+      const slData = stopLabelData(
+        activeStopPx,
+        exec?.initial_stop,
+        exec?.trail_activated,
+        activeEntryPx,
+        slRiskDist,
+        posSign,
+        posOvl?.riskAmount ?? null,
+        posOvl?.usdPerPriceUnit ?? null,
+        moneyCcy,
+        Boolean(posOvl && !posOvl.isShadow),
+      );
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
-          price: evaluation.stop,
-          color: priceLabelColors[resolveSlSemanticTone(slData.slR)][isLightTheme ? 'light' : 'dark'][0],
+          price: activeStopPx,
+          color:
+            priceLabelColors[resolveSlSemanticTone(slData.slR)][isLightTheme ? 'light' : 'dark'][0],
           lineWidth: 2,
-          lineStyle: LineStyle.Solid,
+          lineStyle: isShadowInspect ? LineStyle.Dashed : LineStyle.Solid,
           axisLabelVisible: true,
           title: '',
         }),
@@ -567,10 +601,10 @@ export function WorkspaceChartCanvas({
       );
     }
 
-    if (overlays.slTp && evaluation.target !== null) {
+    if (overlays.slTp && activeTargetPx !== null) {
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
-          price: evaluation.target,
+          price: activeTargetPx,
           color: palette.tp,
           lineWidth: 2,
           lineStyle: LineStyle.Dashed,
@@ -688,7 +722,11 @@ export function WorkspaceChartCanvas({
         lastEma200: ema200Data.length >= 1 ? ema200Data[ema200Data.length - 1].value : null,
       };
       const existingLive = formingBarRef.current;
-      if (existingLive && existingLive.key === datasetKey && existingLive.bar.time >= lastClosedTime) {
+      if (
+        existingLive &&
+        existingLive.key === datasetKey &&
+        existingLive.bar.time >= lastClosedTime
+      ) {
         const b = existingLive.bar;
         candleSeries.update({
           time: b.time as UTCTimestamp,
@@ -719,8 +757,11 @@ export function WorkspaceChartCanvas({
           to: (formattedCandles.length + rightPaddingBars) as Logical,
         });
       } else if (prevMeta.firstTime !== null && nextFirstTime < prevMeta.firstTime) {
-        const foundIdx = formattedCandles.findIndex((c) => (c.time as number) === prevMeta.firstTime);
-        const prepended = foundIdx > 0 ? foundIdx : Math.max(0, formattedCandles.length - prevMeta.count);
+        const foundIdx = formattedCandles.findIndex(
+          (c) => (c.time as number) === prevMeta.firstTime,
+        );
+        const prepended =
+          foundIdx > 0 ? foundIdx : Math.max(0, formattedCandles.length - prevMeta.count);
         if (prevRange && prepended > 0) {
           const shiftedFrom = prevRange.from + prepended;
           const shiftedTo = prevRange.to + prepended;
@@ -737,7 +778,8 @@ export function WorkspaceChartCanvas({
       datasetMetaRef.current = {
         key: datasetKey,
         firstTime: nextFirstTime,
-        count: formattedCandles.length + (activeLive && activeLive.bar.time > lastClosedTime ? 1 : 0),
+        count:
+          formattedCandles.length + (activeLive && activeLive.bar.time > lastClosedTime ? 1 : 0),
       };
       requestAnimationFrame(() => setCoordTick((t) => t + 1));
     } else {
@@ -884,37 +926,147 @@ export function WorkspaceChartCanvas({
     const series = candleSeriesRef.current;
     if (!series) return [];
     const items: PriceLevelTag[] = [];
-    const add = (id: string, price: number | null | undefined, title: string, tone: PriceLevelTag['tone'], priority: number, metric?: string) => {
+    const add = (
+      id: string,
+      price: number | null | undefined,
+      title: string,
+      tone: PriceLevelTag['tone'],
+      priority: number,
+      metric?: string,
+    ) => {
       if (price == null || !Number.isFinite(price)) return;
       const y = series.priceToCoordinate(price);
-      if (y !== null && Number.isFinite(y)) items.push({ id, trueY: Number(y), height: metric ? 36 : 22, title, tone, priority, metric });
+      if (y !== null && Number.isFinite(y))
+        items.push({
+          id,
+          trueY: Number(y),
+          height: metric ? 36 : 22,
+          title,
+          tone,
+          priority,
+          metric,
+        });
     };
     const pos = activePositionOverlay;
+    const isShadowPos = Boolean(pos?.isShadow);
     const exec = evaluation.execution;
     const entry = pos?.entry ?? evaluation.entry;
-    const sign = (pos?.side ?? evaluation.side) === 'long' ? 1 : (pos?.side ?? evaluation.side) === 'short' ? -1 : 0;
-    const risk = entry != null && exec?.initial_stop != null ? Math.abs(entry - exec.initial_stop) : entry != null && evaluation.stop != null ? Math.abs(entry - evaluation.stop) : 0;
+    const stop = pos?.stop ?? evaluation.stop;
+    const target = pos ? pos.target : evaluation.target;
+    const sign =
+      (pos?.side ?? evaluation.side) === 'long'
+        ? 1
+        : (pos?.side ?? evaluation.side) === 'short'
+          ? -1
+          : 0;
+    const risk =
+      entry != null && exec?.initial_stop != null
+        ? Math.abs(entry - exec.initial_stop)
+        : entry != null && stop != null
+          ? Math.abs(entry - stop)
+          : 0;
     const currency = pos?.currency ?? (pair.market === 'futures' ? 'USDT' : 'USD');
-    if (overlays.entryZone) ghostLines.slice(0, 4).forEach((ghost, index) => add(`ghost-${index}`, ghost.price, ghost.label, ghost.environment === 'shadow' ? 'shadow' : 'ghost', 20));
-    if (overlays.entryZone) add('entry', entry, `▸ ENTRY${sign ? ` · ${sign > 0 ? 'LONG' : 'SHORT'}` : ''}`, 'entry', 90);
-    if (overlays.slTp && evaluation.stop != null) {
-      const data = stopLabelData(evaluation.stop, exec?.initial_stop, exec?.trail_activated, entry, risk, sign, pos?.riskAmount ?? null, pos?.usdPerPriceUnit ?? null, currency, Boolean(pos && !pos.isShadow));
-      const tone = resolveSlSemanticTone(data.slR);
-      add('sl', evaluation.stop, `${tone === 'profit' ? '▣' : tone === 'breakeven' ? '◆' : '▼'} ${exec?.trail_activated ? 'SL SWING' : 'SL'}${tone === 'breakeven' ? ' · BE' : ''}`, tone, 100, data.suffix.trim() || undefined);
-      if (exec?.trail_activated && exec.initial_stop != null && Math.abs(exec.initial_stop - evaluation.stop) > 1e-9) add('original', exec.initial_stop, '○ SL GỐC', 'original', 40);
+    if (overlays.entryZone)
+      ghostLines
+        .slice(0, 4)
+        .forEach((ghost, index) =>
+          add(
+            `ghost-${index}`,
+            ghost.price,
+            ghost.label,
+            ghost.environment === 'shadow' ? 'shadow' : 'ghost',
+            20,
+          ),
+        );
+    if (overlays.entryZone) {
+      add(
+        'entry',
+        entry,
+        isShadowPos
+          ? `▸ SHADOW ENTRY${sign ? ` · ${sign > 0 ? 'LONG' : 'SHORT'}` : ''}`
+          : `▸ ENTRY${sign ? ` · ${sign > 0 ? 'LONG' : 'SHORT'}` : ''}`,
+        isShadowPos ? 'shadow' : 'entry',
+        90,
+      );
     }
-    if (overlays.slTp && exec?.tp1 != null) add('tp1', exec.tp1, '◐ TP1 · 50%', 'tp1', 70, `+1.50R${pos && !pos.isShadow && pos.riskAmount ? ` · ${formatAccountMoney(0.75 * pos.riskAmount, currency, { signed: true })}` : ''}`);
-    if (overlays.slTp && evaluation.target != null) {
-      const r = risk > 0 && entry != null && sign ? sign * (evaluation.target - entry) / risk : null;
-      const metric = r == null ? undefined : `${r > 0 ? '+' : ''}${r.toFixed(2)}R${pos && !pos.isShadow && pos.riskAmount ? ` · ${formatAccountMoney(r * pos.riskAmount, currency, { signed: true })}` : ''}`;
-      add('tp', evaluation.target, `◎ ${exec?.tp_source === 'structure' ? 'TP CẢN' : exec?.tp_source === 'fallback_2r' ? 'TP 2R' : 'TP'}`, 'tp', 80, metric);
-    } else if (overlays.slTp) add('channel', evaluation.exitChannelLevel, evaluation.exitChannelLabel ?? 'TP Kênh 10', 'tp', 80);
-    if (overlays.structureLevel && exec?.nearest_obstacle != null) add('obstacle', exec.nearest_obstacle, `═ CẢN H4/D1${exec.room_to_run_r != null ? ` | ${exec.room_to_run_r.toFixed(2)}R` : ''}`, 'obstacle', 60);
+    if (overlays.slTp && stop != null) {
+      const data = stopLabelData(
+        stop,
+        exec?.initial_stop,
+        exec?.trail_activated,
+        entry,
+        risk,
+        sign,
+        pos?.riskAmount ?? null,
+        pos?.usdPerPriceUnit ?? null,
+        currency,
+        Boolean(pos && !pos.isShadow),
+      );
+      const tone = resolveSlSemanticTone(data.slR);
+      add(
+        'sl',
+        stop,
+        isShadowPos
+          ? '▼ SHADOW SL'
+          : `${tone === 'profit' ? '▣' : tone === 'breakeven' ? '◆' : '▼'} ${exec?.trail_activated ? 'SL SWING' : 'SL'}${tone === 'breakeven' ? ' · BE' : ''}`,
+        isShadowPos ? 'shadow' : tone,
+        100,
+        data.suffix.trim() || undefined,
+      );
+      if (
+        exec?.trail_activated &&
+        exec.initial_stop != null &&
+        Math.abs(exec.initial_stop - stop) > 1e-9
+      )
+        add('original', exec.initial_stop, '○ SL GỐC', 'original', 40);
+    }
+    if (overlays.slTp && exec?.tp1 != null && !isShadowPos)
+      add(
+        'tp1',
+        exec.tp1,
+        '◐ TP1 · 50%',
+        'tp1',
+        70,
+        `+1.50R${pos && !pos.isShadow && pos.riskAmount ? ` · ${formatAccountMoney(0.75 * pos.riskAmount, currency, { signed: true })}` : ''}`,
+      );
+    if (overlays.slTp && target != null) {
+      const r = risk > 0 && entry != null && sign ? (sign * (target - entry)) / risk : null;
+      const metric =
+        r == null
+          ? undefined
+          : `${r > 0 ? '+' : ''}${r.toFixed(2)}R${pos && !pos.isShadow && pos.riskAmount ? ` · ${formatAccountMoney(r * pos.riskAmount, currency, { signed: true })}` : ''}`;
+      add(
+        'tp',
+        target,
+        isShadowPos
+          ? '◎ SHADOW TP (KHÔNG VÀO TIỀN)'
+          : `◎ ${exec?.tp_source === 'structure' ? 'TP CẢN' : exec?.tp_source === 'fallback_2r' ? 'TP 2R' : 'TP'}`,
+        isShadowPos ? 'shadow' : 'tp',
+        80,
+        metric,
+      );
+    } else if (overlays.slTp)
+      add(
+        'channel',
+        evaluation.exitChannelLevel,
+        evaluation.exitChannelLabel ?? 'TP Kênh 10',
+        isShadowPos ? 'shadow' : 'tp',
+        80,
+      );
+    if (overlays.structureLevel && exec?.nearest_obstacle != null)
+      add(
+        'obstacle',
+        exec.nearest_obstacle,
+        `═ CẢN H4/D1${exec.room_to_run_r != null ? ` | ${exec.room_to_run_r.toFixed(2)}R` : ''}`,
+        'obstacle',
+        60,
+      );
     return items;
   }, [coordTick, activePositionOverlay, evaluation, overlays, pair, ghostLines]);
 
   const fibZoneData = useMemo(
-    () => (layers.fibZone || layers.confluenceZone ? computeFibZone(candles, evaluation.side) : null),
+    () =>
+      layers.fibZone || layers.confluenceZone ? computeFibZone(candles, evaluation.side) : null,
     [candles, evaluation.side, layers.confluenceZone, layers.fibZone],
   );
 
@@ -986,7 +1138,16 @@ export function WorkspaceChartCanvas({
       };
     }
     return null;
-  }, [activePositionOverlay?.entry, candles, evaluation.entry, evaluation.side, evaluation.state, focusMarkerLabel, focusTimestamp, timeframe]);
+  }, [
+    activePositionOverlay?.entry,
+    candles,
+    evaluation.entry,
+    evaluation.side,
+    evaluation.state,
+    focusMarkerLabel,
+    focusTimestamp,
+    timeframe,
+  ]);
 
   signalAnchorTimeRef.current = signalAnchor?.time ?? null;
 
@@ -1056,7 +1217,15 @@ export function WorkspaceChartCanvas({
       : [];
 
     // 3. Fib Zone
-    let fibRect: { x: number; y: number; w: number; h: number; y50: number; y618: number; label: string } | null = null;
+    let fibRect: {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      y50: number;
+      y618: number;
+      label: string;
+    } | null = null;
     if (layers.fibZone && fibZoneData) {
       const y50 = toY(fibZoneData.fib50);
       const y618 = toY(fibZoneData.fib618);
@@ -1131,7 +1300,13 @@ export function WorkspaceChartCanvas({
       const trailPrice = activeEntryPx + posSign * trailR * riskDist;
       const yTrail = toY(trailPrice);
       if (yTrail !== null && yTrail > 8 && yTrail < height - 26) {
-        const xStart = Math.max(0, Math.min(plotRight - 80, (signalAnchor ? toX(signalAnchor.time) : null) ?? plotRight * 0.45));
+        const xStart = Math.max(
+          0,
+          Math.min(
+            plotRight - 80,
+            (signalAnchor ? toX(signalAnchor.time) : null) ?? plotRight * 0.45,
+          ),
+        );
         trailLine = {
           xStart,
           y: yTrail,
@@ -1141,13 +1316,20 @@ export function WorkspaceChartCanvas({
     }
 
     // 7. Room-to-Run Zone
-    let rtrCorridor: { x: number; w: number; yEntry: number; yObs: number; label: string } | null = null;
+    let rtrCorridor: { x: number; w: number; yEntry: number; yObs: number; label: string } | null =
+      null;
     if (layers.roomToRun && activeEntryPx !== null) {
       const obstaclePx = exec?.nearest_obstacle ?? evaluation.target;
       if (obstaclePx !== null && Number.isFinite(obstaclePx)) {
         const yEntry = toY(activeEntryPx);
         const yObs = toY(obstaclePx);
-        if (yEntry !== null && yObs !== null && Math.abs(yEntry - yObs) > 8 && Math.max(yEntry, yObs) >= 8 && Math.min(yEntry, yObs) <= height - 26) {
+        if (
+          yEntry !== null &&
+          yObs !== null &&
+          Math.abs(yEntry - yObs) > 8 &&
+          Math.max(yEntry, yObs) >= 8 &&
+          Math.min(yEntry, yObs) <= height - 26
+        ) {
           const corridorW = 10;
           const x = Math.max(12, plotRight - (width < 520 ? 150 : 200) - 34);
           const rVal =
@@ -1158,10 +1340,7 @@ export function WorkspaceChartCanvas({
             w: corridorW,
             yEntry,
             yObs,
-            label:
-              rVal !== null
-                ? `RTR ${rVal.toFixed(2)}R`
-                : 'RTR',
+            label: rVal !== null ? `RTR ${rVal.toFixed(2)}R` : 'RTR',
           };
         }
       }
@@ -1243,12 +1422,33 @@ export function WorkspaceChartCanvas({
       const chip = rtrChipRef.current;
       if (chart && chip) {
         const rect = chart.getBoundingClientRect();
-        const obstacles = Array.from(chart.parentElement?.querySelectorAll('[data-price-label], [aria-label="Thẻ vị thế trên biểu đồ"] button, [aria-label="Bảng điều khiển lớp biểu đồ"]') ?? [])
+        const obstacles = Array.from(
+          chart.parentElement?.querySelectorAll(
+            '[data-price-label], [aria-label="Thẻ vị thế trên biểu đồ"] button, [aria-label="Bảng điều khiển lớp biểu đồ"]',
+          ) ?? [],
+        )
           .map((element) => element.getBoundingClientRect())
           .filter((item) => item.width > 0 && item.height > 0)
-          .map((item) => ({ x: item.left - rect.left, y: item.top - rect.top, width: item.width, height: item.height }));
-        const anchor = { x: Math.max(0, corridor.x - 78), y: Math.max(0, Math.abs(corridor.yEntry - corridor.yObs) < 22 ? Math.min(corridor.yEntry, corridor.yObs) - 21 : (corridor.yEntry + corridor.yObs) / 2 - 9) };
-        const point = placeChartChip(anchor, { width: projectedOverlays.plotRight - 4, height: projectedOverlays.height - 26 }, obstacles);
+          .map((item) => ({
+            x: item.left - rect.left,
+            y: item.top - rect.top,
+            width: item.width,
+            height: item.height,
+          }));
+        const anchor = {
+          x: Math.max(0, corridor.x - 78),
+          y: Math.max(
+            0,
+            Math.abs(corridor.yEntry - corridor.yObs) < 22
+              ? Math.min(corridor.yEntry, corridor.yObs) - 21
+              : (corridor.yEntry + corridor.yObs) / 2 - 9,
+          ),
+        };
+        const point = placeChartChip(
+          anchor,
+          { width: projectedOverlays.plotRight - 4, height: projectedOverlays.height - 26 },
+          obstacles,
+        );
         const position = point ?? anchor;
         chip.setAttribute('transform', `translate(${position.x}, ${position.y})`);
         chip.style.visibility = 'visible';
@@ -1266,7 +1466,15 @@ export function WorkspaceChartCanvas({
         className={`w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas transition-[height] duration-200 ${resolvedHeight}`}
         aria-label={`Biểu đồ nến ${pair.display}`}
       />
-      {projectedOverlays && <ChartPriceLabelRail items={priceTags} width={projectedOverlays.width} height={projectedOverlays.height} plotRight={projectedOverlays.plotRight} light={document.documentElement.getAttribute('data-theme') === 'light'} />}
+      {projectedOverlays && (
+        <ChartPriceLabelRail
+          items={priceTags}
+          width={projectedOverlays.width}
+          height={projectedOverlays.height}
+          plotRight={projectedOverlays.plotRight}
+          light={document.documentElement.getAttribute('data-theme') === 'light'}
+        />
+      )}
       {projectedOverlays && (
         <svg
           className="pointer-events-none absolute inset-0 z-[5] h-full w-full overflow-hidden"
@@ -1342,114 +1550,122 @@ export function WorkspaceChartCanvas({
           )}
 
           {/* 3. Fib Zone (0.50–0.618, info/20%) */}
-          {projectedOverlays.fibRect && (() => {
-            const fibPillW = Math.ceil(projectedOverlays.fibRect.label.length * 6.2 + 16);
-            const fibPillX = Math.max(
-              8,
-              Math.min(projectedOverlays.fibRect.x + 8, projectedOverlays.plotRight - fibPillW - 6),
-            );
-            const fibPillY = projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 - 9;
-            return (
-              <g>
-                <title>{projectedOverlays.fibRect.label}</title>
-                <rect
-                  x={projectedOverlays.fibRect.x}
-                  y={projectedOverlays.fibRect.y}
-                  width={projectedOverlays.fibRect.w}
-                  height={projectedOverlays.fibRect.h}
-                  fill="rgba(56, 189, 248, 0.20)"
-                />
-                <line
-                  x1={projectedOverlays.fibRect.x}
-                  y1={projectedOverlays.fibRect.y50}
-                  x2={projectedOverlays.plotRight}
-                  y2={projectedOverlays.fibRect.y50}
-                  stroke="#38bdf8"
-                  strokeWidth={1.2}
-                  strokeDasharray="5 3"
-                  opacity={0.85}
-                />
-                <line
-                  x1={projectedOverlays.fibRect.x}
-                  y1={projectedOverlays.fibRect.y618}
-                  x2={projectedOverlays.plotRight}
-                  y2={projectedOverlays.fibRect.y618}
-                  stroke="#38bdf8"
-                  strokeWidth={1.2}
-                  strokeDasharray="5 3"
-                  opacity={0.85}
-                />
-                <rect
-                  x={fibPillX}
-                  y={fibPillY}
-                  width={fibPillW}
-                  height={18}
-                  rx={4}
-                  fill="#082f49"
-                  stroke="#16496e"
-                  strokeWidth={1}
-                  opacity={0.95}
-                />
-                <text
-                  x={fibPillX + 7}
-                  y={fibPillY + 12.5}
-                  fill="#7dd3fc"
-                  fontFamily="JetBrains Mono, monospace"
-                  fontSize={10}
-                  fontWeight={700}
-                >
-                  {projectedOverlays.fibRect.label}
-                </text>
-              </g>
-            );
-          })()}
+          {projectedOverlays.fibRect &&
+            (() => {
+              const fibPillW = Math.ceil(projectedOverlays.fibRect.label.length * 6.2 + 16);
+              const fibPillX = Math.max(
+                8,
+                Math.min(
+                  projectedOverlays.fibRect.x + 8,
+                  projectedOverlays.plotRight - fibPillW - 6,
+                ),
+              );
+              const fibPillY = projectedOverlays.fibRect.y + projectedOverlays.fibRect.h / 2 - 9;
+              return (
+                <g>
+                  <title>{projectedOverlays.fibRect.label}</title>
+                  <rect
+                    x={projectedOverlays.fibRect.x}
+                    y={projectedOverlays.fibRect.y}
+                    width={projectedOverlays.fibRect.w}
+                    height={projectedOverlays.fibRect.h}
+                    fill="rgba(56, 189, 248, 0.20)"
+                  />
+                  <line
+                    x1={projectedOverlays.fibRect.x}
+                    y1={projectedOverlays.fibRect.y50}
+                    x2={projectedOverlays.plotRight}
+                    y2={projectedOverlays.fibRect.y50}
+                    stroke="#38bdf8"
+                    strokeWidth={1.2}
+                    strokeDasharray="5 3"
+                    opacity={0.85}
+                  />
+                  <line
+                    x1={projectedOverlays.fibRect.x}
+                    y1={projectedOverlays.fibRect.y618}
+                    x2={projectedOverlays.plotRight}
+                    y2={projectedOverlays.fibRect.y618}
+                    stroke="#38bdf8"
+                    strokeWidth={1.2}
+                    strokeDasharray="5 3"
+                    opacity={0.85}
+                  />
+                  <rect
+                    x={fibPillX}
+                    y={fibPillY}
+                    width={fibPillW}
+                    height={18}
+                    rx={4}
+                    fill="#082f49"
+                    stroke="#16496e"
+                    strokeWidth={1}
+                    opacity={0.95}
+                  />
+                  <text
+                    x={fibPillX + 7}
+                    y={fibPillY + 12.5}
+                    fill="#7dd3fc"
+                    fontFamily="JetBrains Mono, monospace"
+                    fontSize={10}
+                    fontWeight={700}
+                  >
+                    {projectedOverlays.fibRect.label}
+                  </text>
+                </g>
+              );
+            })()}
 
           {/* 4. Confluence Zone (violet/15%) */}
-          {projectedOverlays.confRect && (() => {
-            const confPillW = Math.ceil(projectedOverlays.confRect.label.length * 6.2 + 16);
-            const confPillX = Math.max(
-              8,
-              Math.min(projectedOverlays.confRect.x + 6, projectedOverlays.plotRight - confPillW - 6),
-            );
-            const confPillY = Math.max(8, projectedOverlays.confRect.y - 22);
-            return (
-              <g>
-                <title>{projectedOverlays.confRect.label}</title>
-                <rect
-                  x={projectedOverlays.confRect.x}
-                  y={projectedOverlays.confRect.y}
-                  width={projectedOverlays.confRect.w}
-                  height={projectedOverlays.confRect.h}
-                  rx={5}
-                  fill="rgba(167, 139, 250, 0.15)"
-                  stroke="#a78bfa"
-                  strokeWidth={1.4}
-                  strokeDasharray="4 2"
-                />
-                <rect
-                  x={confPillX}
-                  y={confPillY}
-                  width={confPillW}
-                  height={18}
-                  rx={4}
-                  fill="#1e1338"
-                  stroke="#a78bfa"
-                  strokeWidth={1}
-                  opacity={0.96}
-                />
-                <text
-                  x={confPillX + 7}
-                  y={confPillY + 12.5}
-                  fill="#ede9fe"
-                  fontFamily="JetBrains Mono, monospace"
-                  fontSize={10}
-                  fontWeight={700}
-                >
-                  {projectedOverlays.confRect.label}
-                </text>
-              </g>
-            );
-          })()}
+          {projectedOverlays.confRect &&
+            (() => {
+              const confPillW = Math.ceil(projectedOverlays.confRect.label.length * 6.2 + 16);
+              const confPillX = Math.max(
+                8,
+                Math.min(
+                  projectedOverlays.confRect.x + 6,
+                  projectedOverlays.plotRight - confPillW - 6,
+                ),
+              );
+              const confPillY = Math.max(8, projectedOverlays.confRect.y - 22);
+              return (
+                <g>
+                  <title>{projectedOverlays.confRect.label}</title>
+                  <rect
+                    x={projectedOverlays.confRect.x}
+                    y={projectedOverlays.confRect.y}
+                    width={projectedOverlays.confRect.w}
+                    height={projectedOverlays.confRect.h}
+                    rx={5}
+                    fill="rgba(167, 139, 250, 0.15)"
+                    stroke="#a78bfa"
+                    strokeWidth={1.4}
+                    strokeDasharray="4 2"
+                  />
+                  <rect
+                    x={confPillX}
+                    y={confPillY}
+                    width={confPillW}
+                    height={18}
+                    rx={4}
+                    fill="#1e1338"
+                    stroke="#a78bfa"
+                    strokeWidth={1}
+                    opacity={0.96}
+                  />
+                  <text
+                    x={confPillX + 7}
+                    y={confPillY + 12.5}
+                    fill="#ede9fe"
+                    fontFamily="JetBrains Mono, monospace"
+                    fontSize={10}
+                    fontWeight={700}
+                  >
+                    {projectedOverlays.confRect.label}
+                  </text>
+                </g>
+              );
+            })()}
 
           {/* 5. Key Level / Structure Pivot (warn dashed) */}
           {projectedOverlays.keyLines.map((lvl, idx) => (
@@ -1493,9 +1709,14 @@ export function WorkspaceChartCanvas({
             <g>
               <rect
                 x={projectedOverlays.rtrCorridor.x}
-                y={Math.min(projectedOverlays.rtrCorridor.yEntry, projectedOverlays.rtrCorridor.yObs)}
+                y={Math.min(
+                  projectedOverlays.rtrCorridor.yEntry,
+                  projectedOverlays.rtrCorridor.yObs,
+                )}
                 width={projectedOverlays.rtrCorridor.w}
-                height={Math.abs(projectedOverlays.rtrCorridor.yEntry - projectedOverlays.rtrCorridor.yObs)}
+                height={Math.abs(
+                  projectedOverlays.rtrCorridor.yEntry - projectedOverlays.rtrCorridor.yObs,
+                )}
                 rx={4}
                 fill="url(#rtrBearToBullGrad)"
                 stroke="#10b981"
@@ -1503,28 +1724,28 @@ export function WorkspaceChartCanvas({
                 strokeDasharray="3 3"
               />
               <g ref={rtrChipRef} data-rtr-chip style={{ visibility: 'hidden' }}>
-              <rect
-                x={0}
-                y={0}
-                width={74}
-                height={18}
-                rx={4}
-                fill="#022c22"
-                stroke="#17523b"
-                strokeWidth={1}
-                opacity={0.96}
-              />
-              <text
-                x={37}
-                y={12.5}
-                textAnchor="middle"
-                fill="#6ee7b7"
-                fontFamily="JetBrains Mono, monospace"
-                fontSize={10}
-                fontWeight={700}
-              >
-                {projectedOverlays.rtrCorridor.label}
-              </text>
+                <rect
+                  x={0}
+                  y={0}
+                  width={74}
+                  height={18}
+                  rx={4}
+                  fill="#022c22"
+                  stroke="#17523b"
+                  strokeWidth={1}
+                  opacity={0.96}
+                />
+                <text
+                  x={37}
+                  y={12.5}
+                  textAnchor="middle"
+                  fill="#6ee7b7"
+                  fontFamily="JetBrains Mono, monospace"
+                  fontSize={10}
+                  fontWeight={700}
+                >
+                  {projectedOverlays.rtrCorridor.label}
+                </text>
               </g>
             </g>
           )}
@@ -1674,12 +1895,25 @@ export function WorkspaceChartCanvas({
       {inspectTarget && onCloseInspect && (
         <SignalInspectPopover target={inspectTarget} onClose={onCloseInspect} />
       )}
+      {activePositionOverlay?.isShadow && (
+        <div
+          data-shadow-inspect-banner
+          role="status"
+          className="pointer-events-none absolute top-2.5 left-1/2 z-20 max-w-[calc(100%-2rem)] -translate-x-1/2 truncate rounded-md border border-dashed border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] px-2.5 py-1 font-mono text-[10.5px] font-bold tracking-wide text-[var(--env-shadow-fg)] shadow-md backdrop-blur-xs"
+        >
+          CHẾ ĐỘ ĐỐI CHỨNG SHADOW · KHÔNG VÀO TIỀN THẬT
+        </div>
+      )}
       {loadingMore && (
         <div
           role="status"
           className="pointer-events-none absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1.5 rounded-md border border-border-base bg-surface-1/90 px-2.5 py-1 font-mono text-[11px] font-medium text-text-secondary shadow-md"
         >
-          <RefreshCw size={12} className="animate-spin text-[var(--env-demo-fg)]" aria-hidden="true" />
+          <RefreshCw
+            size={12}
+            className="animate-spin text-[var(--env-demo-fg)]"
+            aria-hidden="true"
+          />
           <span>Đang tải thêm nến cũ…</span>
         </div>
       )}
@@ -1711,9 +1945,7 @@ export function WorkspaceChartCanvas({
                   }`}
                 />
                 <span>{g.label}</span>
-                <span className="text-text-muted">
-                  @ {formatPairPrice(g.price, pair.decimals)}
-                </span>
+                <span className="text-text-muted">@ {formatPairPrice(g.price, pair.decimals)}</span>
                 {nearActiveEntry && (
                   <span className="rounded bg-surface-2 px-1 py-0.5 text-[10px] text-text-secondary">
                     sát Entry
@@ -1725,7 +1957,10 @@ export function WorkspaceChartCanvas({
         </div>
       )}
       {overlays.entryZone && clusteredTags.length > 0 && (
-        <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-label="Thẻ vị thế trên biểu đồ">
+        <div
+          className="pointer-events-none absolute inset-0 overflow-hidden"
+          aria-label="Thẻ vị thế trên biểu đồ"
+        >
           <svg
             className="pointer-events-none absolute inset-0 h-full w-full stroke-text-muted opacity-60 [stroke-dasharray:2_3]"
             aria-hidden="true"

@@ -1,17 +1,7 @@
 import { ChevronDown, Eye, History, Pin, RotateCcw, X } from 'lucide-react';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { STRATEGIES, formatPairPrice } from '../../lib/brain-data';
-import {
-  formatOrderTimestamp,
-  normalizeOrderStatusGroup,
-} from '../../lib/f4-data';
+import { formatOrderTimestamp, normalizeOrderStatusGroup } from '../../lib/f4-data';
 import type { UnifiedPair } from '../../lib/shell-config';
 import {
   formatDateTime,
@@ -26,6 +16,7 @@ export interface PinnedExternalChip {
   key: string;
   label: string;
   tone: 'ok' | 'warn' | 'err' | 'info' | 'idle';
+  isShadow?: boolean;
 }
 
 interface OrderQuickSwitcherBarProps {
@@ -68,9 +59,10 @@ export function formatShortUtcTime(
   return formatShortRelativeTime(unixSec, mode, { timeZone });
 }
 
-export function resolveOrderLiveR(
-  order: UnifiedOrderRow,
-): { value: number | null; isFloating: boolean } {
+export function resolveOrderLiveR(order: UnifiedOrderRow): {
+  value: number | null;
+  isFloating: boolean;
+} {
   if (typeof order.r_multiple === 'number' && Number.isFinite(order.r_multiple)) {
     return { value: order.r_multiple, isFloating: false };
   }
@@ -80,35 +72,36 @@ export function resolveOrderLiveR(
   return { value: null, isFloating: false };
 }
 
+function isShadowRow(order: UnifiedOrderRow): boolean {
+  return (order.environment ?? '').toLowerCase() === 'shadow' || Boolean(order.is_shadow_tracking);
+}
+
 function orderEnvShortLabel(order: UnifiedOrderRow): string {
-  if (order.environment === 'shadow') return 'Shadow';
+  if (isShadowRow(order)) return 'Shadow';
   return (order.environment ?? 'ORDER').toUpperCase();
 }
 
-function formatPillLabel(
+export function formatPillLabel(
   order: UnifiedOrderRow,
-  mode: TimezoneMode = 'utc',
-  timeZone?: string,
+  _mode: TimezoneMode = 'utc',
+  _timeZone?: string,
 ): string {
   const envLabel = orderEnvShortLabel(order);
   const strat = shortStrategyName(order.strategy);
-  const timeTxt = formatShortUtcTime(order.opened_at, mode, timeZone);
   const sideTxt = order.side ? order.side.toUpperCase() : '';
   const { value } = resolveOrderLiveR(order);
-  const rTxt =
-    value !== null ? ` (${value > 0 ? '+' : ''}${value.toFixed(2)}R)` : '';
-  if (order.environment === 'shadow') {
-    const idShort = order.ticket ? `#${order.ticket.slice(0, 4)}` : '';
-    return `${envLabel} ${idShort} · ${timeTxt}${rTxt}`.trim();
+  const rTxt = value !== null ? ` (${value > 0 ? '+' : ''}${value.toFixed(2)}R)` : '';
+  if (isShadowRow(order)) {
+    return `${envLabel} · ${strat}${sideTxt ? ` ${sideTxt}` : ''}${rTxt}`
+      .replace(/\s+/g, ' ')
+      .trim();
   }
   const ticketTxt = order.ticket ? `#${order.ticket}` : '';
   return `${envLabel} ${ticketTxt} · ${strat} ${sideTxt}${rTxt}`.replace(/\s+/g, ' ').trim();
 }
 
-function orderChipTone(
-  order: UnifiedOrderRow,
-): 'ok' | 'warn' | 'err' | 'info' | 'idle' {
-  if (order.environment !== 'shadow') {
+function orderChipTone(order: UnifiedOrderRow): 'ok' | 'warn' | 'err' | 'info' | 'idle' {
+  if (!isShadowRow(order)) {
     const { value } = resolveOrderLiveR(order);
     if (value !== null && value < 0) return 'warn';
     return 'ok';
@@ -118,10 +111,14 @@ function orderChipTone(
   return 'info';
 }
 
-function toneClasses(
-  tone: 'ok' | 'warn' | 'err' | 'info' | 'idle',
-  active: boolean,
-): string {
+function shadowPillClasses(active: boolean): string {
+  if (active) {
+    return 'border-dashed border-[var(--env-shadow-fg)] bg-[var(--env-shadow-bg)] text-[var(--env-shadow-fg)] font-semibold';
+  }
+  return 'border-dashed border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)]/50 text-[var(--env-shadow-fg)] hover:border-[var(--env-shadow-fg)] hover:bg-[var(--env-shadow-bg)]';
+}
+
+function toneClasses(tone: 'ok' | 'warn' | 'err' | 'info' | 'idle', active: boolean): string {
   if (!active) {
     return 'border-border-base bg-surface-1 text-text-secondary hover:border-border-active hover:bg-surface-2 hover:text-text-primary';
   }
@@ -146,6 +143,11 @@ export function isOrderCurrentlyDisplayed(
 ): boolean {
   if (activeSelectionKey !== null) {
     return order.id === activeSelectionKey;
+  }
+  // At latest candle (activeSelectionKey === null), Shadow orders are never the primary displayed position,
+  // so keep them eligible for subtle dashed ghost lines and otherActiveCount.
+  if (isShadowRow(order)) {
+    return false;
   }
   if (!activeDisplayedTraceId || !order.trace_id) {
     return false;
@@ -242,15 +244,16 @@ export function OrderQuickSwitcherBar({
   const [closedWindow, setClosedWindow] = useState<ClosedWindow>('7d');
   const [closedType, setClosedType] = useState<ClosedTypeFilter>('all');
 
-  const { activeOrders, closedOrders } = useMemo(
-    () => classifyPairOrders(orders),
-    [orders],
-  );
+  const { activeOrders, closedOrders } = useMemo(() => classifyPairOrders(orders), [orders]);
 
   const [visibleCount, setVisibleCount] = useState<number>(activeOrders.length);
 
   const latestClosedDisplay = useMemo(
-    () => formatDateTime(latestClosedUtcIso, tzMode, { timeZone: activeTimeZone, fallback: latestClosedUtcIso }),
+    () =>
+      formatDateTime(latestClosedUtcIso, tzMode, {
+        timeZone: activeTimeZone,
+        fallback: latestClosedUtcIso,
+      }),
     [activeTimeZone, latestClosedUtcIso, tzMode],
   );
 
@@ -284,6 +287,7 @@ export function OrderQuickSwitcherBar({
         key: overflowDisplacedActive.id,
         label: formatPillLabel(overflowDisplacedActive, tzMode, activeTimeZone),
         tone: orderChipTone(overflowDisplacedActive),
+        isShadow: isShadowRow(overflowDisplacedActive),
       };
     }
     return null;
@@ -384,17 +388,12 @@ export function OrderQuickSwitcherBar({
     (win: ClosedWindow) => {
       const span = win === '24h' ? 86400 : win === '7d' ? 7 * 86400 : 30 * 86400;
       const cutoff = referenceNowSec - span;
-      return closedOrders.filter(
-        (o) => (o.closed_at ?? o.opened_at ?? 0) >= cutoff,
-      );
+      return closedOrders.filter((o) => (o.closed_at ?? o.opened_at ?? 0) >= cutoff);
     },
     [closedOrders, referenceNowSec],
   );
 
-  const closed7dCount = useMemo(
-    () => filterClosedByWindow('7d').length,
-    [filterClosedByWindow],
-  );
+  const closed7dCount = useMemo(() => filterClosedByWindow('7d').length, [filterClosedByWindow]);
 
   const visibleClosedRows = useMemo(() => {
     return filterClosedByWindow(closedWindow)
@@ -435,7 +434,7 @@ export function OrderQuickSwitcherBar({
     <div
       ref={rootRef}
       aria-label={`Thanh chuyển nhanh lệnh đang chạy và lịch sử ${pair.display}`}
-      className="relative rounded-lg border border-border-base bg-surface-2/55 p-2 text-xs"
+      className="relative scroll-mt-44 scroll-mb-24 rounded-lg border border-border-base bg-surface-2/55 p-2 text-xs md:scroll-mt-20 md:scroll-mb-4 [&_button]:scroll-mt-44 [&_button]:scroll-mb-24 md:[&_button]:scroll-mt-20 md:[&_button]:scroll-mb-4"
     >
       {/* Hidden offscreen measurer matching real responsive pill dimensions without expanding page width */}
       <div
@@ -467,9 +466,7 @@ export function OrderQuickSwitcherBar({
           className="inline-flex min-h-[30px] min-w-[76px] max-w-[165px] shrink items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold sm:max-w-[230px]"
         >
           <Pin size={11} />
-          <span className="truncate">
-            {activePinnedChip?.label ?? '📌 Đang xem bản ghi cũ'}
-          </span>
+          <span className="truncate">{activePinnedChip?.label ?? '📌 Đang xem bản ghi cũ'}</span>
           <X size={11} />
         </span>
         {activeOrders.map((_, idx) => {
@@ -521,6 +518,7 @@ export function OrderQuickSwitcherBar({
 
           {activeOrders.slice(0, visibleCount).map((order) => {
             const isSelected = order.id === activeSelectionKey;
+            const isShadow = isShadowRow(order);
             const tone = orderChipTone(order);
             return (
               <button
@@ -531,7 +529,9 @@ export function OrderQuickSwitcherBar({
                   onSelectOrder(order);
                 }}
                 aria-pressed={isSelected}
-                className={`inline-flex min-h-[30px] shrink-0 items-center rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors ${toneClasses(tone, isSelected)}`}
+                className={`inline-flex min-h-[30px] shrink-0 items-center rounded-full border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors ${
+                  isShadow ? shadowPillClasses(isSelected) : toneClasses(tone, isSelected)
+                }`}
               >
                 {formatPillLabel(order, tzMode, activeTimeZone)}
               </button>
@@ -540,7 +540,11 @@ export function OrderQuickSwitcherBar({
 
           {activePinnedChip && (
             <span
-              className={`inline-flex min-h-[30px] min-w-[76px] max-w-[165px] shrink items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] sm:max-w-[230px] ${toneClasses(activePinnedChip.tone, true)}`}
+              className={`inline-flex min-h-[30px] min-w-[76px] max-w-[165px] shrink items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] sm:max-w-[230px] ${
+                activePinnedChip.isShadow
+                  ? shadowPillClasses(true)
+                  : toneClasses(activePinnedChip.tone, true)
+              }`}
               title={activePinnedChip.label}
             >
               <Pin size={11} className="shrink-0" aria-hidden="true" />
@@ -562,9 +566,7 @@ export function OrderQuickSwitcherBar({
           {overflowOrders.length > 0 && (
             <button
               type="button"
-              onClick={() =>
-                setPopoverMode((prev) => (prev === 'overflow' ? null : 'overflow'))
-              }
+              onClick={() => setPopoverMode((prev) => (prev === 'overflow' ? null : 'overflow'))}
               aria-expanded={popoverMode === 'overflow'}
               className={`inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
                 popoverMode === 'overflow'
@@ -598,9 +600,7 @@ export function OrderQuickSwitcherBar({
               <span>Vạch mờ đang chạy ({otherActiveCount})</span>
             </label>
           ) : (
-            <span className="text-[11px] text-text-muted xl:hidden">
-              {pair.display}
-            </span>
+            <span className="text-[11px] text-text-muted xl:hidden">{pair.display}</span>
           )}
 
           <div className="flex items-center gap-1.5">
@@ -619,9 +619,7 @@ export function OrderQuickSwitcherBar({
             )}
             <button
               type="button"
-              onClick={() =>
-                setPopoverMode((prev) => (prev === 'closed' ? null : 'closed'))
-              }
+              onClick={() => setPopoverMode((prev) => (prev === 'closed' ? null : 'closed'))}
               aria-expanded={popoverMode === 'closed'}
               className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
                 popoverMode === 'closed'
@@ -630,9 +628,7 @@ export function OrderQuickSwitcherBar({
               }`}
             >
               <History size={12} aria-hidden="true" />
-              <span className="hidden sm:inline">
-                Đã đóng gần đây ({closed7dCount})
-              </span>
+              <span className="hidden sm:inline">Đã đóng gần đây ({closed7dCount})</span>
               <span className="sm:hidden">Đã đóng ({closed7dCount})</span>
               <ChevronDown size={12} aria-hidden="true" />
             </button>
@@ -679,18 +675,25 @@ export function OrderQuickSwitcherBar({
                   }`}
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <span className="rounded border border-border-base bg-surface-1 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-text-primary">
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
+                        isShadowRow(order)
+                          ? 'border-dashed border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] text-[var(--env-shadow-fg)]'
+                          : 'border-border-base bg-surface-1 text-text-primary'
+                      }`}
+                    >
                       {orderEnvShortLabel(order)}
                     </span>
-                    <span className="font-mono font-semibold text-text-primary">
-                      #{order.ticket ?? order.id.slice(0, 8)}
-                    </span>
+                    {!isShadowRow(order) && (
+                      <span className="font-mono font-semibold text-text-primary">
+                        #{order.ticket ?? order.id.slice(0, 8)}
+                      </span>
+                    )}
                     <span className="font-mono text-text-muted">
                       {formatShortUtcTime(order.opened_at, tzMode, activeTimeZone)}
                     </span>
                     <span className="text-text-secondary">
-                      {shortStrategyName(order.strategy)} ·{' '}
-                      {(order.side ?? '—').toUpperCase()} @{' '}
+                      {shortStrategyName(order.strategy)} · {(order.side ?? '—').toUpperCase()} @{' '}
                       {formatPairPrice(order.entry, pair.decimals)}
                     </span>
                   </div>
@@ -798,22 +801,27 @@ export function OrderQuickSwitcherBar({
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span
                         className={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
-                          order.environment === 'shadow'
-                            ? 'border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] text-[var(--env-shadow-fg)]'
+                          isShadowRow(order)
+                            ? 'border-dashed border-[var(--env-shadow-border)] bg-[var(--env-shadow-bg)] text-[var(--env-shadow-fg)]'
                             : 'border-bull-border bg-bull-bg text-bull'
                         }`}
                       >
                         {orderEnvShortLabel(order)}
                       </span>
-                      <span className="font-mono font-semibold text-text-primary">
-                        #{order.ticket ?? order.id.slice(0, 8)}
-                      </span>
+                      {!isShadowRow(order) && (
+                        <span className="font-mono font-semibold text-text-primary">
+                          #{order.ticket ?? order.id.slice(0, 8)}
+                        </span>
+                      )}
                       <span className="font-mono text-text-muted">
-                        {formatOrderTimestamp(order.closed_at ?? order.opened_at, tzMode, activeTimeZone)}
+                        {formatOrderTimestamp(
+                          order.closed_at ?? order.opened_at,
+                          tzMode,
+                          activeTimeZone,
+                        )}
                       </span>
                       <span className="text-text-secondary">
-                        {shortStrategyName(order.strategy)} ·{' '}
-                        {(order.side ?? '—').toUpperCase()} @{' '}
+                        {shortStrategyName(order.strategy)} · {(order.side ?? '—').toUpperCase()} @{' '}
                         {formatPairPrice(order.entry, pair.decimals)}
                       </span>
                     </div>
@@ -826,9 +834,7 @@ export function OrderQuickSwitcherBar({
                             : 'text-[var(--bear-text)]'
                       }`}
                     >
-                      {rVal !== null
-                        ? `${rVal > 0 ? '+' : ''}${rVal.toFixed(2)}R`
-                        : 'Đã đóng'}
+                      {rVal !== null ? `${rVal > 0 ? '+' : ''}${rVal.toFixed(2)}R` : 'Đã đóng'}
                     </span>
                   </button>
                 );
