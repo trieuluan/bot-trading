@@ -135,6 +135,40 @@ def test_exness_demo_broker_submit_stores_real_position_id():
     assert res["broker_order_id"] == "26731139"
 
 
+def test_exness_leg_keys_comments_and_split_submit(monkeypatch):
+    import re
+
+    key = "a" * 64
+    names = ("main", "tp1", "tp2", "tp3")
+    keys = [ExnessDemoBroker._leg_key(key, name) for name in names]
+    comments = [ExnessDemoBroker._leg_comment(key, name) for name in names]
+    assert keys[0] == key and len(set(keys)) == len(names)
+    assert all(re.fullmatch(r"[0-9a-f]{32}", value) for value in keys[1:])
+    assert keys == [ExnessDemoBroker._leg_key(key, name) for name in names]
+    assert len(set(comments)) == len(names) and all(len(value) <= 32 for value in comments)
+    assert comments[1] == f"{key[:28]}:tp1"
+
+    broker = ExnessDemoBroker(_exness_client(), None, None)
+    sent = []
+    monkeypatch.setattr(broker, "_submit_leg", lambda name, post_key, body, *args: sent.append((name, post_key, body["comment"])) or "101")
+    broker.submit_dynamic(key, "EURUSD", "long", 4000, 1.08, 1.12, 1.13, split=True)
+    assert sent == [("tp1", keys[1], comments[1]), ("main", key, comments[0])]
+
+
+def test_exness_find_order_recognizes_each_leg_comment():
+    key = "b" * 64
+    names = ("main", "tp1", "tp2", "tp3")
+    with db.Session.begin() as session:
+        session.add(RunnerPosition(id="comment-legs", venue="exness", account="30000149831",
+                    symbol="EURUSD", strategy="x", side="long", status="open", size=4000,
+                    entry=1.08, stop=1.07, risk=10, notional=1080, order_id=key,
+                    execution_plan={"exness_legs": {name: {"state": "accepted"} for name in names}}))
+    positions = [{"position_id": str(101 + index), "instrument": "EURUSD", "direction": "buy",
+                  "comment": ExnessDemoBroker._leg_comment(key, name)} for index, name in enumerate(names)]
+    broker = ExnessDemoBroker(_exness_client(positions), None, None)
+    assert broker.find_order(key)["leg_ids"] == {name: str(101 + index) for index, name in enumerate(names)}
+
+
 def test_exness_pending_alert_survives_recovery_and_snapshot_errors():
     with db.Session.begin() as session:
         session.add(RunnerPosition(
@@ -436,8 +470,9 @@ def test_exness_split_stop_after_first_intent_keeps_leg_managed(monkeypatch):
     event = {"id": None, "position_id": "split-intent", "candle_close": at - 10, "timeframe": 14400}
     runner._submit(event, broker, at)
     assert stop_committed.is_set()
-    assert sent == ["split-intent:tp1"]
+    assert sent == [broker._leg_key("split-intent", "tp1")]
     runner.recover("30000149831", broker, at + 5)
+    assert sent == [broker._leg_key("split-intent", "tp1")]
     with db.Session() as s:
         pos = s.get(RunnerPosition, "split-intent")
         assert pos.status == "open" and pos.stop_on_broker

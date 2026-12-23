@@ -289,8 +289,12 @@ class ExnessDemoBroker:
         return next(iter(ids)) if len(ids) == 1 else None
 
     @staticmethod
-    def _tp1_comment(key: str) -> str:
-        return f"{key[:28]}:tp1"
+    def _leg_key(key: str, name: str) -> str:
+        return key if name == "main" else hashlib.sha256(json.dumps([key, name], separators=(",", ":")).encode()).hexdigest()[:32]
+
+    @staticmethod
+    def _leg_comment(key: str, name: str) -> str:
+        return key[:32] if name == "main" else f"{key[:28]}:tp1" if name == "tp1" else ExnessDemoBroker._leg_key(key, name)
 
     def _position_deals(self, pid, start, end, *, refresh=False):
         account = getattr(self.client.api, "account_id", "")
@@ -470,7 +474,7 @@ class ExnessDemoBroker:
                 else:
                     pid = ""
             if not pid or pid.startswith("pending:"):
-                comment = self._tp1_comment(key) if name == "tp1" else key[:32]
+                comment = self._leg_comment(key, name)
                 matches = {str(row["position_id"]) for row in snap["positions"]
                            if row.get("comment") == comment and row.get("position_id")}
                 try:
@@ -721,7 +725,7 @@ class ExnessDemoBroker:
             "volume": format(leg1, "f"),
             "stop_loss_price": fmt_sl,
             "take_profit_price": format(Decimal(str(tp1)).quantize(tick), "f"),
-            "comment": self._tp1_comment(key),
+            "comment": self._leg_comment(key, "tp1"),
         }
         body2 = {
             "instrument": symbol,
@@ -733,7 +737,7 @@ class ExnessDemoBroker:
         if tp2 is not None:
             body2["take_profit_price"] = format(Decimal(str(tp2)).quantize(tick), "f")
 
-        tp1_pid = self._submit_leg("tp1", f"{key}:tp1", body1, intent, accepted)
+        tp1_pid = self._submit_leg("tp1", self._leg_key(key, "tp1"), body1, intent, accepted)
         pid = self._submit_leg("main", key, body2, intent, accepted)
         out = {
             "status": "accepted",

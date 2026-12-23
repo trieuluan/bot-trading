@@ -184,4 +184,4 @@ def test_halt_and_switch_commit_while_exness_post_waits(pg, monkeypatch):
     finally:
         release.set()
         t.join(5)
-    assert not t.is_alive() and sent == ["pg-split:tp1"]
+    assert not t.is_alive() and sent == [broker._leg_key("pg-split", "tp1")]
