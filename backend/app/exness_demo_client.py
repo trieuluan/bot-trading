@@ -254,7 +254,14 @@ class ExnessDemoClient:
         finally:
             self.api.next_request = time.monotonic() + self.api.request_interval
         if response.status_code != 202:
-            raise ExnessError(f"Mutation HTTP {response.status_code}; reconcile before retry", status_code=response.status_code)
+            try:
+                payload = response.json()
+                code = payload.get("code") if isinstance(payload, dict) else None
+                code = code if type(code) is int and 0 <= code <= 999999999 else None
+            except (ValueError, TypeError):
+                code = None
+            raise ExnessError(f"Mutation HTTP {response.status_code}; reconcile before retry",
+                              status_code=response.status_code, broker_code=code)
         try:
             return response.json()
         except ValueError as exc:

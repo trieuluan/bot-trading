@@ -434,3 +434,16 @@ def test_close_transport_timeout_never_claims_not_sent():
         ExnessDemoClient(api).mutate("DELETE", "key", position_id="1", on_submit=lambda _: events.append("intent"),
                                      on_not_sent=lambda: events.append("not_sent"))
     assert events == ["intent"]
+
+
+@pytest.mark.parametrize("payload,expected", [({"code": 3001, "secret": "private"}, 3001),
+                                              ({"code": "3001"}, None), ({"code": True}, None),
+                                              ({"code": -1}, None), ([], None)])
+def test_close_http_error_only_exposes_numeric_code(payload, expected):
+    api = dummy_api()
+    api.client.request.return_value = SimpleNamespace(status_code=400, json=lambda: payload)
+    with pytest.raises(ExnessError) as caught:
+        ExnessDemoClient(api).mutate("DELETE", "key", position_id="1")
+    assert caught.value.status_code == 400
+    assert caught.value.broker_code == expected
+    assert "private" not in str(caught.value)

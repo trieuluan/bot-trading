@@ -760,9 +760,10 @@ def close_position(position_id, reason, broker, now=None):
                 plan["close_attempts"] = records
                 conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
 
-    def outcome(pid, result, status_code=None):
+    def outcome(pid, result, status_code=None, broker_code=None):
         if pid not in attempt_tokens:
             return
+        status_code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
         with _locked(pos["account"]) as conn:
             current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
             plan = dict(current["execution_plan"] or {})
@@ -770,6 +771,8 @@ def close_position(position_id, reason, broker, now=None):
                 return
             records = dict(plan.get("close_attempts") or {})
             records[pid] = {**records.get(pid, {}), "outcome": result, "status_code": status_code}
+            if type(broker_code) is int and 0 <= broker_code <= 999999999:
+                records[pid]["broker_code"] = broker_code
             plan["close_attempts"] = records
             conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
 

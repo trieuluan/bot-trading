@@ -553,3 +553,62 @@ def test_close_known_not_sent_can_retry_unknown_never_retries(monkeypatch, caplo
         assert pos.status == "closing"
         assert pos.execution_plan["close_requested_ids"] == ["101"]
         assert pos.execution_plan["close_attempts"]["101"] == {"submitted_at": at + 1, "outcome": "unknown", "status_code": None}
+
+
+def test_exness_close_keys_cover_all_legs_and_continue_after_failure(monkeypatch):
+    import re
+
+    broker = ExnessDemoBroker(_exness_client(), None, lambda *_: iter(()))
+    found = {"leg_ids": {"main": "101", "tp1": "102", "tp2": "103"},
+             "open_ids": ["101", "102", "103"], "closed": False}
+    lookups, calls = [], []
+    monkeypatch.setattr(broker, "find_order", lambda key: lookups.append(key) or found)
+    def mutate(method, key, **kwargs):
+        calls.append((kwargs["position_id"], key))
+        if kwargs["position_id"] == "102":
+            raise TimeoutError()
+    monkeypatch.setattr(broker.client, "mutate", mutate)
+    for _ in range(2):
+        assert broker.close("a" * 64 + ":close", "EURUSD", "long", 1000)["closed"] is False
+    assert lookups == ["a" * 64] * 4
+    assert calls[:3] == calls[3:]
+    assert [pid for pid, _ in calls[:3]] == ["101", "102", "103"]
+    assert len({key for _, key in calls[:3]}) == 3
+    assert all(re.fullmatch(r"[0-9a-f]{32}", key) for _, key in calls)
+
+
+def test_exness_close_reconciles_two_successful_legs(monkeypatch):
+    broker = ExnessDemoBroker(_exness_client(), None, lambda *_: iter(()))
+    remaining = {"101", "102"}
+    monkeypatch.setattr(broker, "find_order", lambda key: {
+        "leg_ids": {"main": "101", "tp1": "102"}, "open_ids": set(remaining), "closed": not remaining})
+    monkeypatch.setattr(broker.client, "mutate", lambda method, key, **kwargs: remaining.remove(kwargs["position_id"]))
+    assert broker.close("order:close", "EURUSD", "long", 1000)["closed"] is True
+    assert not remaining
+
+
+@pytest.mark.parametrize("status,code", [(400, 3001), (500, None), (202, None), (None, None)])
+def test_exness_close_error_recorded_without_retry_after_restart(monkeypatch, status, code):
+    from backend.app.exness import ExnessError
+
+    at = 1800000000
+    with db.Session.begin() as session:
+        session.add(RunnerPosition(id="close-error", venue="exness", account="30000149831", symbol="EURUSD",
+            strategy="ema_pullback", side="long", status="open", size=1000, entry=1.1, stop=1.08,
+            risk=20, notional=1100, order_id="close-error", broker_order_id="101", opened_at=at))
+    client = _exness_client(positions=[{"position_id": "101"}])
+    calls = []
+    def mutate(method, key, **kwargs):
+        kwargs["on_submit"]({"submitted_at": at})
+        calls.append(key)
+        raise ExnessError("redacted", status_code=status, broker_code=code)
+    monkeypatch.setattr(client, "mutate", mutate)
+    runner.close_position("close-error", "stop", ExnessDemoBroker(client, None, lambda *_: iter(())), at)
+    runner.recover("30000149831", ExnessDemoBroker(client, None, lambda *_: iter(())), at + 1)
+    assert len(calls) == 1
+    with db.Session() as session:
+        position = session.get(RunnerPosition, "close-error")
+        attempt = position.execution_plan["close_attempts"]["101"]
+        assert position.status == "closing"
+        assert attempt == {"submitted_at": at, "outcome": "unknown", "status_code": status,
+                           **({"broker_code": code} if code is not None else {})}

@@ -5,6 +5,8 @@ mutation still needs the EXNESS_* env flags). Neither adds or removes any Live g
 """
 
 import logging
+import hashlib
+import json
 import math
 import time
 from datetime import datetime
@@ -1088,19 +1090,20 @@ class ExnessDemoBroker:
         found = self.find_order(order_key)
         if found is None:
             return {"closed": False}
-        for name, pid in found["leg_ids"].items():
+        for pid in found["leg_ids"].values():
             if pid in found["open_ids"]:
                 kwargs = {"on_submit": lambda submission, pid=pid: intent(pid, submission.get("submitted_at"))} if intent else {}
                 if not_sent:
                     kwargs["on_not_sent"] = lambda pid=pid: not_sent(pid)
                 try:
-                    self.client.mutate("DELETE", key if name == "main" else f"{key}:tp1",
+                    delete_key = hashlib.sha256(json.dumps([key, str(pid)], separators=(",", ":")).encode()).hexdigest()[:32]
+                    self.client.mutate("DELETE", delete_key,
                                        position_id=pid, quote_source=self._quote_source(symbol), **kwargs)
                     if outcome:
                         outcome(pid, "accepted", 202)
                 except Exception as exc:
                     if outcome:
-                        outcome(pid, "unknown", getattr(exc, "status_code", None))
+                        outcome(pid, "unknown", getattr(exc, "status_code", None), getattr(exc, "broker_code", None))
                     # A failed leg must not prevent a protective close attempt on the other leg.
                     continue
         found = self.find_order(order_key) or found
