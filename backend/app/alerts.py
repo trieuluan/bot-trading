@@ -40,7 +40,7 @@ def send_alert(message, parse_mode="HTML"):
     token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat:
         return AlertResult("retry")
-    use_html = parse_mode == "HTML" and "<b>" in message
+    use_html = parse_mode == "HTML" and ("<b>" in message or "<code>" in message)
     request = Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=json.dumps({"chat_id": chat, "text": message, "disable_web_page_preview": True,

@@ -159,8 +159,9 @@ def test_rate_limit_and_connection_retry(monkeypatch):
         assert item.retry_at == 195 and item.attempts == 2
 
 
+@pytest.mark.parametrize("message", ["<b>test &amp; more</b>", "<code>test &amp; more</code>"])
 @pytest.mark.parametrize("description,expected", [("Bad Request: can't parse entities", 2), ("Bad Request: chat not found", 1)])
-def test_only_parse_error_falls_back(monkeypatch, description, expected):
+def test_only_parse_error_falls_back(monkeypatch, description, expected, message):
     from backend.app.alerts import send_alert
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
@@ -169,10 +170,36 @@ def test_only_parse_error_falls_back(monkeypatch, description, expected):
         payloads.append(json.loads(request.data))
         raise HTTPError(request.full_url, 400, "bad", {}, io.BytesIO(json.dumps({"description": description}).encode()))
     monkeypatch.setattr("backend.app.alerts.urlopen", rejection)
-    assert not send_alert("<b>test</b>")
+    assert not send_alert(message)
+    assert payloads[0]["parse_mode"] == "HTML"
     assert len(payloads) == expected
     if expected == 2:
         assert "parse_mode" not in payloads[1]
+        assert payloads[1]["text"] == "test & more"
+
+
+@pytest.mark.parametrize("kind", ["pending", "uncertain", "resolved", "unknown"])
+def test_runner_code_alerts_send_html_and_escape(monkeypatch, kind):
+    from backend.app import alerts, notifications
+    payloads = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "mock")
+    monkeypatch.setattr(alerts, "urlopen", lambda request, **kwargs: payloads.append(json.loads(request.data)) or io.BytesIO(b'{"ok":true}'))
+    monkeypatch.setattr(notifications, "queue", lambda session, key, message: alerts.send_alert(message))
+    pos = {"id": "id<&>", "broker_order_id": "pid<&>", "symbol": "sym<&>", "account": "acct<&>"}
+    if kind == "pending":
+        notifications.notify_runner_pending_alert(None, pos)
+        values = ("id", "sym", "acct")
+    elif kind in ("uncertain", "resolved"):
+        notifications.notify_runner_close_uncertain(None, pos, resolved=kind == "resolved")
+        values = ("id", "pid", "sym", "acct")
+    else:
+        notifications.notify_runner_unknown_position(None, pos["account"], {"position_id": pos["broker_order_id"], "instrument": pos["symbol"]})
+        values = ("pid", "sym", "acct")
+    assert len(payloads) == 1
+    assert payloads[0]["parse_mode"] == "HTML"
+    assert "<b>" not in payloads[0]["text"]
+    assert all(f"<code>{value}&lt;&amp;&gt;</code>" in payloads[0]["text"] for value in values)
 
 
 def test_two_workers_claim_once(monkeypatch):
