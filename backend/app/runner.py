@@ -1105,7 +1105,7 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                     result = _partial(pos, broker, now)
                     if result:
                         out.append(result)
-            elif plan.get("tp1_done") and plan.get("tp1_be_stop") is not None:
+            elif pos["venue"] != "exness" and plan.get("tp1_done") and plan.get("tp1_be_stop") is not None:
                 be_stop = float(plan["tp1_be_stop"])
                 needs_be = (
                     (pos["side"] == "long" and float(pos["stop"]) < be_stop - 1e-9)
@@ -1114,6 +1114,12 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
                 if needs_be:
                     _apply_trailing_stop(pos, be_stop, broker, now=now)
     return out
+
+
+def _tp1_be_stop(pos, plan):
+    direction = 1 if pos["side"] == "long" else -1
+    risk_dist = float(plan.get("risk_dist") or abs(float(pos["entry"]) - float(pos["stop"])))
+    return float(pos["entry"]) + direction * 0.10 * risk_dist
 
 
 def _partial(pos, broker, now, *, recover_only=False):
@@ -1143,9 +1149,7 @@ def _partial(pos, broker, now, *, recover_only=False):
             return None
         if result["status"] != "partial_closed":
             return None
-        direction = 1 if cur["side"] == "long" else -1
-        risk_dist = float(plan.get("risk_dist") or abs(float(cur["entry"]) - float(cur["stop"])))
-        be_stop = float(cur["entry"]) + direction * 0.10 * risk_dist
+        be_stop = _tp1_be_stop(cur, plan)
         plan.update(tp1_done=True, tp1_be_stop=be_stop, partial_realized_net=result.get("realized_net"))
         conn.execute(update(POS).where(POS.c.id == pos["id"]).values(size=float(result["remaining_size"]), execution_plan=plan))
         with OrmSession(bind=conn) as session:
@@ -1240,6 +1244,44 @@ def approve_legacy_position(position_id, broker_pid, broker, now=None):
     return _adopt(ev or {"id": pos["trace_id"]}, pos, found, _now(now))
 
 
+def _recover_exness_tp1(pos, found, broker, now):
+    ids = found.get("leg_ids") or {}
+    main_id, tp1_id = ids.get("main"), ids.get("tp1")
+    if (found.get("complete") is not True or found.get("closed") or not main_id or not tp1_id
+            or main_id == tp1_id or main_id not in (found.get("open_ids") or ())
+            or tp1_id in (found.get("open_ids") or ())):
+        return
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "open")).mappings().first()
+        if not current:
+            return
+        plan = dict(current.get("execution_plan") or {})
+        legs = plan.get("exness_legs") or {}
+        if (not legs.get("main") or not legs.get("tp1")
+                or str(tp1_id) in {str(pid) for pid in plan.get("close_requested_ids") or []}):
+            return
+        if not plan.get("tp1_done"):
+            summary = (found.get("leg_summaries") or {}).get("tp1") or {}
+            if str(summary.get("pid")) != str(tp1_id) or summary.get("tp1_at_target") is not True:
+                return
+            try:
+                risk = float(plan.get("risk_dist") or abs(float(current["entry"]) - float(plan["initial_stop"])))
+                if not math.isfinite(risk) or risk <= 0:
+                    return
+                be_stop = _tp1_be_stop(current, {**plan, "risk_dist": risk})
+                if not math.isfinite(be_stop) or be_stop <= 0:
+                    return
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                return
+            plan.update(tp1_done=True, tp1_be_stop=be_stop)
+            conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
+        be_stop = plan.get("tp1_be_stop")
+        if be_stop is None or plan.get("pending_stop") is not None:
+            return
+        current = {**current, "execution_plan": plan}
+    _apply_trailing_stop(current, be_stop, broker, now=now)
+
+
 def recover(account, broker, now=None, *, entry_context=None):
     """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings/stagings."""
     now = _now(now)
@@ -1294,6 +1336,8 @@ def recover(account, broker, now=None, *, entry_context=None):
                         session.flush()
             except Exception:
                 logging.getLogger(__name__).exception("runner_leg_notification_failed position_id=%s", p["id"])
+        if p["status"] == "open" and p["venue"] == "exness" and found:
+            _recover_exness_tp1(p, found, broker, now)
         if p["status"] == "open" and found and found.get("closed"):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,

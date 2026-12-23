@@ -217,6 +217,23 @@ def _net_pnl_from_deals(deals):
     return sum(v or 0.0 for v in vals)
 
 
+def _tp1_at_target(exit_price, leg, side):
+    try:
+        request = leg.get("request") or {}
+        stop_text = request.get("stop_loss_price")
+        if not isinstance(stop_text, str) or not stop_text.replace(".", "", 1).isdigit():
+            return False
+        digits = len(stop_text.partition(".")[2])
+        if digits > 10 or side not in ("long", "short"):
+            return False
+        tick = Decimal(1).scaleb(-digits)
+        price = positive_decimal(exit_price)
+        target = positive_decimal(request.get("take_profit_price"))
+        return price >= target - tick if side == "long" else price <= target + tick
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+
+
 def _leg_close_reason(exit_price, leg, plan, pid, name, status=None):
     reason = plan.get("notification_close_reason")
     if status == "closing" and pid in (plan.get("close_requested_ids") or []):
@@ -562,6 +579,7 @@ class ExnessDemoBroker:
                         stamps.append(stamp)
                     summaries[name] = {"pid": pid, "volume": volume, "price": exit_price,
                                        "pnl": _net_pnl_from_deals(deals), "missing": missing,
+                                       "tp1_at_target": name == "tp1" and _tp1_at_target(exit_decimal, legs[name], pos.side),
                                        "reason": _leg_close_reason(exit_decimal, legs[name], plan, pid, name, pos.status),
                                        "closed_at": max(stamps) if stamps else None}
                 except Exception:

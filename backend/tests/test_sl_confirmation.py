@@ -387,7 +387,7 @@ def test_split_tp1_broker_order_id_persisted_when_order_history_unavailable():
     assert not runner._apply_trailing_stop(pos, 101.0, broker, now=NOW)
     stop, _, messages = _state()
     assert stop == 90.0
-    assert len(messages) == 1 and "DỜI SL MỘT LEG" in messages[0]
+    assert len(messages) == 1 and "DỜI SL MỘT PHẦN" in messages[0]
 
 
 @pytest.mark.parametrize("bad_case", [
@@ -446,7 +446,7 @@ def test_split_tp1_absent_fails_closed_on_unproven_closure(bad_case):
     assert not runner._apply_trailing_stop(pos, 101.0, broker, now=NOW)
     stop, plan, messages = _state()
     assert stop == 90.0 and plan["current_stop"] == 90.0
-    assert len(messages) == 1 and "MỘT LEG" in messages[0] and "p1" in messages[0]
+    assert len(messages) == 1 and "MỘT PHẦN" in messages[0] and "p1" in messages[0]
     with db.engine.connect() as conn:
         current = conn.execute(select(runner.POS).where(runner.POS.c.id == "sl-test")).mappings().one()
         assert not runner._is_be_locked(current)
@@ -465,8 +465,8 @@ def test_split_snapshot_incomplete_or_stale_is_not_confirmed(side, old, target, 
     assert not runner._apply_trailing_stop(pos, target, broker, now=NOW)
     stop, plan, messages = _state()
     assert stop == old and plan["current_stop"] == old
-    assert len(messages) == 1 and "MỘT LEG" in messages[0] and "p1" in messages[0]
-    assert "Chưa xác nhận bảo vệ toàn vị thế" in messages[0]
+    assert len(messages) == 1 and "MỘT PHẦN" in messages[0] and "p1" in messages[0]
+    assert "chưa xác nhận SL bảo vệ toàn bộ vị thế" in messages[0]
 
 
 def test_split_leg2_patch_error_notifies_leg1_and_deduplicates_on_retry():
