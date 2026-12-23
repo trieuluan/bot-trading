@@ -74,6 +74,40 @@ def notifications():
 def broker_for(client, history=None):
     return ExnessDemoBroker(client, None, history or (lambda *_: iter(())))
 
+@pytest.mark.parametrize("initial_status", ["open", "closing"])
+@pytest.mark.parametrize("proven", [True, False])
+def test_close_position_reports_deal_coverage(initial_status, proven, monkeypatch):
+    make_row()
+    with db.Session.begin() as session:
+        row = session.get(RunnerPosition, "pending")
+        row.status = initial_status
+        row.broker_order_id = "101"
+        row.execution_plan = {"exness_legs": {"main": {"pid": "101", "state": "accepted"}}}
+
+    opened = {**position(), "type": "open", "deal_id": "1", "account_id": ACCOUNT}
+    closed = {**position(), "type": "close", "deal_id": "2", "account_id": ACCOUNT, "profit": "10"}
+    client = Client()
+    client.positions = [position()] if initial_status == "open" else []
+    def mutate(method, key, **kwargs):
+        kwargs["on_submit"]({"submitted_at": AT})
+        client.positions = []
+        client.calls += 1
+        return {}
+    client.mutate = mutate
+    def history(api, kind, start, end):
+        return iter([{"deal": opened}, {"deal": closed}]) if kind == "deals" else iter(())
+    broker = broker_for(client, history)
+    if not proven:
+        monkeypatch.setattr(broker, "_position_deals", lambda *args, **kwargs: [opened])
+    assert runner.close_position("pending", "channel_exit", broker, AT + 20)["status"] == "closed"
+    with db.Session() as session:
+        row = session.get(RunnerPosition, "pending")
+        message = session.get(PaperNotification, "runner:pending:close").message
+        assert row.execution_plan["close_deals_complete"] is proven
+        assert message.startswith("ℹ️ Không phải lỗi" if proven else "⚠️ Cần kiểm tra")
+        assert row.execution_plan["missing_close_costs"] == ["commission", "swap"]
+    assert client.calls == (1 if initial_status == "open" else 0)
+
 
 def test_close_records_deal_time_and_incomplete_costs():
     make_row()
@@ -83,7 +117,8 @@ def test_close_records_deal_time_and_incomplete_costs():
         pos = session.execute(select(runner.POS).where(runner.POS.c.id == "pending")).mappings().one()
     stamp = "2027-01-15T08:00:05.497Z"
     runner._finalize(pos, 70.4, "exness_demo", AT + 10, "broker_exit",
-                     broker_closed_at=AT + 5, deal_time=stamp, missing_close_costs=["commission", "swap"])
+                     broker_closed_at=AT + 5, deal_time=stamp, missing_close_costs=["commission", "swap"],
+                     notification_details={"close_deals_complete": True})
     with db.Session() as session:
         row = session.get(RunnerPosition, "pending")
         assert row.closed_at == AT + 5
@@ -91,6 +126,7 @@ def test_close_records_deal_time_and_incomplete_costs():
         assert row.execution_plan["deal_time"] == stamp
         assert row.execution_plan["close_reconciled_at"] == AT + 10
         assert row.execution_plan["net_pnl_incomplete"] is True
+        assert row.execution_plan["close_deals_complete"] is True
 
 
 def test_unknown_close_alert_once_and_resolved_without_resend():
@@ -157,6 +193,7 @@ def test_broker_deal_missing_costs_and_stop_match():
         return iter([{"deal": opened}, {"deal": closed}]) if kind == "deals" else iter(())
     found = broker_for(Client(), history).find_order("key")
     assert found["missing_close_costs"] == ["commission", "swap"]
+    assert found["close_deals_complete"] is True
     assert found["net_pnl"] == pytest.approx(70.4)
     assert found["deal_time"] == closed["event_time"]
     assert found["inferred_close_reason"] == "broker_stop_match"
@@ -294,7 +331,7 @@ def test_unmatched_position_alert_dedupes_without_claiming_bot_origin():
     with db.Session() as session:
         alerts = session.scalars(select(PaperNotification)).all()
         assert len(alerts) == 1
-        assert "chưa xác định nguồn" in alerts[0].message
+        assert "chưa biết vị thế Exness" in alerts[0].message
         assert "MỞ LỆNH" not in alerts[0].message
 
 
@@ -550,22 +587,26 @@ def test_exness_leg_notification_reconcile(names, first, deal_reason, price_case
     key = f"runner:pending:leg:{first}:close"
     assert set(messages) == {key}
     assert f"#{legs[first]['pid']}" in messages[key]
-    assert "thiếu commission" in messages[key]
-    reason = ("Chạm TP leg" if first == "tp1" else "Chạm SL" if first == "main" else "Khác / chưa xác định") if price_case == "match" else "Khác / chưa xác định"
+    assert "thiếu phí đóng" in messages[key]
+    reason = ("Chạm TP phần lệnh" if first == "tp1" else "Chạm SL" if first == "main" else "Khác / chưa xác định") if price_case == "match" else "Khác / chưa xác định"
     assert reason in messages[key]
-    assert f"Còn giữ {len(names) - 1} leg / {(len(names) - 1) * .01:.2f} lot" in messages[key]
+    assert f"Còn giữ {len(names) - 1} phần / {(len(names) - 1) * .01:.2f} lot" in messages[key]
+    assert "leg" not in messages[key].lower()
+    if first == "main":
+        assert "Phần chính" in messages[key]
     if first == "tp1" and price_case == "match":
         assert messages[key] == (
-            "📉 <b>ĐÓNG LEG</b> · <code>XAUUSD</code> · #102 · <b>[DEMO · EXNESS]</b>\n"
-            "📌 Leg <code>TP1</code> · Lý do: <code>Chạm TP leg</code>\n"
+            "📉 <b>ĐÓNG MỘT PHẦN</b> · <code>XAUUSD</code> · #102 · <b>[DEMO · EXNESS]</b>\n"
+            "📌 Phần lệnh <code>TP1</code> · Lý do: <code>Chạm TP phần lệnh</code>\n"
             "🎯 Giá chốt <code>3,575.402</code>\n"
             "📦 Đã đóng <code>0.01 lot</code>\n"
-            "💵 PnL <code>+10.00 USD (+0.38R) (thiếu commission)</code>\n"
-            "Còn giữ 1 leg / 0.01 lot\n"
-            "🕒 15/01/2027 15:00:20 UTC+7"
+            "💵 PnL <code>+10.00 USD (+0.38R) (thiếu phí đóng)</code>\n"
+            "Còn giữ 1 phần / 0.01 lot\n"
+            "🕒 15/01/2027 15:00:20 UTC+7\n"
+            "Mã lệnh: <code>pending</code>"
         )
     if first == "leg <3>":
-        assert "leg &lt;3&gt;" in messages[key]
+        assert "phần &lt;3&gt;" in messages[key]
     assert len(messages[key]) < 4000
     if len(names) == 3:
         second = next(name for name in names if name != first)
@@ -582,7 +623,8 @@ def test_exness_leg_notification_reconcile(names, first, deal_reason, price_case
         messages = {item.id: item.message for item in session.scalars(select(PaperNotification)).all()}
     assert set(messages) == ({key, "runner:pending:close"} |
                              ({f"runner:pending:leg:{second}:close"} if len(names) == 3 else set()))
-    assert "PnL từng leg" in messages["runner:pending:close"]
+    assert "PnL từng phần" in messages["runner:pending:close"]
+    assert "<code>Phần chính</code>" in messages["runner:pending:close"]
     assert len(messages["runner:pending:close"]) < 4000
 
 
@@ -623,13 +665,14 @@ def test_exness_leg_runner_close_snapshot(monkeypatch):
         message = messages["runner:pending:leg:tp1:close"]
         if reason == "channel_exit":
             assert message == (
-                "📉 <b>ĐÓNG LEG</b> · <code>XAUUSD</code> · #102 · <b>[DEMO · EXNESS]</b>\n"
-                "📌 Leg <code>TP1</code> · Lý do: <code>Runner đóng (Thoát kênh)</code>\n"
+                "📉 <b>ĐÓNG MỘT PHẦN</b> · <code>XAUUSD</code> · #102 · <b>[DEMO · EXNESS]</b>\n"
+                "📌 Phần lệnh <code>TP1</code> · Lý do: <code>Runner đóng (Thoát kênh)</code>\n"
                 "🎯 Giá chốt <code>3,753.238</code>\n"
                 "📦 Đã đóng <code>0.01 lot</code>\n"
-                "💵 PnL <code>+10.00 USD (+0.38R) (thiếu commission)</code>\n"
-                "Còn giữ 1 leg / 0.01 lot\n"
-                "🕒 15/01/2027 15:00:20 UTC+7"
+                "💵 PnL <code>+10.00 USD (+0.38R) (thiếu phí đóng)</code>\n"
+                "Còn giữ 1 phần / 0.01 lot\n"
+                "🕒 15/01/2027 15:00:20 UTC+7\n"
+                "Mã lệnh: <code>pending</code>"
             )
             assert "Chạm SL" not in message
         else:
@@ -714,4 +757,4 @@ def test_exness_leg_notification_recovers_multiple_closes():
     with db.Session() as session:
         messages = {item.id: item.message for item in session.scalars(select(PaperNotification)).all()}
     assert set(messages) == {"runner:pending:leg:tp1:close", "runner:pending:close"}
-    assert "Còn giữ chưa xác định leg / thiếu dữ liệu lot" in messages["runner:pending:leg:tp1:close"]
+    assert "Còn giữ chưa xác định phần / thiếu dữ liệu lot" in messages["runner:pending:leg:tp1:close"]

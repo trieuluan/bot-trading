@@ -581,6 +581,7 @@ class ExnessDemoBroker:
             close_deals = [deal for deals in leg_deals.values() for deal in deals if deal.get("type") == "close"]
             proven = all(self._deals_prove_full_close(deals, account=account, pid=pid, symbol=pos.symbol,
                                                        expected_dir=direction) for pid, deals in leg_deals.items())
+            out["close_deals_complete"] = bool(close_deals and proven)
             out["missing_close_costs"] = (sorted({key for deal in close_deals for key in ("commission", "swap")
                                                    if (value := _deal_amount(deal.get(key))) is None or not math.isfinite(value)})
                                           if close_deals and proven else ["commission", "swap"])
@@ -1110,5 +1111,6 @@ class ExnessDemoBroker:
         return {"closed": found["closed"], "net_pnl": found.get("net_pnl"), "source": "exness_demo",
                 "broker_closed_at": found.get("broker_closed_at"),
                 "deal_time": found.get("deal_time"), "missing_close_costs": found.get("missing_close_costs"),
+                "close_deals_complete": found.get("close_deals_complete"),
                 "inferred_close_reason": found.get("inferred_close_reason"),
                 **{field: found[field] for field in ("exit_price", "close_fee", "swap") if field in found}}

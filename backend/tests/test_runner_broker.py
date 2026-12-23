@@ -156,7 +156,7 @@ def test_exness_pending_alert_survives_recovery_and_snapshot_errors():
     with db.Session() as session:
         alerts = session.scalars(select(PaperNotification).where(PaperNotification.id == "runner:pending-alert:pending-alert")).all()
         assert len(alerts) == 1
-        assert "chưa xác nhận nối" in alerts[0].message
+        assert "chưa xác nhận được vị thế" in alerts[0].message
         assert session.get(RunnerPosition, "pending-alert").status == "pending"
 
 

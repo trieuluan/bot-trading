@@ -370,35 +370,45 @@ def notify_runner_leg_stop_update(session, pos, leg: dict, now: int):
         f"{pos['id']}:{leg['id']}:{round(float(leg['stop']), 6)}".encode()
     ).hexdigest()
     key = f"runner:leg-sl:{identity}"
-    lines = [f"Leg <code>{esc(leg['id'])}</code>", *_runner_stop_lines({**pos, "size": None}, float(leg['old_stop']), float(leg['stop'])), "⚠️ Chưa xác nhận bảo vệ toàn vị thế"]
-    queue(session, key, _runner_message(pos, f"🛡 <b>DỜI SL MỘT LEG {esc(side)}</b>", lines, now))
+    if pos.get("venue") != "exness":
+        lines = [f"Leg <code>{esc(leg['id'])}</code>", *_runner_stop_lines({**pos, "size": None}, float(leg['old_stop']), float(leg['stop'])), "⚠️ Chưa xác nhận bảo vệ toàn vị thế"]
+        queue(session, key, _runner_message(pos, f"🛡 <b>DỜI SL MỘT LEG {esc(side)}</b>", lines, now))
+        return
+    lines = [f"Phần lệnh <code>{esc(leg['id'])}</code>", *_runner_stop_lines({**pos, "size": None}, float(leg['old_stop']), float(leg['stop']))]
+    message = _runner_message(pos, f"🛡 <b>DỜI SL MỘT PHẦN {esc(side)}</b>", lines, now)
+    queue(session, key, "⚠️ Cần kiểm tra: chưa xác nhận SL bảo vệ toàn bộ vị thế. Mở Exness kiểm tra SL từng vị thế.\n" + message + f"\nMã lệnh: <code>{esc(pos['id'])}</code>")
 
 
 def notify_runner_stop_alert(session, pos, pid, kind, token_hash, now):
     identity = hashlib.sha256(f"{pos['id']}:{pid}:{kind}:{token_hash[:8]}".encode()).hexdigest()
-    label = "Không nhận operation ID" if kind == "no_opid" else "Dời SL chưa xác nhận sau nến H4"
+    label = "Exness chưa xác nhận yêu cầu dời SL" if kind == "no_opid" else "Yêu cầu dời SL chưa được xác nhận sau nến H4"
     queue(session, f"runner:stop-alert:{identity}", "\n".join([
-        f"<b>CẢNH BÁO SL</b> · <code>{esc(pos['symbol'])}</code> · <b>[{esc(_runner_env_tag(pos['venue'], pos['account']))}]</b>",
-        f"{label} · Leg <code>{esc(pid)}</code>",
-        "Cần đối soát thủ công; chưa xác nhận thay đổi SL.",
+        f"⚠️ Cần kiểm tra: {label}. Mở Exness kiểm tra SL của vị thế <code>{esc(pid)}</code>.",
+        f"<code>{esc(pos['symbol'])}</code> · <b>[{esc(_runner_env_tag(pos['venue'], pos['account']))}]</b>",
         f"🕒 {when(now)}",
+        f"Mã lệnh: <code>{esc(pos['id'])}</code>",
     ]))
 
 
 def notify_runner_pending_alert(session, pos):
     queue(session, f"runner:pending-alert:{pos['id']}", "\n".join([
-        f"<b>CẢNH BÁO EXNESS</b> · <code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
-        f"Lệnh <code>{esc(pos['id'])}</code> đã gửi hoặc đang gửi, chưa xác nhận nối vị thế broker.",
-        "Cần đối soát; không gửi lại lệnh.",
+        "⚠️ Cần kiểm tra: bot đã gửi hoặc đang gửi lệnh, nhưng chưa xác nhận được vị thế trên Exness. Mở Exness kiểm tra; bot không tự gửi lại lệnh.",
+        f"<code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
+        f"Mã lệnh: <code>{esc(pos['id'])}</code>",
     ]))
 
 
 def notify_runner_close_uncertain(session, pos, resolved=False):
     state = "resolved" if resolved else "unknown"
-    message = "Đã đối soát đóng vị thế." if resolved else "Kết quả đóng chưa rõ quá 15 phút; cần đối soát, không gửi lại."
+    pid = pos.get("broker_order_id")
+    position = f"vị thế <code>{esc(pid)}</code>" if pid and not str(pid).startswith("pending:") else "vị thế"
+    message = ("✅ Đã xử lý xong: đã xác nhận vị thế đóng. Không cần làm gì." if resolved else
+               f"⚠️ Cần kiểm tra: yêu cầu đóng đã chờ hơn 15 phút nhưng chưa rõ kết quả từ Exness. Vị thế có thể vẫn đang mở. Mở Exness kiểm tra {position}; nếu còn mở, bạn quyết định có đóng tay không. Bot không tự gửi lại.")
     queue(session, f"runner:close-{state}:{pos['id']}", "\n".join([
-        f"<b>CẢNH BÁO EXNESS</b> · <code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
-        f"Lệnh <code>{esc(pos['id'])}</code>: {message}",
+        message,
+        f"Vị thế Exness: <code>{esc(pid)}</code>" if pid and not str(pid).startswith("pending:") else "Vị thế Exness: chưa rõ số",
+        f"<code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
+        f"Mã lệnh: <code>{esc(pos['id'])}</code>",
     ]))
 
 
@@ -406,8 +416,8 @@ def notify_runner_unknown_position(session, account, position):
     pid = str(position["position_id"])
     identity = hashlib.sha256(f"{account}:{pid}".encode()).hexdigest()
     queue(session, f"runner:unknown-position:{identity}", "\n".join([
-        f"<b>CẢNH BÁO EXNESS</b> · <code>{esc(position['instrument'])}</code> · tài khoản <code>{esc(account)}</code>",
-        f"Vị thế broker <code>{esc(pid)}</code> chưa xác định nguồn. Cần đối soát.",
+        f"⚠️ Cần kiểm tra: chưa biết vị thế Exness <code>{esc(pid)}</code> được mở từ đâu. Mở Exness kiểm tra vị thế này.",
+        f"<code>{esc(position['instrument'])}</code> · tài khoản <code>{esc(account)}</code>",
     ]))
 
 
@@ -447,16 +457,25 @@ def notify_runner_leg_close(session, pos, name, leg, found, now):
     if _is_finite_number(pnl) and _is_finite_number(risk) and risk > 0 and total and leg["volume"] > 0:
         pnl_text += f" ({pnl / (risk * leg['volume'] / total):+.2f}R)"
     if leg.get("missing"):
-        pnl_text += " (thiếu " + ", ".join(leg["missing"]) + ")"
-    label = "TP1" if name == "tp1" else name
+        pnl_text += " (thiếu " + ", ".join({"commission": "phí đóng", "swap": "phí qua đêm"}.get(item, "phí chưa rõ") for item in leg["missing"]) + ")"
+    is_exness = pos.get("venue") == "exness"
+    label = "TP1" if name == "tp1" else "Phần chính" if is_exness and name == "main" else name
+    if is_exness:
+        label = re.sub(r"\bleg\b", "phần", label, flags=re.IGNORECASE)
+    reason = re.sub(r"\bleg\b", "phần lệnh", leg["reason"], flags=re.IGNORECASE) if is_exness else leg["reason"]
+    part = "Phần lệnh" if is_exness else "Leg"
+    count_label = "phần" if is_exness else "leg"
     remaining = found.get("open_lots")
     count = found.get("open_leg_count")
-    lines = [f"📌 Leg <code>{esc(label)}</code> · Lý do: <code>{esc(leg['reason'])}</code>",
+    lines = [f"📌 {part} <code>{esc(label)}</code> · Lý do: <code>{esc(reason)}</code>",
              f"🎯 Giá chốt <code>{price(leg['price']) if _is_finite_number(leg.get('price')) else 'thiếu dữ liệu'}</code>",
              f"📦 Đã đóng <code>{leg['volume']:.2f} lot</code>", f"💵 PnL <code>{esc(pnl_text)}</code>",
-             f"Còn giữ {count if count is not None else 'chưa xác định'} leg / {f'{remaining:.2f} lot' if count is not None and _is_finite_number(remaining) else 'thiếu dữ liệu lot'}"]
-    queue(session, f"runner:{pos['id']}:leg:{name}:close", _runner_message(
-        {**pos, "broker_order_id": leg["pid"]}, "📉 <b>ĐÓNG LEG</b>", lines, now))
+             f"Còn giữ {count if count is not None else 'chưa xác định'} {count_label} / {f'{remaining:.2f} lot' if count is not None and _is_finite_number(remaining) else 'thiếu dữ liệu lot'}"]
+    title = "📉 <b>ĐÓNG MỘT PHẦN</b>" if is_exness else "📉 <b>ĐÓNG LEG</b>"
+    message = _runner_message({**pos, "broker_order_id": leg["pid"]}, title, lines, now)
+    if is_exness:
+        message += f"\nMã lệnh: <code>{esc(pos['id'])}</code>"
+    queue(session, f"runner:{pos['id']}:leg:{name}:close", message)
 
 
 def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: int):
@@ -489,18 +508,38 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
         value = pos.get(field)
         if _is_finite_number(value):
             lines.append(f"{label}: <code>{value:+.2f} {ccy}</code>")
+    warning = None
     if plan.get("net_pnl_incomplete") or plan.get("missing_close_costs"):
-        lines.append("⚠️ chưa đủ phí đóng/swap")
+        if pos["venue"] != "exness":
+            lines.append("⚠️ chưa đủ phí đóng/swap")
+        elif plan.get("close_deals_complete") is True and plan.get("missing_close_costs"):
+            costs = " và ".join({"commission": "phí đóng", "swap": "phí qua đêm (swap)"}.get(item, "phí chưa rõ") for item in plan["missing_close_costs"])
+            net_note = "nên Net chưa gồm khoản này" if _is_finite_number(net_pnl) else "nên chưa có đủ dữ liệu tính Net"
+            warning = f"ℹ️ Không phải lỗi: lệnh đã đóng xong. Exness chưa báo {costs} {net_note}. Không cần làm gì."
+        else:
+            pid = pos.get("broker_order_id")
+            position = f"vị thế <code>{esc(pid)}</code>" if pid and not str(pid).startswith("pending:") else "vị thế"
+            warning = f"⚠️ Cần kiểm tra: chưa xác nhận lệnh đã đóng hết. Mở Exness xem {position} còn không."
     summaries = pos.get("leg_summaries") or {}
     if len((plan.get("exness_legs") or {})) > 1 and summaries:
-        lines.append("📊 PnL từng leg:")
+        lines.append("📊 PnL từng phần:" if pos["venue"] == "exness" else "📊 PnL từng leg:")
         for name, leg in summaries.items():
             value = leg.get("pnl")
             text = f"{value:+.2f} USD" if _is_finite_number(value) else "thiếu dữ liệu"
             if leg.get("missing"):
-                text += " (thiếu " + ", ".join(leg["missing"]) + ")"
-            lines.append(f"<code>{esc('TP1' if name == 'tp1' else name)}</code>: <code>{esc(text)}</code>")
-    queue(session, key, _runner_message(pos, f"{icon} <b>ĐÓNG LỆNH {esc(side)} · {tag}</b>", lines, now))
+                text += " (thiếu " + ", ".join({"commission": "phí đóng", "swap": "phí qua đêm"}.get(item, "phí chưa rõ") for item in leg["missing"]) + ")"
+            label = "TP1" if name == "tp1" else "Phần chính" if pos["venue"] == "exness" and name == "main" else name
+            if pos["venue"] == "exness":
+                label = re.sub(r"\bleg\b", "phần", label, flags=re.IGNORECASE)
+            lines.append(f"<code>{esc(label)}</code>: <code>{esc(text)}</code>")
+    title = f"{icon} <b>ĐÓNG LỆNH {esc(side)} · {tag}</b>"
+    if warning and warning.startswith("⚠️"):
+        title = f"<b>KẾT QUẢ LỆNH {esc(side)}</b>"
+        lines[0] = "📌 Tình trạng đóng: chưa xác nhận"
+    message = _runner_message(pos, title, lines, now)
+    if warning:
+        message = warning + "\n" + message + f"\nMã lệnh: <code>{esc(pos['id'])}</code>"
+    queue(session, key, message)
 
 
 def unresolved_notifications():

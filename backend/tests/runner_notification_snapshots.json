@@ -88,7 +88,7 @@
     ],
     "sl_leg": [
       "runner:leg-sl:36f469dc3f76fd7e6a79bec4e99e955d09430336670a26286adf2dd8cdfe0e78",
-      "🛡 <b>DỜI SL MỘT LEG LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\nLeg <code>leg&lt;1&gt;</code>\n🛑 SL <code>100.5</code> → <code>105</code> · Δ <code>+4.5</code>\n📐 SL <code>+0.05R → +0.50R</code> · Nâng <code>+0.45R</code> (risk gốc)\n📌 Trail swing (ngưỡng 1.50R)\n⚠️ Chưa xác nhận bảo vệ toàn vị thế\n🕒 01/01/1970 08:01:40 UTC+7"
+      "⚠️ Cần kiểm tra: chưa xác nhận SL bảo vệ toàn bộ vị thế. Mở Exness kiểm tra SL từng vị thế.\n🛡 <b>DỜI SL MỘT PHẦN LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\nPhần lệnh <code>leg&lt;1&gt;</code>\n🛑 SL <code>100.5</code> → <code>105</code> · Δ <code>+4.5</code>\n📐 SL <code>+0.05R → +0.50R</code> · Nâng <code>+0.45R</code> (risk gốc)\n📌 Trail swing (ngưỡng 1.50R)\n🕒 01/01/1970 08:01:40 UTC+7\nMã lệnh: <code>internal</code>"
     ],
     "tp1": [
       "runner:internal:tp1",
@@ -112,7 +112,7 @@
     ],
     "close_incomplete": [
       "runner:internal:close",
-      "❌ <b>ĐÓNG LỆNH LONG · LỖ</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Thoát kênh</code>\n💵 Net PnL <code>-5.00 USD (-0.01R)</code>\n⏱ Thời gian giữ <code>1h00</code>\n⚠️ chưa đủ phí đóng/swap\n🕒 01/01/1970 08:01:40 UTC+7"
+      "⚠️ Cần kiểm tra: chưa xác nhận lệnh đã đóng hết. Mở Exness xem vị thế <code>456</code> còn không.\n<b>KẾT QUẢ LỆNH LONG</b> · <code>XAUUSD</code> · #456 · <b>[DEMO · EXNESS]</b>\n📌 Tình trạng đóng: chưa xác nhận\n💵 Net PnL <code>-5.00 USD (-0.01R)</code>\n⏱ Thời gian giữ <code>1h00</code>\n🕒 01/01/1970 08:01:40 UTC+7\nMã lệnh: <code>internal</code>"
     ],
     "sl_missing_risk": [
       "runner:internal:sl:100.5",

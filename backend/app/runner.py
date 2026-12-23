@@ -808,6 +808,7 @@ def _finalize(pos, net_pnl, source, now, reason, paper_notified=False, broker_cl
                 plan["deal_time"] = deal_time if deal_time is not None else broker_closed_at
                 closed_at = broker_closed_at
             plan["missing_close_costs"] = missing_close_costs if missing_close_costs is not None else ["commission", "swap"]
+            plan["close_deals_complete"] = (notification_details or {}).get("close_deals_complete") is True
             plan["net_pnl_incomplete"] = bool(plan["missing_close_costs"])
         cur = conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("open", "closing")))
                            .values(status="closed", closed_at=closed_at, net_pnl=net_pnl, execution_plan=plan))

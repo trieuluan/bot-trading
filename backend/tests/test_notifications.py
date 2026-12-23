@@ -354,3 +354,49 @@ def test_runner_notifications_for_futures_and_forex(monkeypatch):
         assert "DỜI SL" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:sl:1.07878"]
         assert "+1.50R" in msgs["runner:17e84341-ebe7-4835-9b60-64024d493c01:close"]
         assert "PAPER · MEXC" in msgs["runner:f104d4c7-33af-4246-883e-a7ee72618b3d:open"]
+
+@pytest.mark.parametrize("complete,missing,expected,absent", [
+    (True, ["commission", "swap"], "ℹ️ Không phải lỗi: lệnh đã đóng xong", None),
+    (True, ["swap"], "phí qua đêm (swap)", "phí đóng"),
+    (False, ["commission", "swap"], "⚠️ Cần kiểm tra: chưa xác nhận lệnh đã đóng hết", "Không phải lỗi"),
+    (None, ["commission", "swap"], "⚠️ Cần kiểm tra: chưa xác nhận lệnh đã đóng hết", "Không phải lỗi"),
+    (True, [], "ĐÓNG LỆNH", "Cần kiểm tra"),
+])
+def test_exness_close_cost_message(monkeypatch, complete, missing, expected, absent):
+    from backend.app import notifications
+    messages = []
+    monkeypatch.setattr(notifications, "queue", lambda session, key, message: messages.append(message))
+    plan = {"missing_close_costs": missing, "exness_legs": {"main": {}, "tp1": {}}}
+    if complete is not None:
+        plan["close_deals_complete"] = complete
+    pos = {"id": "order-1", "broker_order_id": "123", "venue": "exness", "account": "demo", "symbol": "XAUUSD", "side": "long", "execution_plan": plan,
+           "leg_summaries": {"main": {"pnl": 1, "missing": ["commission", "swap"]}}}
+    notifications.notify_runner_close(None, pos, 1, "broker_exit", 100)
+    assert expected in messages[0]
+    assert not absent or absent not in messages[0].splitlines()[0]
+    assert "thiếu phí đóng, phí qua đêm" in messages[0]
+    if missing:
+        assert messages[0].startswith("ℹ️" if complete else "⚠️")
+        assert messages[0].endswith("Mã lệnh: <code>order-1</code>")
+
+
+def test_exness_alert_messages(monkeypatch):
+    from backend.app import notifications
+    messages = []
+    monkeypatch.setattr(notifications, "queue", lambda session, key, message: messages.append(message))
+    pos = {"id": "order-1", "broker_order_id": "123", "venue": "exness", "account": "demo", "symbol": "XAUUSD", "side": "long", "execution_plan": {}}
+    notifications.notify_runner_close_uncertain(None, pos)
+    notifications.notify_runner_close_uncertain(None, pos, resolved=True)
+    notifications.notify_runner_pending_alert(None, pos)
+    notifications.notify_runner_unknown_position(None, "demo", {"position_id": "123", "instrument": "XAUUSD"})
+    notifications.notify_runner_stop_alert(None, pos, "123", "no_opid", "hash", 100)
+    notifications.notify_runner_stop_alert(None, pos, "123", "timeout", "hash", 100)
+    notifications.notify_runner_leg_stop_update(None, pos, {"id": "123", "old_stop": 90, "stop": 95}, 100)
+    assert "vị thế <code>123</code>" in messages[0] and "không tự gửi lại" in messages[0]
+    assert messages[1].startswith("✅ Đã xử lý xong") and "Không cần làm gì" in messages[1]
+    assert all(message.startswith("⚠️ Cần kiểm tra") for message in messages[2:])
+    assert "chưa xác nhận được vị thế" in messages[2]
+    assert "chưa biết vị thế Exness" in messages[3]
+    assert "kiểm tra SL" in messages[4] and "kiểm tra SL" in messages[5]
+    assert "toàn bộ vị thế" in messages[6]
+    assert all("đối soát" not in message and "operation ID" not in message for message in messages)
