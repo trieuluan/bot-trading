@@ -251,7 +251,7 @@ export function strategyTooltip(id: StrategyId, timeframe: string): TooltipSpec 
       return {
         title: `EMA 50/200 Pullback (${timeframe})`,
         description:
-          'Bắt nhịp hồi về EMA 50 theo xu hướng lớn EMA 50/200 trên H4. Kiểm tra thoáng cản >= 1.2R, vào lệnh qua M15, chốt từng phần nếu plan có TP1; TP2 theo cản hoặc mục tiêu dự phòng.',
+          'Bắt nhịp hồi về EMA 50 theo xu hướng lớn EMA 50/200 trên H4. Kiểm tra thoáng cản >= 1.2R, vào lệnh qua M15, chốt theo kế hoạch; mục tiêu cuối theo cản hoặc mức dự phòng.',
         benchmark: 'Cần >= 201 nến H4 · Dư địa cản >= 1.20R',
         rawCode: 'ema_pullback',
       };
@@ -609,24 +609,24 @@ export function buildPipelineStepsVi(
   // Step 5: Quản lý SL/TP Động
   let step5Tone: StepTone = 'idle';
   let step5Badge = 'Chờ mở lệnh';
+  const legacyTp = exec?.partial_enabled && exec.tp1 != null && exec.partial_fraction != null
+    ? [{ name: 'tp1', label: 'TP1', price: exec.tp1, fraction: exec.partial_fraction,
+        r: exec.signal_entry != null && exec.risk_dist ? Math.abs(exec.tp1 - exec.signal_entry) / exec.risk_dist : null,
+        done: !!exec.tp1_done, not_opened: false }] : [];
+  const parts = exec?.take_profits ?? legacyTp;
+  const doneFraction = parts.filter((part) => part.done).reduce((sum, part) => sum + part.fraction, 0);
   if (hasOpenPos) {
     step5Tone = 'ok';
     step5Badge = exec?.trail_activated
       ? 'Trail H4'
-      : exec?.tp1_done
-        ? 'Đã chốt 50%'
+      : doneFraction > 0
+        ? `Đã chốt ${(doneFraction * 100).toFixed(0)}%`
         : exec?.single_leg_fallback
           ? '1 chân (min lot)'
           : 'SL gốc (2 ATR)';
   } else if (hasStagingPos) {
     step5Badge = 'Sẵn sàng';
   }
-  const tp1R =
-    exec?.tp1 != null && exec.signal_entry != null && exec.risk_dist != null && exec.risk_dist > 0
-      ? `+${(Math.abs(exec.tp1 - exec.signal_entry) / exec.risk_dist).toFixed(2)}R`
-      : 'chưa rõ mức R';
-  const fraction =
-    exec?.partial_fraction != null ? `${exec.partial_fraction * 100}%` : 'tỷ lệ chưa rõ';
   const trail =
     exec?.trail_enabled === true
       ? `Trail SL từ +${exec.trail_activate_r ?? '—'}R${exec.trail_swing_only === true ? ` theo Swing ${evaluation.timeframe}` : exec.trail_swing_only === false ? ' không theo swing' : ''}`
@@ -635,11 +635,10 @@ export function buildPipelineStepsVi(
         : 'Chưa có dữ liệu trail SL';
   const be = exec?.be_activate_r != null ? ` · Dời SL về +0.05R từ +${exec.be_activate_r}R` : '';
   const partial =
-    exec?.partial_enabled === true
-      ? `TP1: ${tp1R} (${fraction})`
-      : exec?.partial_enabled === false
-        ? 'Không chốt từng phần'
-        : 'Chưa có dữ liệu chốt từng phần';
+    parts.length ? parts.map((part) => `${part.label}: ${part.r == null ? 'chưa rõ mức R' : `+${part.r.toFixed(2)}R`} (${(part.fraction * 100).toFixed(0)}%)`).join(' · ')
+      : exec?.take_profits || exec?.partial_enabled === false ? 'Không chốt từng phần' : 'Chưa có dữ liệu chốt từng phần';
+  const benchmark = policy?.take_profits?.map((part, index) =>
+    `TP${index + 1}: ${(part.fraction * 100).toFixed(0)}%${part.r == null ? ' theo mục tiêu' : ` @+${part.r}R`}${part.stop_r == null ? '' : ` · Dời SL ${part.stop_r >= 0 ? '+' : ''}${part.stop_r}R`}`).join(' · ');
   const step5: PipelineStepView = {
     id: 'step-5',
     title: '5. SL/TP Động',
@@ -653,8 +652,8 @@ export function buildPipelineStepsVi(
         : 'Chưa có vị thế đang mở (giữ màu Xám trung tính). Khi khớp lệnh, rủi ro tối đa 0.5%/lệnh, 2%/cặp và 4% toàn tài khoản.',
       benchmark: hasOpenPos
         ? `${partial} · ${trail}${be}`
-        : 'TP1: +1.5R (50%) · Dời SL +0.1R · Trail theo Swing H4',
-      rawCode: `trail=${String(Boolean(exec?.trail_activated))} · tp1_done=${String(Boolean(exec?.tp1_done))}`,
+        : benchmark || 'Chưa có dữ liệu TP',
+      rawCode: `trail=${String(Boolean(exec?.trail_activated))} · done=${doneFraction}`,
     },
   };
 

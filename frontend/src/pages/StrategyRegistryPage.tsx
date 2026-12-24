@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { ScrollReveal } from '../components/sen/ScrollReveal';
 import { ShimmerText } from '../components/sen/ThinkingStatus';
 import { STRATEGY_ORDER } from '../lib/brain-data';
+import { policyTakeProfitText } from '../lib/take-profits';
 import { fetchBrainStrategies, type BrainStrategyApiItem } from '../lib/c7-api';
 import type { StrategyId } from '../types/brain';
 import type { EnvMode, ShellPageId } from '../lib/shell-config';
@@ -77,14 +78,14 @@ const REGISTRY_SPECS: StrategyRegistrySpec[] = [
     displayName: 'EMA 50/200 Trend Pullback',
     timeframeLabel: 'H4 + Staging M15',
     paramsCode: 'fast=50 · slow=200 · SL=2 ATR · M15 6 nến + MKT Fallback',
-    exitRule: 'Chặn cản <1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
+    exitRule: 'Chặn cản <1.2R · SL Swing H4 · Mục tiêu cản/2R',
   },
   {
     id: 'bb_squeeze_breakout',
     displayName: 'Bollinger Squeeze Breakout',
     timeframeLabel: 'H4 + Staging M15',
     paramsCode: 'bb=20,2 · squeeze=100 · SL=2 ATR · M15 4 nến + MKT Fallback',
-    exitRule: 'Chặn cản <1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
+    exitRule: 'Chặn cản <1.2R · SL Swing H4 · Mục tiêu cản/2R',
   },
   {
     id: 'rsi2_mean_reversion',
@@ -424,11 +425,11 @@ export function StrategyRegistryPage({ haltedAll, onNavigate }: StrategyRegistry
                           Cản ≥ {live.execution_policy.room_to_run_min_r}R
                         </span>
                       )}
-                      {live.execution_policy.partial_tp_enabled && (
-                        <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
-                          50% @{live.execution_policy.partial_tp_r}R
+                      {live.execution_policy.take_profits?.map((part, index) => (
+                        <span key={index} className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
+                          {policyTakeProfitText(part)}
                         </span>
-                      )}
+                      ))}
                       {live.execution_policy.trail_enabled && (
                         <span className="rounded border border-border-base bg-surface-2 px-1.5 py-0.5 text-text-secondary">
                           Trail {live.execution_policy.trail_swing_only ? 'Swing H4' : 'BE'} ≥+

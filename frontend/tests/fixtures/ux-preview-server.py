@@ -38,6 +38,14 @@ class Handler(BaseHTTPRequestHandler):
         if not signed_in:
             return self.respond(401, {'detail': 'Authentication required'})
         scenario = scenario_file.read_text().strip() if scenario_file.exists() else 'blocked'
+        if path == '/api/health':
+            return self.respond(200, {'status': 'ok'})
+        if path.endswith('/quotes/stream'):
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == '/api/portfolio/overview':
+            return self.respond(200, {'environment': 'all', 'accounts': [], 'aggregation': 'fixture'})
         halted = scenario == 'halted'
         live = scenario == 'live'
         enabled = not live
@@ -197,6 +205,34 @@ class Handler(BaseHTTPRequestHandler):
                 'worker_status': {'value': 'running', 'status': 'observed', 'source': 'fixture'},
             },
         }
+        if scenario in ('tp2', 'tp3', 'tp3_close', 'tp3_retry'):
+            parts = ([{'name': 'tp1', 'label': 'TP1', 'price': 3.06, 'fraction': .5, 'r': 1.5, 'done': False, 'not_opened': False},
+                      {'name': 'main', 'label': 'TP2', 'price': 3.08, 'fraction': .5, 'r': 2, 'done': False, 'not_opened': False}]
+                     if scenario == 'tp2' else
+                     [{'name': 'tp1', 'label': 'TP1', 'price': 3.04, 'fraction': .2, 'r': 1, 'done': True, 'not_opened': False},
+                      {'name': 'tp2', 'label': 'TP2', 'price': 3.06, 'fraction': .3, 'r': 1.5, 'done': False, 'not_opened': False},
+                      {'name': 'main', 'label': 'TP3', 'price': 3.1, 'fraction': .5, 'r': 2.5, 'done': False, 'not_opened': False}])
+            if scenario in ('tp3_close', 'tp3_retry'):
+                parts[0]['done'] = False
+            pair = responses['/api/brain/overview']['pairs'][0]
+            pair.update({'primary_strategy_id': 'ema_pullback', 'price': 3.0, 'summary_text': 'EMA LONG'})
+            evaluation = pair['evaluations'].pop('donchian_ts_momentum')
+            evaluation.update({'strategy_id': 'ema_pullback', 'side': 'long', 'entry': 3.0, 'stop': 2.96, 'target': parts[-1]['price'], 'summary': 'EMA LONG'})
+            evaluation['execution'].update({'position_status': 'open', 'initial_stop': 2.96, 'fill_entry': 3.0, 'risk_dist': .04, 'take_profits': parts})
+            pair['evaluations']['ema_pullback'] = evaluation
+            order = {'id': '134', 'ticket': '134', 'runner_position_id': '134', 'symbol': 'NEAR/USDT', 'market': 'futures', 'environment': 'paper', 'strategy': 'ema_pullback', 'side': 'LONG', 'status': 'closing' if scenario == 'tp3_retry' else 'open', 'entry': 3.0, 'stop': 2.96, 'target': parts[-1]['price'], 'size': 2500, 'risk_amount': 100, 'opened_at': 1797436800,
+                     'closed_at': None, 'exit': None,
+                     'split_parts': [{'name': p['name'], 'label': p['label'], 'status': 'closed' if p['done'] else 'open', 'size': 2500 * p['fraction'], 'unit': 'NEAR'} for p in parts]}
+            if scenario == 'tp3_retry':
+                order['environment'] = 'demo'
+                order['split_parts'] = [{'name': part['name'], 'label': part['label'], 'ticket': None if part['name'] == 'main' else str(index + 1), 'size': None if part['name'] == 'main' else part['size'] / 2500, 'unit': 'lot', 'status': 'unknown' if part['name'] == 'main' else 'open'} for index, part in enumerate(order['split_parts'])]
+                order['size_unit'] = 'lot'
+                order['manual_close'] = {'recheck': {'state': 'open', 'token': 'fixture', 'checked_at': time.time(), 'open_lots': .5, 'unresolved': ['main']}}
+            responses['/api/orders/unified'] = {'items': [order], 'total': 1, 'offset': 0, 'limit': 25}
+            responses['/api/brain/trace'] = {'found': True, 'trace_id': 'fixture', 'symbol': 'NEAR_USDT', 'strategy_id': 'ema_pullback', 'evaluation': evaluation}
+        if path == '/api/brain/strategies' and scenario in ('tp2', 'tp3', 'tp3_close', 'tp3_retry'):
+            stats = {'trades': 0, 'mean_r': None, 'win_rate': None}
+            return self.respond(200, {'strategies': [{'id': 'ema_pullback', 'version': '1.0', 'config_hash': 'fixture', 'requires': [], 'forward_days': 0, 'would_block_count': 0, 'paper': stats, 'demo': stats, 'shadow_counterfactual': stats, 'execution_policy': {'entry_timeframe': 900, 'max_wait_bars': 6, 'room_to_run_min_r': 1.2, 'take_profits': [{'fraction': .5, 'r': 1.5}, {'fraction': .5, 'r': None}], 'trail_enabled': False}}]})
         if path not in responses:
             return self.respond(404, {'detail': 'Fixture chưa hỗ trợ endpoint này'})
         return self.respond(200, responses[path])

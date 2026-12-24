@@ -22,7 +22,7 @@ from .db import (
     Session,
     WorkspaceCandle,
 )
-from .execution_policy import policy_summary
+from .execution_policy import leg_never_opened, policy_summary, take_profit_labels, take_profits
 from .exness_mode import active_account_id, live_mode
 from .exness_quotes import quotes
 from .forex_symbols import SYMBOLS as FOREX_SYMBOLS
@@ -214,6 +214,35 @@ def _execution_view(pos: RunnerPosition | None, snap: dict) -> dict | None:
         raw["current_stop"] = float(pos.stop)
         if pos.opened_at is not None and raw.get("fill_entry") is None:
             raw["fill_entry"] = float(pos.entry)
+    entry = float(pos.entry) if pos is not None else raw.get("fill_entry") or raw.get("signal_entry")
+    stop = raw.get("initial_stop")
+    if stop is None and pos is not None:
+        stop = pos.stop
+    risk = abs(entry - stop) if isinstance(entry, (int, float)) and isinstance(stop, (int, float)) else 0
+    side = pos.side if pos is not None else raw.get("side") or snap.get("side") or (planned.get("side") if isinstance(planned, dict) else None)
+    direction = 1 if side == "long" else -1 if side == "short" else 0
+    legs = raw.get("exness_legs") or {}
+    parts = take_profits(raw)
+    if legs:
+        parts = [part for part in parts if part["name"] in legs]
+        try:
+            volumes = [float(legs[part["name"]]["request"]["volume"]) for part in parts]
+        except (KeyError, TypeError, ValueError):
+            volumes = []
+        weights = volumes if len(volumes) == len(parts) and all(math.isfinite(value) and value > 0 for value in volumes) else [part.get("fraction", 0) for part in parts]
+        total = sum(weights)
+        if total:
+            parts = [{**part, "fraction": weight / total} for part, weight in zip(parts, weights)]
+    elif raw.get("single_leg_fallback") and parts:
+        parts = [{**parts[-1], "fraction": 1.0}]
+    labels = take_profit_labels(parts)
+    raw["take_profits"] = [
+        {**part, "label": labels[part["name"]], "done": bool(raw.get(f"{part['name']}_done")),
+         "not_opened": leg_never_opened(legs.get(part["name"]) or {}),
+         "r": direction * (part["price"] - entry) / risk
+         if direction and risk and isinstance(part.get("price"), (int, float)) else None}
+        for part in parts
+    ]
     return raw
 
 
@@ -226,8 +255,11 @@ def _format_execution_badge(ev: dict, pos: RunnerPosition | None) -> str | None:
         if pos is not None and pos.status == "open":
             if ex.get("single_leg_fallback"):
                 return "1 CHÂN (MIN LOT)"
-            if ex.get("tp1_done") and ex.get("trail_activated"):
-                return "TP1 50% · TRAIL"
+            done = [part for part in ex.get("take_profits", []) if part.get("done")]
+            if done and ex.get("trail_activated"):
+                labels = ", ".join(part["label"] for part in done)
+                fraction = sum(part.get("fraction") or 0 for part in done)
+                return f"{labels} {fraction:.0%} · TRAIL"
             if ex.get("trail_activated"):
                 return "TRAILING H4"
             if ex.get("fill_reason") and str(ex["fill_reason"]).startswith("market_fallback"):

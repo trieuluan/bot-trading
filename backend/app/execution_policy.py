@@ -3,9 +3,21 @@
 All calculations run strictly on closed candles up to `as_of` (zero lookahead) with zero DB or network I/O.
 """
 
+import math
 from dataclasses import asdict, dataclass
 
 from .strategies._common import atr
+
+
+def leg_never_opened(leg):
+    return leg.get("state") in ("unsent", "not_opened")
+
+
+@dataclass(frozen=True)
+class TakeProfit:
+    fraction: float
+    r: float | None = None
+    stop_r: float | None = None
 
 
 @dataclass(frozen=True)
@@ -23,15 +35,49 @@ class ExecutionPolicy:
     structure_tp_max_r: float = 3.2
     structure_tp_buffer_atr: float = 0.15
     fallback_tp_r: float = 2.0
-    partial_tp_enabled: bool = True
-    partial_tp_r: float = 1.5
-    partial_fraction: float = 0.5
+    take_profits: tuple[TakeProfit, ...] = (TakeProfit(0.5, 1.5, 0.10), TakeProfit(0.5))
     trail_enabled: bool = True
     trail_activate_r: float = 1.5
     trail_swing_only: bool = True
     trail_buffer_atr: float = 0.20
     be_activate_r: float | None = 1.0
     weekend_flatten_fx: bool = False
+
+    def __post_init__(self):
+        parts = self.take_profits
+        if not parts:
+            return
+        if not math.isclose(sum(part.fraction for part in parts), 1.0, abs_tol=1e-9) or any(
+            not math.isfinite(part.fraction) or part.fraction <= 0 for part in parts
+        ):
+            raise ValueError("TP fractions must be positive and sum to one")
+        previous_r = 0.0
+        previous_stop = float("-inf")
+        for index, part in enumerate(parts):
+            if part.r is None:
+                if index != len(parts) - 1:
+                    raise ValueError("Only the final TP can use the native target")
+            elif not math.isfinite(part.r) or part.r <= previous_r:
+                raise ValueError("TP R values must increase")
+            else:
+                previous_r = part.r
+            if part.stop_r is not None:
+                if (not math.isfinite(part.stop_r) or part.stop_r < previous_stop
+                        or (part.r is not None and part.stop_r >= part.r)):
+                    raise ValueError("Invalid TP stop R")
+                previous_stop = part.stop_r
+
+    @property
+    def partial_tp_enabled(self):
+        return len(self.take_profits) > 1
+
+    @property
+    def partial_tp_r(self):
+        return self.take_profits[0].r if self.partial_tp_enabled else 1.5
+
+    @property
+    def partial_fraction(self):
+        return self.take_profits[0].fraction if self.partial_tp_enabled else 0.5
 
 
 DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
@@ -42,7 +88,7 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
         breakout_fallback_atr=0.15,
         room_to_run_min_r=None,
         structure_tp_enabled=False,
-        partial_tp_enabled=False,
+        take_profits=(),
         be_activate_r=None,
         trail_enabled=True,
         trail_activate_r=2.0,
@@ -60,9 +106,7 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
         structure_tp_max_r=3.2,
         structure_tp_buffer_atr=0.15,
         fallback_tp_r=2.0,
-        partial_tp_enabled=True,
-        partial_tp_r=1.5,
-        partial_fraction=0.5,
+        take_profits=(TakeProfit(0.5, 1.5, 0.10), TakeProfit(0.5)),
         trail_enabled=True,
         trail_activate_r=1.5,
         trail_swing_only=True,
@@ -79,9 +123,7 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
         structure_tp_max_r=3.2,
         structure_tp_buffer_atr=0.15,
         fallback_tp_r=2.0,
-        partial_tp_enabled=True,
-        partial_tp_r=1.5,
-        partial_fraction=0.5,
+        take_profits=(TakeProfit(0.5, 1.5, 0.10), TakeProfit(0.5)),
         trail_enabled=True,
         trail_activate_r=1.5,
         trail_swing_only=True,
@@ -94,7 +136,7 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
         breakout_fallback_atr=0.15,
         room_to_run_min_r=1.0,
         structure_tp_enabled=False,
-        partial_tp_enabled=False,
+        take_profits=(),
         trail_enabled=True,
         trail_activate_r=1.2,
         trail_swing_only=False,
@@ -105,7 +147,29 @@ DEFAULT_POLICIES: dict[str, ExecutionPolicy] = {
 
 def policy_summary(strategy: str) -> dict:
     """Serialize the execution policy attached to `strategy` for /api/brain/strategies."""
-    return asdict(DEFAULT_POLICIES.get(strategy, ExecutionPolicy()))
+    policy = DEFAULT_POLICIES.get(strategy, ExecutionPolicy())
+    return {**asdict(policy), "partial_tp_enabled": policy.partial_tp_enabled,
+            "partial_tp_r": policy.partial_tp_r, "partial_fraction": policy.partial_fraction}
+
+
+def take_profits(plan: dict) -> list[dict]:
+    if "take_profits" in plan:
+        return list(plan["take_profits"] or [])
+    parts = []
+    if plan.get("partial_enabled") and plan.get("tp1") is not None:
+        fraction = plan.get("partial_fraction", 0.5)
+        parts.append({"name": "tp1", "price": plan["tp1"], "fraction": fraction, "stop_r": 0.10})
+    if plan.get("tp2") is not None:
+        parts.append({"name": "main", "price": plan["tp2"],
+                      "fraction": 1.0 - parts[0]["fraction"] if parts else 1.0, "stop_r": None})
+    return parts
+
+def take_profit_labels(parts: list[dict]) -> dict[str, str]:
+    names = [part["name"] for part in parts]
+    numbers = [int(name[2:]) for name in names if name.startswith("tp") and name[2:].isdigit()]
+    return {name: (f"TP{int(name[2:])}" if name.startswith("tp") and name[2:].isdigit()
+                   else f"TP{max(numbers) + 1}" if name == "main" and numbers
+                   else "TP" if name == "main" else name) for name in names}
 
 
 def confirmed_pivots(candles: list, *, left: int = 3, right: int = 3) -> tuple[list[float], list[float]]:
@@ -292,11 +356,25 @@ def build_execution_plan(
             tp2 = float(entry) + direction * policy.fallback_tp_r * risk_dist
             tp_source = "fallback_2r"
 
-    tp1 = None
-    if policy.partial_tp_enabled and risk_dist > 0:
-        cand_tp1 = float(entry) + direction * policy.partial_tp_r * risk_dist
-        if tp2 is None or direction * (tp2 - cand_tp1) > 0.1 * risk_dist:
-            tp1 = cand_tp1
+    if policy.take_profits and policy.take_profits[-1].r is not None and risk_dist > 0:
+        tp2 = float(entry) + direction * policy.take_profits[-1].r * risk_dist
+
+    take_profits = []
+    carry = 0.0
+    if policy.take_profits and risk_dist > 0:
+        for index, part in enumerate(policy.take_profits):
+            final = index == len(policy.take_profits) - 1
+            price = tp2 if part.r is None else float(entry) + direction * part.r * risk_dist
+            if not final and tp2 is not None and direction * (tp2 - price) <= 0.1 * risk_dist:
+                carry += part.fraction
+                continue
+            take_profits.append({"name": "main" if final else f"tp{index + 1}",
+                                 "price": price, "r": part.r, "fraction": part.fraction + carry,
+                                 "stop_r": part.stop_r})
+            carry = 0.0
+    elif not policy.take_profits and tp2 is not None:
+        take_profits.append({"name": "main", "price": tp2, "fraction": 1.0, "stop_r": None})
+    tp1 = next((part["price"] for part in take_profits if part["name"] == "tp1"), None)
 
     return {
         "strategy": strategy,
@@ -315,8 +393,9 @@ def build_execution_plan(
         "atr_htf": atr_htf,
         "tp1": tp1,
         "tp2": tp2,
+        "take_profits": take_profits,
         "tp_source": tp_source,
-        "partial_enabled": tp1 is not None,
+        "partial_enabled": any(part["name"] != "main" for part in take_profits),
         "partial_fraction": policy.partial_fraction,
         "tp1_done": False,
         "split_legs": False,

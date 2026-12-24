@@ -34,10 +34,10 @@ export interface StrategyMeta {
   timeframes: BrainTimeframe[];
   paramsSummary: string;
   requires: string[];
-  exitRuleLabel: string;
 }
 
 export interface ExecutionPlanView {
+  take_profits?: { name: string; label: string; price: number | null; fraction: number; r: number | null; done: boolean; not_opened: boolean }[];
   strategy?: string;
   stage?: string;
   position_status?: string;
@@ -80,6 +80,7 @@ export interface Baseline2ROutcome {
 }
 
 export interface ExecutionPolicySummary {
+  take_profits?: { fraction: number; r: number | null; stop_r: number | null }[];
   enabled: boolean;
   entry_timeframe: number;
   max_wait_bars: number;
@@ -202,6 +203,7 @@ export interface UnifiedOrderRow {
   runner_position_id?: string | null;
   split_parts?: {
     name: string;
+    label?: string;
     ticket: string | null;
     size: number | null;
     unit: string;
@@ -219,6 +221,7 @@ export interface UnifiedOrderRow {
       checked_at: number | null;
       token: string | null;
       open_lots: number | null;
+      unresolved?: string[] | null;
     };
   };
   risk_amount?: number | null;

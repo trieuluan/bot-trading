@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatTimeOnly } from '../lib/timezone';
 import { useTimezone } from '../lib/timezone-context';
+import { takeProfitText } from '../lib/take-profits';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EvalStateBadge } from '../components/chart/EvalStateBadge';
 import {
@@ -2031,9 +2032,9 @@ export function ChartWorkspacePage({
                   const isDonchianNoTp =
                     activeEvaluation.strategyId === 'donchian_ts_momentum' &&
                     activeEvaluation.target == null &&
-                    activeEvaluation.execution.tp1 == null;
-                  const hasAnyTp =
-                    activeEvaluation.target != null || activeEvaluation.execution.tp1 != null;
+                    !activeEvaluation.execution.take_profits?.length;
+                  const parts = activeEvaluation.execution.take_profits ?? [];
+                  const hasAnyTp = parts.length > 0 || activeEvaluation.target != null;
                   const tpBadgeTone = isDonchianNoTp
                     ? 'border-info-border bg-info-bg text-[var(--info-text)]'
                     : hasAnyTp
@@ -2041,21 +2042,7 @@ export function ChartWorkspacePage({
                       : 'border-warn-border bg-warn-bg text-[var(--warn-text)]';
                   const tpLabel = isDonchianNoTp
                     ? 'Không áp dụng TP cố định'
-                    : hasAnyTp
-                      ? `${
-                          activeEvaluation.execution.tp1 != null
-                            ? `${activeEvaluation.execution.partial_fraction != null ? `${activeEvaluation.execution.partial_fraction * 100}%` : 'TP1'} @ ${formatPairPrice(activeEvaluation.execution.tp1, pair.decimals)}`
-                            : activeEvaluation.execution.single_leg_fallback
-                              ? '1 chân (min lot)'
-                              : activeEvaluation.execution.partial_enabled === false
-                                ? 'Không chốt từng phần'
-                                : 'TP1: Chưa có dữ liệu'
-                        }${
-                          activeEvaluation.target != null
-                            ? ` · TP2 ${formatPairPrice(activeEvaluation.target, pair.decimals)}`
-                            : ''
-                        }`
-                      : 'Chưa có dữ liệu';
+                    : takeProfitText(parts, activeEvaluation.target, !!activeEvaluation.execution.single_leg_fallback, (price) => formatPairPrice(price, pair.decimals));
                   const tpSubNote = isDonchianNoTp
                     ? 'Thoát động khi nến H4 đóng vượt Kênh 10'
                     : hasAnyTp
@@ -2064,11 +2051,11 @@ export function ChartWorkspacePage({
                   return (
                     <div className="rounded-lg border border-info-border/70 bg-info-bg/35 p-2.5">
                       <div className="text-[11px] font-medium text-[var(--info-text)]">
-                        Chốt TP1 / TP2
+                        Chốt lời
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5">
                         <span
-                          className={`inline-flex items-center rounded border px-[7px] py-0.5 font-mono text-[11px] font-semibold ${tpBadgeTone}`}
+                          className={`inline-flex max-w-full items-center whitespace-normal break-words rounded border px-[7px] py-0.5 font-mono text-[11px] font-semibold ${tpBadgeTone}`}
                         >
                           {tpLabel}
                         </span>

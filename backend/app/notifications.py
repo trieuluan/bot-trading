@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -17,6 +18,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .alerts import send_alert
 from .db import PaperNotification, RunnerPosition, Session
+from .execution_policy import leg_never_opened, take_profits
 
 EXIT_LABELS = {
     "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng tay",
@@ -297,7 +299,11 @@ def _runner_stop_lines(pos, old_stop, new_stop):
         new_r = direction * (new_stop - entry) / risk
         lines.append(f"📐 SL <code>{old_r:+.2f}R → {new_r:+.2f}R</code> · Nâng <code>{new_r - old_r:+.2f}R</code> (risk gốc)")
         plan = pos.get("execution_plan") or {}
-        if abs(new_r - 0.05) <= 0.005 and _is_finite_number(plan.get("be_activate_r")) and not plan.get("trail_activated") and not plan.get("tp1_done"):
+        matched = [part for part in take_profits(plan) if re.fullmatch(r"tp\d+", part["name"]) and plan.get(f"{part['name']}_done")
+                   and _is_finite_number(part.get("stop_r")) and abs(new_r - part["stop_r"]) <= 0.005]
+        if matched:
+            lines.append(f"📌 BE sau {max(matched, key=lambda part: int(part['name'][2:]))['name'].upper()}")
+        elif abs(new_r - 0.05) <= 0.005 and _is_finite_number(plan.get("be_activate_r")) and not plan.get("trail_activated") and not plan.get("tp1_done"):
             lines.append(f"📌 BE (ngưỡng {plan['be_activate_r']:.2f}R)")
         elif plan.get("tp1_done") and abs(new_r - 0.10) <= 0.005:
             lines.append("📌 BE sau TP1")
@@ -348,14 +354,15 @@ def notify_runner_partial(session, pos, partial_res: dict, be_stop: float | None
     pnl_txt = f"{float(pnl):+.2f} {ccy}" if _is_finite_number(pnl) else "—"
     exit_px = partial_res.get("exit_price")
     px_txt = price(float(exit_px)) if _is_finite_number(exit_px) else "—"
-    key = f"runner:{pos['id']}:tp1"
+    name = partial_res.get("tp_name", "tp1")
+    key = f"runner:{pos['id']}:{name}"
     lines = [f"💵 Chốt tại <code>{px_txt}</code> · PnL phần chốt <code>{pnl_txt}</code>"]
     for field, label in (("closed_size", "Đã chốt"), ("remaining_size", "Còn giữ")):
         if _is_finite_number(partial_res.get(field)):
             lines.append(f"📦 {label} <code>{esc(_runner_qty_text(pos['venue'], pos['symbol'], partial_res[field]))}</code>")
     if _is_finite_number(be_stop):
         lines.append(f"🛡 SL BE dự kiến <code>{price(be_stop)}</code> (chưa xác nhận)")
-    queue(session, key, _runner_message(pos, f"💰 <b>CHỐT TP1 {esc(side)}</b>", lines, now))
+    queue(session, key, _runner_message(pos, f"💰 <b>CHỐT {esc(name.upper())} {esc(side)}</b>", lines, now))
 
 
 def notify_runner_stop_update(session, pos, old_stop: float, new_stop: float, now: int):
@@ -390,11 +397,30 @@ def notify_runner_stop_alert(session, pos, pid, kind, token_hash, now):
     ]))
 
 
+def runner_approval_command(pos, name):
+    args = (pos['id'], pos['account'], name)
+    position, account, leg = (esc(shlex.quote(str(value))) for value in args)
+    return f"docker compose exec api python -m backend.app.runner_approval {position} --account {account} --leg {leg}"
+
+
 def notify_runner_pending_alert(session, pos):
+    legs = ((pos.get("execution_plan") or {}).get("exness_legs") or {})
+    unresolved = [name for name, leg in legs.items() if leg.get("state") != "unsent" and not leg.get("pid") and "before_ids" in leg]
     queue(session, f"runner:pending-alert:{pos['id']}", "\n".join([
         "⚠️ Cần kiểm tra: bot đã gửi hoặc đang gửi lệnh, nhưng chưa xác nhận được vị thế trên Exness. Mở Exness kiểm tra; bot không tự gửi lại lệnh.",
         f"<code>{esc(pos['symbol'])}</code> · tài khoản <code>{esc(pos['account'])}</code>",
         f"Mã lệnh: <code>{esc(pos['id'])}</code>",
+        *[f"Kiểm tra phần {esc(name)}: <code>{runner_approval_command(pos, name)}</code>" for name in unresolved],
+    ]))
+
+def notify_runner_partial_submission(session, pos, missing):
+    legs = ((pos.get("execution_plan") or {}).get("exness_legs") or {})
+    unresolved = [name for name in missing if name in legs and legs[name].get("state") != "unsent"
+                  and not legs[name].get("pid") and "before_ids" in legs[name]]
+    queue(session, f"runner:partial-submission:{pos['id']}", "\n".join([
+        "⚠️ Exness chỉ xác nhận một phần vị thế; bot không gửi lại phần thiếu.",
+        f"Mã lệnh: <code>{esc(pos['id'])}</code> · Phần thiếu: <code>{esc(', '.join(missing))}</code>",
+        *[f"Kiểm tra phần {esc(name)}: <code>{runner_approval_command(pos, name)}</code>" for name in unresolved],
     ]))
 
 
@@ -459,7 +485,7 @@ def notify_runner_leg_close(session, pos, name, leg, found, now):
     if leg.get("missing"):
         pnl_text += " (thiếu " + ", ".join({"commission": "phí đóng", "swap": "phí qua đêm"}.get(item, "phí chưa rõ") for item in leg["missing"]) + ")"
     is_exness = pos.get("venue") == "exness"
-    label = "TP1" if name == "tp1" else "Phần chính" if is_exness and name == "main" else name
+    label = name.upper() if re.fullmatch(r"tp\d+", name) else "Phần chính" if is_exness and name == "main" else name
     if is_exness:
         label = re.sub(r"\bleg\b", "phần", label, flags=re.IGNORECASE)
     reason = re.sub(r"\bleg\b", "phần lệnh", leg["reason"], flags=re.IGNORECASE) if is_exness else leg["reason"]
@@ -521,14 +547,14 @@ def notify_runner_close(session, pos, net_pnl: float | None, reason: str, now: i
             position = f"vị thế <code>{esc(pid)}</code>" if pid and not str(pid).startswith("pending:") else "vị thế"
             warning = f"⚠️ Cần kiểm tra: chưa xác nhận lệnh đã đóng hết. Mở Exness xem {position} còn không."
     summaries = pos.get("leg_summaries") or {}
-    if len((plan.get("exness_legs") or {})) > 1 and summaries:
+    if len([leg for leg in (plan.get("exness_legs") or {}).values() if not leg_never_opened(leg)]) > 1 and summaries:
         lines.append("📊 PnL từng phần:" if pos["venue"] == "exness" else "📊 PnL từng leg:")
         for name, leg in summaries.items():
             value = leg.get("pnl")
             text = f"{value:+.2f} USD" if _is_finite_number(value) else "thiếu dữ liệu"
             if leg.get("missing"):
                 text += " (thiếu " + ", ".join({"commission": "phí đóng", "swap": "phí qua đêm"}.get(item, "phí chưa rõ") for item in leg["missing"]) + ")"
-            label = "TP1" if name == "tp1" else "Phần chính" if pos["venue"] == "exness" and name == "main" else name
+            label = name.upper() if re.fullmatch(r"tp\d+", name) else "Phần chính" if pos["venue"] == "exness" and name == "main" else name
             if pos["venue"] == "exness":
                 label = re.sub(r"\bleg\b", "phần", label, flags=re.IGNORECASE)
             lines.append(f"<code>{esc(label)}</code>: <code>{esc(text)}</code>")

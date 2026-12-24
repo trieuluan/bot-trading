@@ -76,7 +76,7 @@ const LEGEND_ITEMS = [
     tone: 'ok' as const,
     dashed: false,
     title: 'Xanh lá · Đạt / Đang chạy',
-    desc: 'Bước đã kiểm tra hợp lệ, hoặc vị thế đang mở thật (Trail H4 / đã chốt 50%).',
+    desc: 'Bước đã kiểm tra hợp lệ, hoặc vị thế đang mở thật (Trail H4 / đã chốt một phần).',
   },
   {
     tone: 'warn' as const,

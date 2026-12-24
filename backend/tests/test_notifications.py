@@ -427,3 +427,18 @@ def test_exness_alert_messages(monkeypatch):
     assert "kiểm tra SL" in messages[4] and "kiểm tra SL" in messages[5]
     assert "toàn bộ vị thế" in messages[6]
     assert all("đối soát" not in message and "operation ID" not in message for message in messages)
+
+
+def test_partial_submission_only_suggests_sent_unresolved_legs(monkeypatch):
+    from backend.app import notifications
+    messages = []
+    monkeypatch.setattr(notifications, "queue", lambda session, key, message: messages.append(message))
+    pos = {"id": "id<&>", "account": "demo", "execution_plan": {"exness_legs": {
+        "main": {"state": "submitting", "before_ids": []},
+        "tp1": {"state": "unsent"},
+        "tp2": {"state": "submitting", "pid": "42", "before_ids": []},
+    }}}
+    notifications.notify_runner_partial_submission(None, pos, ["main", "tp1", "tp2"])
+    assert messages[0].count("docker compose exec api python -m backend.app.runner_approval") == 1
+    assert "--leg main</code>" in messages[0]
+    assert "id&lt;&amp;&gt;" in messages[0]

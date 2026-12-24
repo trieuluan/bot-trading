@@ -9,11 +9,18 @@ from sqlalchemy import select, text
 
 from backend.app import brain, db, paper, runner
 from backend.app import execution_policy as ep
-from backend.app.db import EvaluationTrace, PaperTrade, PaperWallet, RunnerPosition
+from backend.app.db import (
+    EvaluationTrace,
+    PaperCommand,
+    PaperNotification,
+    PaperTrade,
+    PaperWallet,
+    RunnerPosition,
+)
 from backend.app.futures_symbols import symbol_scope
 from backend.app.main import app
 from backend.app.market import Candle
-from backend.app.runner_broker import ExnessDemoBroker, MexcPaperBroker
+from backend.app.runner_broker import ExnessDemoBroker, MexcPaperBroker, _cmd_id
 from backend.tests.test_paper import Market
 
 H4 = 14400
@@ -158,7 +165,8 @@ def test_staged_entry_pullback_breakout_timeout_and_invalidation():
 
 
 @pytest.mark.parametrize("crash_after_partial", [False, True])
-def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch, crash_after_partial):
+@pytest.mark.parametrize("tp2_only", [False, True])
+def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch, crash_after_partial, tp2_only):
     close_t = BASE + 40 * H4
     d = datetime.fromtimestamp(close_t, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     assert runner.snapshot_opening_equity("10000", d, "s", venue="mexc", account="mexc_paper")
@@ -258,6 +266,11 @@ def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch, c
         tr = s.execute(select(PaperTrade)).scalar_one()
         assert pos.size == pytest.approx(1.0)
         assert tr.quantity == pytest.approx(1.0)
+        command = s.get(PaperCommand, _cmd_id(pos.order_id, "tp1"))
+        assert command.result["closed_size"] == pytest.approx(1.0)
+        assert command.result["realized_net"] == pytest.approx(3.4)
+        assert pos.stop == pytest.approx(pos.entry + 0.1 * pos.execution_plan["risk_dist"])
+        assert s.get(PaperNotification, f"runner:{pos.id}:tp1") is not None
         assert pos.stop > 98.0 and tr.stop == pytest.approx(pos.stop)
         assert pos.execution_plan["tp1_done"] is True
         assert pos.execution_plan["trail_activated"] is True
@@ -271,6 +284,14 @@ def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch, c
         Candle(close_t + 4 * H4, 102.9, 103.8, 102.1, 103.6, 1.0),
     ]
     next_close = close_t + 5 * H4
+    if tp2_only:
+        with db.Session.begin() as session:
+            position = session.scalar(select(RunnerPosition))
+            position.execution_plan = {**position.execution_plan, "tp1_done": False, "tp1_skipped": True,
+                                       "tp2_done": True, "trail_activated": False, "trail_activate_r": 1000,
+                                       "take_profits": [{"name": "tp2", "price": 103, "fraction": 0.5},
+                                                        {"name": "main", "price": 120, "fraction": 0.5}]}
+        monkeypatch.setattr(runner, "compute_trailing_stop", lambda plan, side, entry, stop, candles, policy: 100.5)
     runner.process_close(
         venue="mexc",
         account="mexc_paper",
@@ -293,6 +314,8 @@ def test_runner_staged_partial_and_trailing_end_to_end_mexc_paper(monkeypatch, c
         tr = s.execute(select(PaperTrade)).scalar_one()
         assert pos.stop > 100.0
         assert tr.stop == pytest.approx(pos.stop)
+        if tp2_only:
+            assert pos.execution_plan["trail_activated"] is True
 
     # Close remaining 1.0 @ bid 103.9 (Market(104.0) sets bid=103.9, ask=104.1)
     # Combined net PnL: Leg1 (103.0 - 99.6 = +3.4) + Leg2 (103.9 - 99.6 = +4.3) = +7.7
@@ -341,6 +364,12 @@ def test_exness_demo_broker_split_vs_min_lot_fallback_and_patch_stop():
     assert r_split["split_legs"] is True and r_split["single_leg_fallback"] is False
     posts = [m for m in mutations if m[0] == "POST"]
     assert len(posts) == 2 and posts[0][2]["volume"] == "0.02" and posts[1][2]["volume"] == "0.02"
+    assert [(post[1], post[2]) for post in posts] == [
+        (broker._leg_key("k-split", "tp1"), {"instrument": "EURUSD", "side": "buy", "volume": "0.02",
+         "stop_loss_price": "1.09000", "take_profit_price": "1.11500", "comment": "k-split:tp1"}),
+        ("k-split", {"instrument": "EURUSD", "side": "buy", "volume": "0.02",
+         "stop_loss_price": "1.09000", "take_profit_price": "1.12500", "comment": "k-split"}),
+    ]
 
     # 0.01 lot (1000 units) auto-falls back to 1 leg without error
     mutations.clear()

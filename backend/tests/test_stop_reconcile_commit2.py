@@ -105,6 +105,35 @@ def test_claim_rejects_changed_release_or_submission_key():
     assert not _state()[1].get("exness_stop_intents")
 
 
+@pytest.mark.parametrize("case", ["missing", "wrong_pid", "looser", "intent", "wrong_key", "floor", "normal_equal"])
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_catch_up_claim_fails_closed(case, side):
+    from backend.app.runner_stop import StopChanges
+    plan = {"exness_legs": {"main": {"pid": "p1", "stop_sync": case != "missing"}}}
+    if case == "wrong_pid":
+        plan["exness_legs"]["main"]["pid"] = "p2"
+    if case == "intent":
+        plan["exness_stop_intents"] = {"p1": item()}
+    if case == "floor":
+        plan["exness_stop_floors"] = {"p1": 100}
+    _position(stop=100, plan=plan, side=side)
+    changes = StopChanges("sl-test", "acc-ex", "sl-test", "XAUUSD", side)
+    claim, _, _ = changes.callbacks("p1", "ord-p1", (99 if side == "long" else 101) if case == "looser" else 100,
+                                    "key", catch_up=case != "normal_equal")
+    with pytest.raises(ValueError):
+        claim({"key": "wrong" if case == "wrong_key" else "key"})
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_catch_up_claim_accepts_current_stop(side):
+    from backend.app.runner_stop import StopChanges
+    _position(stop=100, plan={"exness_legs": {"main": {"pid": "p1", "stop_sync": True}}}, side=side)
+    changes = StopChanges("sl-test", "acc-ex", "sl-test", "XAUUSD", side)
+    claim, _, _ = changes.callbacks("p1", "ord-p1", 100, "key", catch_up=True)
+    claim({"key": "key"})
+    assert _state()[1]["exness_stop_intents"]["p1"]["target"] == 100
+
+
 def test_release_audit_and_new_key(monkeypatch, capsys):
     from scripts.reconcile_stop_intent import run
     _position(plan={"pending_stop": 95, "exness_stop_intents": {"p1": item()}})

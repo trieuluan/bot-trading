@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 
 test('pipeline follows each execution plan', async () => {
   const root = fileURLToPath(new URL('../', import.meta.url));
@@ -78,6 +80,51 @@ test('pipeline follows each execution plan', async () => {
   } finally {
     await server.close();
   }
+});
+
+test('pipeline reports actual take-profit fractions', async () => {
+  const server = await createServer({ root: fileURLToPath(new URL('../', import.meta.url)), optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
+  try {
+    const { buildPipelineStepsVi } = await server.ssrLoadModule('/src/lib/brain-explain.ts');
+    const overview = { pair: { env: 'paper', envLabel: 'PAPER' }, orderRiskPct: .5, riskCapPct: 4 };
+    const base = { timeframe: 'H4', state: 'ready', checklist: [], traces: [], size: null, strategyId: 'ema_pullback' };
+    const parts = [
+      { name: 'tp1', label: 'TP1', fraction: .2, r: 1, done: true },
+      { name: 'tp2', label: 'TP2', fraction: .3, r: 2, done: true },
+      { name: 'main', label: 'TP3', fraction: .5, r: 3, done: false },
+    ];
+    for (const count of [0, 2, 3]) {
+      const steps = buildPipelineStepsVi(overview, { ...base, execution: { position_status: 'open', take_profits: parts.slice(0, count) } }, '');
+      assert.equal(steps[4].badge, count ? 'Đã chốt 50%' : 'SL gốc (2 ATR)');
+      if (count === 3) assert.match(steps[4].tooltip.description, /TP3: \+3\.00R \(50%\)/);
+    }
+  } finally { await server.close(); }
+});
+
+test('close dialog orders labelled legs and warns about unresolved parts', async () => {
+  const server = await createServer({ root: fileURLToPath(new URL('../', import.meta.url)), optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
+  try {
+    const { CloseOrderModal } = await server.ssrLoadModule('/src/components/orders/CloseOrderModal.tsx');
+    const order = { symbol: 'EURUSD', status: 'closing', runner_position_id: 'id', split_parts: [
+      { name: 'main', label: 'TP3', status: 'unknown' }, { name: 'tp2', label: 'TP2', status: 'open' },
+      { name: 'tp1', label: 'TP1', status: 'open' },
+    ], size: 9, manual_close: { recheck: { state: 'open', token: 'token', checked_at: Date.now() / 1000, open_lots: .5, unresolved: ['main'] } } };
+    const render = (value, retry) => renderToStaticMarkup(React.createElement(CloseOrderModal, { order: value, current: value, retry, confirmedToken: 'token', onClose() {}, onSubmit() {} }));
+    const html = render(order, true);
+    assert.ok(html.indexOf('(TP1)') < html.indexOf('(TP2)'));
+    assert.doesNotMatch(html, /\(TP3\)/);
+    assert.match(html, /Chưa rõ kết quả phần TP3\. Lần gửi này không gồm phần đó\./);
+    assert.match(html, /0\.5 lot/);
+    assert.ok(html.indexOf('Chưa rõ kết quả phần TP3') < html.indexOf('(TP1)'));
+    const one = render({ ...order, split_parts: order.split_parts.filter((part) => part.name !== 'tp2') }, true);
+    assert.match(one, /Các phần sẽ gửi đóng lại:/);
+    assert.match(one, /\(TP1\)/);
+    assert.match(one, /Chưa rõ kết quả phần TP3/);
+    const first = render({ ...order, status: 'open' }, false);
+    assert.match(first, /Các phần sẽ đóng cùng lúc:/);
+    assert.match(first, /\(TP3\)/);
+    assert.doesNotMatch(first, /Các phần sẽ gửi đóng lại:/);
+  } finally { await server.close(); }
 });
 
 test('position badges remain local to each strategy and exclude closed inspection', async () => {
@@ -580,4 +627,39 @@ test('Rules 1 & 4: Shadow inspection strips leaked real position state from badg
   } finally {
     await server.close();
   }
+});
+
+test('take profit metrics share position risk and entry', async () => {
+  const server = await createServer({ root: fileURLToPath(new URL('../', import.meta.url)), optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
+  try {
+    const { takeProfitMetrics } = await server.ssrLoadModule('/src/lib/take-profits.ts');
+    const parts = (prices, fractions) => prices.map((price, index) => ({ name: `tp${index + 1}`, price, fraction: fractions[index], r: 999, not_opened: false }));
+    assert.deepEqual(takeProfitMetrics(parts([115, 120], [.5, .5]), 100, 10, 1, 100), [{ r: 1.5, money: 75 }, { r: 2, money: 100 }]);
+    assert.deepEqual(takeProfitMetrics(parts([90, 80, 70], [.2, .3, .5]), 100, 10, -1, 100).map(x => x.money), [20, 60, 150]);
+    const three = parts([110, 120, 130], [.2, .3, .5]);
+    three[0].not_opened = true;
+    const adjusted = takeProfitMetrics(three, 100, 10, 1, 80).map(x => x.money);
+    assert.equal(adjusted[0], null);
+    assert.ok(Math.abs(adjusted[1] - 60) < 1e-9);
+    assert.equal(adjusted[2], 150);
+    assert.equal(takeProfitMetrics(parts([120], [1]), 100, 10, 1, 100)[0].money, 200);
+    assert.equal(takeProfitMetrics(parts([120], [1]), 100, 10, 1, null)[0].money, null);
+    assert.equal(takeProfitMetrics(parts([120], [1]), 110, 10, 1, 100)[0].r, 1);
+  } finally { await server.close(); }
+});
+
+test('take-profit labels cover old targets, single legs and dynamic policies', async () => {
+  const server = await createServer({ root: fileURLToPath(new URL('../', import.meta.url)), optimizeDeps: { noDiscovery: true, include: [] }, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' });
+  try {
+    const { takeProfitText, policyTakeProfitText } = await server.ssrLoadModule('/src/lib/take-profits.ts');
+    const format = (value) => value.toFixed(3);
+    const parts = [1, 2, 3].map((n) => ({ name: `tp${n}`, label: `TP${n}`, price: 3 + n / 100, fraction: n === 3 ? .5 : n === 2 ? .3 : .2, done: n === 1, not_opened: false }));
+    assert.equal(takeProfitText([], null, false, format), 'Chưa có dữ liệu');
+    assert.equal(takeProfitText([], 3.08, false, format), 'TP @ 3.080');
+    assert.equal(takeProfitText([parts[2]], 3.08, true, format), '1 chân (min lot) · TP @ 3.030');
+    assert.equal(takeProfitText([], 3.08, true, format), '1 chân (min lot) · TP @ 3.080');
+    assert.match(takeProfitText(parts.slice(0, 2), null, false, format), /TP1 20% @ 3.010 · Đã chốt · TP2 30%/);
+    assert.match(takeProfitText(parts, null, false, format), /TP3 50% @ 3.030/);
+    for (const count of [0, 2, 3]) assert.deepEqual(parts.slice(0, count).map((p, index) => policyTakeProfitText({ fraction: p.fraction, r: index === count - 1 ? null : 1.5 })), count === 0 ? [] : count === 2 ? ['20% @1.5R', '30% @ mục tiêu'] : ['20% @1.5R', '30% @1.5R', '50% @ mục tiêu']);
+  } finally { await server.close(); }
 });

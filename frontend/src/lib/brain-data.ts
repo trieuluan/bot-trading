@@ -19,7 +19,6 @@ export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
     timeframes: ['H4', 'D1'],
     paramsSummary: 'entry=20 · exit=10 · atr=14 · stop=2 ATR',
     requires: ['candles_h4_d1', 'atr_14', 'funding_asof'],
-    exitRuleLabel: 'Thoát theo kênh 10 nến (TP: null)',
   },
   ema_pullback: {
     id: 'ema_pullback',
@@ -28,7 +27,6 @@ export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
     timeframes: ['H4'],
     paramsSummary: 'fast=50 · slow=200 · SL=2 ATR H4 · Staging M15 · TP cản [1.4..3.2R]/2R',
     requires: ['candles_h4', 'ema_50_200', 'atr_14'],
-    exitRuleLabel: 'Cản >=1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
   },
   bb_squeeze_breakout: {
     id: 'bb_squeeze_breakout',
@@ -37,7 +35,6 @@ export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
     timeframes: ['H4'],
     paramsSummary: 'bb=20,2 · squeeze=100 · SL=2 ATR H4 · Staging M15 · TP cản/2R',
     requires: ['candles_h4', 'bb_20_2', 'atr_14'],
-    exitRuleLabel: 'Cản >=1.2R · Chốt 50% @1.5R + SL Swing H4 + TP2 cản/2R',
   },
   rsi2_mean_reversion: {
     id: 'rsi2_mean_reversion',
@@ -46,7 +43,6 @@ export const STRATEGIES: Record<StrategyId, StrategyMeta> = {
     timeframes: ['D1'],
     paramsSummary: 'rsi=2 · trend=SMA200 · Staging H1 · exit=SMA5/5D · SL=2 ATR D1',
     requires: ['candles_d1', 'sma_200', 'atr_14'],
-    exitRuleLabel: 'Staging H1 + Dời BE sau +1.2R + Thoát SMA5 / max 5D',
   },
 };
 

@@ -27,6 +27,7 @@ import type {
   UnifiedOrderRow,
 } from '../../types/brain';
 import { formatAccountMoney, type LiveChartTick, type LiveFormingCandle } from '../../lib/c7-api';
+import { takeProfitMetrics } from '../../lib/take-profits';
 import { stopLabelData } from '../../lib/stop-label';
 import {
   placeChartChip,
@@ -587,11 +588,12 @@ export function WorkspaceChartCanvas({
       );
     }
 
-    if (overlays.slTp && evaluation.execution?.tp1 != null) {
-      const tp1Px = evaluation.execution.tp1;
+    const tpParts = evaluation.execution?.take_profits ?? [];
+    for (const part of overlays.slTp ? tpParts.slice(0, -1) : []) {
+      if (part.not_opened || part.price == null) continue;
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
-          price: tp1Px,
+          price: part.price,
           color: priceLabelColors.tp1[isLightTheme ? 'light' : 'dark'][0],
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
@@ -601,7 +603,7 @@ export function WorkspaceChartCanvas({
       );
     }
 
-    if (overlays.slTp && activeTargetPx !== null) {
+    if (overlays.slTp && activeTargetPx !== null && !tpParts.at(-1)?.not_opened) {
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
           price: activeTargetPx,
@@ -612,7 +614,7 @@ export function WorkspaceChartCanvas({
           title: '',
         }),
       );
-    } else if (overlays.slTp && evaluation.exitChannelLevel !== null) {
+    } else if (overlays.slTp && activeTargetPx === null && evaluation.exitChannelLevel !== null) {
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
           price: evaluation.exitChannelLevel,
@@ -1020,32 +1022,30 @@ export function WorkspaceChartCanvas({
       )
         add('original', exec.initial_stop, '○ SL GỐC', 'original', 40);
     }
-    if (overlays.slTp && exec?.tp1 != null && !isShadowPos)
-      add(
-        'tp1',
-        exec.tp1,
-        '◐ TP1 · 50%',
-        'tp1',
-        70,
-        `+1.50R${pos && !pos.isShadow && pos.riskAmount ? ` · ${formatAccountMoney(0.75 * pos.riskAmount, currency, { signed: true })}` : ''}`,
-      );
-    if (overlays.slTp && target != null) {
-      const r = risk > 0 && entry != null && sign ? (sign * (target - entry)) / risk : null;
-      const metric =
-        r == null
-          ? undefined
-          : `${r > 0 ? '+' : ''}${r.toFixed(2)}R${pos && !pos.isShadow && pos.riskAmount ? ` · ${formatAccountMoney(r * pos.riskAmount, currency, { signed: true })}` : ''}`;
+    const tpParts = exec?.take_profits ?? [];
+    const metricParts = tpParts.map((part, index) => index === tpParts.length - 1 && target != null ? { ...part, price: target } : part);
+    const metrics = takeProfitMetrics(metricParts, entry, risk, sign, pos && !isShadowPos ? pos.riskAmount : null);
+    const tpMetric = (metric: { r: number | null; money: number | null }) => metric.r == null ? undefined
+      : `${metric.r > 0 ? '+' : ''}${metric.r.toFixed(2)}R${metric.money != null ? ` · ${formatAccountMoney(metric.money, currency, { signed: true })}` : ''}`;
+    if (overlays.slTp && !isShadowPos) for (const [index, part] of tpParts.slice(0, -1).entries()) {
+      if (part.not_opened) continue;
+      add(`tp-${part.name}`, part.price, `${part.done ? '✓' : '◐'} ${part.label} · ${(part.fraction * 100).toFixed(0)}%`, 'tp1', 70, tpMetric(metrics[index]));
+    }
+    const finalPart = tpParts.at(-1);
+    if (overlays.slTp && target != null && !finalPart?.not_opened) {
+      const fallback = { name: 'main', label: 'TP', price: target, fraction: 1, r: null, done: false, not_opened: false };
+      const metric = tpMetric(finalPart ? metrics[metrics.length - 1] : takeProfitMetrics([fallback], entry, risk, sign, pos && !isShadowPos ? pos.riskAmount : null)[0]);
       add(
         'tp',
         target,
         isShadowPos
           ? '◎ SHADOW TP (KHÔNG VÀO TIỀN)'
-          : `◎ ${exec?.tp_source === 'structure' ? 'TP CẢN' : exec?.tp_source === 'fallback_2r' ? 'TP 2R' : 'TP'}`,
+          : `${finalPart?.done ? '✓' : '◎'} ${exec?.tp_source === 'structure' ? 'TP CẢN' : exec?.tp_source === 'fallback_2r' ? 'TP 2R' : 'TP'}`,
         isShadowPos ? 'shadow' : 'tp',
         80,
         metric,
       );
-    } else if (overlays.slTp)
+    } else if (overlays.slTp && target == null)
       add(
         'channel',
         evaluation.exitChannelLevel,

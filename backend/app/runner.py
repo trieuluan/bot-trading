@@ -9,6 +9,7 @@ Entries are gated by health, C6 (demo), daily loss, HALT and admission. Exits ar
 All writers of account exposure take the same account lock as risk_admission.admit.
 """
 import hashlib
+import html
 import logging
 import math
 import time
@@ -32,7 +33,7 @@ from .db import (
     WorkspaceCandle,
 )
 from .evaluation_trace import label_closed_order, persist_evaluation
-from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry
+from .execution_policy import build_execution_plan, compute_trailing_stop, evaluate_staged_entry, leg_never_opened, take_profits
 from .notifications import (
     notify_runner_close,
     notify_runner_close_uncertain,
@@ -41,9 +42,12 @@ from .notifications import (
     notify_runner_open,
     notify_runner_pending_alert,
     notify_runner_partial,
+    notify_runner_partial_submission,
     notify_runner_stop_update,
     notify_runner_stop_alert,
     notify_runner_unknown_position,
+    queue,
+    runner_approval_command,
 )
 from .risk_admission import AdmissionRejected, Exposure, account_lock_key, admit, check_admission
 from .risk_halt import require_entries_allowed
@@ -82,6 +86,9 @@ def _now(now=None):
 
 def _is_be_locked(pos):
     if pos["status"] != "open" or not bool(pos.get("stop_on_broker")):
+        return False
+    legs = (pos.get("execution_plan") or {}).get("exness_legs") or {}
+    if any(leg.get("stop_sync") or (not leg_never_opened(leg) and not leg.get("pid")) for leg in legs.values()):
         return False
     side = pos["side"]
     stop = float(pos["stop"])
@@ -335,6 +342,7 @@ def process_close(*, venue, account, symbol, strategy, timeframe, candle_close, 
             trail_reached = bool(
                 plan_cur.get("trail_activated")
                 or plan_cur.get("tp1_done")
+                or any(plan_cur.get(f"{part['name']}_done") for part in take_profits(plan_cur) if part["name"] != "main")
                 or (risk_dist > 0 and direction * (float(candles[-1].close) - float(held["entry"])) / risk_dist >= activate_r)
             )
             if _apply_trailing_stop(held, new_stop, broker, trail_activated=trail_reached, now=now):
@@ -449,6 +457,7 @@ def _reserve(ev, evaluation, mode, features, equity, q, beta_candles, broker, no
                 POS.c.stop_on_broker,
                 POS.c.entry,
                 POS.c.stop,
+                POS.c.execution_plan,
             ).where(POS.c.account == ev["account"], POS.c.status.in_(ACTIVE))
         ).mappings().all()
         exposures = [
@@ -526,6 +535,8 @@ def _submit(ev, broker, now, *, entry_context=None):
         return {"status": pos["status"]}
     plan = dict(pos["execution_plan"]) if isinstance(pos.get("execution_plan"), dict) else None
     exness = getattr(broker, "leg_reconciliation", False)
+    manifest = (plan or {}).get("exness_legs") or {}
+    all_unsent = bool(manifest) and all(leg.get("state") == "unsent" for leg in manifest.values())
     try:
         found = broker.find_order(pos["order_id"])
         if found is not None:
@@ -534,10 +545,10 @@ def _submit(ev, broker, now, *, entry_context=None):
         if plan and plan.get("expires_at"):
             max_close = max(max_close, int(plan["expires_at"]) + 3600)
         if now >= max_close:
-            if exness and ev.get("phase") == "submitting":
+            if exness and ev.get("phase") == "submitting" and not all_unsent:
                 return {"status": "retry", "reason": "legacy submit outcome unknown"}
             return _cancel(ev, pos, "signal window expired")
-        if exness and ev.get("phase") == "submitting":
+        if exness and ev.get("phase") == "submitting" and not all_unsent:
             return {"status": "retry", "reason": "legacy submit outcome unknown"}
 
         context = entry_context(pos, ev) if entry_context else None
@@ -568,10 +579,10 @@ def _submit(ev, broker, now, *, entry_context=None):
                         raise AdmissionRejected(str(exc)) from exc
                 if leg:
                     legs = dict(current_plan.get("exness_legs") or {})
-                    if leg in legs:
+                    if leg in legs and legs[leg].get("state") != "unsent":
                         raise RuntimeError("Leg already authorized; reconcile first")
                     evidence = evidence or {}
-                    legs[leg] = {"state": "submitting", "at": evidence.get("submitted_at") or now, "stop": stop,
+                    legs[leg] = {**legs.get(leg, {}), "state": "submitting", "at": evidence.get("submitted_at") or now, "stop": stop,
                                  **{key: evidence[key] for key in ("before_ids", "request") if key in evidence}}
                     current_plan["exness_legs"] = legs
                     conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
@@ -587,10 +598,28 @@ def _submit(ev, broker, now, *, entry_context=None):
                 current_plan["exness_legs"][leg].update(state="accepted", response_pid=pid)
                 conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
 
+        def prepare_manifest(legs, skipped):
+            with _locked(pos["account"]) as conn:
+                current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+                current_plan = dict(current["execution_plan"] or {})
+                existing = current_plan.get("exness_legs") or {}
+                if current["status"] != "pending" or any(leg.get("state") != "unsent" for leg in existing.values()):
+                    raise RuntimeError("Entry already prepared")
+                for part in take_profits(current_plan):
+                    current_plan.pop(f"{part['name']}_skipped", None)
+                current_plan.update({f"{name}_skipped": True for name in skipped})
+                if legs:
+                    current_plan["exness_legs"] = legs
+                else:
+                    current_plan.pop("exness_legs", None)
+                conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
+
         if not exness:
             intent()
         kwargs = dict(intent=intent, accepted=accepted) if exness else {}
         if plan and plan.get("partial_enabled") and hasattr(broker, "submit_dynamic"):
+            if exness:
+                kwargs.update(parts=take_profits(plan), prepare_manifest=prepare_manifest)
             found = broker.submit_dynamic(pos["order_id"], pos["symbol"], pos["side"], pos["size"], pos["stop"],
                                           plan.get("tp1"), plan.get("tp2"), split=True, **kwargs)
         else:
@@ -611,15 +640,34 @@ def _submit(ev, broker, now, *, entry_context=None):
 
 
 def _adopt(ev, pos, found, now):
-    legs = (pos.get("execution_plan") or {}).get("exness_legs") or {}
-    if any("before_ids" in leg for leg in legs.values()) and not found.get("complete"):
+    if found.get("recovered_legs"):
+        return {"status": "retry", "reason": "recovered broker legs require reconciliation"}
+    legs = {name: dict(leg) for name, leg in ((pos.get("execution_plan") or {}).get("exness_legs") or {}).items()}
+    if pos["venue"] == "exness" and found.get("unprotected") and len(legs) == 1:
+        submitted_at = next(iter(legs.values())).get("at")
+        if type(submitted_at) in (int, float) and math.isfinite(submitted_at) and submitted_at > 0 and now < submitted_at + 60:
+            return {"status": "retry", "reason": "broker stop not confirmed"}
+    unsent = [name for name, leg in legs.items() if leg_never_opened(leg)]
+    missing = list(found.get("unresolved") or []) + unsent
+    if any("before_ids" in leg for leg in legs.values()) and not found.get("known_complete"):
         return {"status": "retry", "reason": "broker legs not fully confirmed"}
+    if any("before_ids" in leg for leg in legs.values()) and not found.get("closed") and found.get("unresolved"):
+        sent_times = [leg.get("at") for leg in legs.values() if not leg_never_opened(leg)]
+        if (not found.get("open_ids") or not found.get("known_complete") or not sent_times
+                or any(type(stamp) not in (int, float) or not math.isfinite(stamp) for stamp in sent_times)
+                or now < max(sent_times) + 30):
+            return {"status": "retry", "reason": "broker legs not fully confirmed"}
     if not found.get("complete", True) and not found.get("open_ids"):
         return {"status": "retry", "reason": "broker outcome unknown"}
     plan = dict(pos["execution_plan"]) if isinstance(pos.get("execution_plan"), dict) else None
+    names = [part["name"] for part in take_profits(pos.get("execution_plan") or {})]
+    names += [name for name in legs if name not in names]
+    open_ids = found.get("open_ids") or ()
+    first_open = next((found.get("leg_ids", {}).get(name) for name in names
+                       if found.get("leg_ids", {}).get(name) in open_ids), None)
     values = dict(
         status="closing" if found.get("closed") else "open",
-        broker_order_id=found.get("broker_order_id"),
+        broker_order_id=found.get("broker_order_id") or first_open,
         stop_on_broker=bool(found.get("stop_attached")),
         opened_at=now,
     )
@@ -643,7 +691,24 @@ def _adopt(ev, pos, found, now):
         new_dist = abs(entry_px - stop_px)
         if old_dist > 0 and new_dist > 0:
             values["risk"] = float(pos["risk"]) * (new_dist / old_dist)
+    if unsent:
+        try:
+            volumes = {name: float(leg["request"]["volume"]) for name, leg in legs.items()}
+            if any(not math.isfinite(volume) or volume <= 0 for volume in volumes.values()):
+                raise ValueError("invalid volume")
+            fraction = sum(volume for name, volume in volumes.items() if name not in unsent) / sum(volumes.values())
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return {"status": "retry", "reason": "unknown unsent volume"}
+        for name in unsent:
+            if legs[name].get("state") == "not_opened":
+                legs[name]["unopened_reduction"] = {
+                    field: float(values.get(field, pos[field])) * volumes[name] / sum(volumes.values())
+                    for field in ("size", "risk", "notional")}
+        for field in ("size", "risk", "notional"):
+            values[field] = float(values.get(field, pos[field])) * fraction
     if plan is not None:
+        if legs:
+            plan["exness_legs"] = legs
         plan["stage"] = "open"
         plan["initial_stop"] = stop_px
         plan["risk_dist"] = abs(entry_px - stop_px)
@@ -665,6 +730,9 @@ def _adopt(ev, pos, found, now):
             plan["tp1_broker_order_id"] = str(tp1_pid)
         values["execution_plan"] = plan
     with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "pending")).mappings().first()
+        if not current or current["execution_plan"] != pos["execution_plan"]:
+            return {"status": "retry", "reason": "position changed during reconciliation"}
         if pos["venue"] == "exness" and found.get("leg_ids"):
             ids = set(found["leg_ids"].values())
             others = conn.execute(select(POS).where(POS.c.account == pos["account"], POS.c.venue == "exness", POS.c.id != pos["id"])).mappings().all()
@@ -683,10 +751,12 @@ def _adopt(ev, pos, found, now):
             with OrmSession(bind=conn) as s:
                 if not found.get("closed"):
                     notify_runner_open(s, pos_notif, entry_px, stop_px, pos["target"], now)
+                    if missing:
+                        notify_runner_partial_submission(s, pos_notif, missing)
                 s.flush()
     if found.get("closed"):
         _done(ev["id"], "closed")
-        return _finalize(pos, found.get("net_pnl"), "broker_reconcile", now, "broker_exit",
+        return _finalize({**pos, **values}, found.get("net_pnl"), "broker_reconcile", now, "broker_exit",
                          paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
                          broker_closed_at=found.get("broker_closed_at"), deal_time=found.get("deal_time"),
                          missing_close_costs=found.get("missing_close_costs"), inferred_reason=found.get("inferred_close_reason"),
@@ -694,10 +764,13 @@ def _adopt(ev, pos, found, now):
     _done(ev["id"], "opened")
     return {"status": "opened", "position_id": pos["id"], "stop_on_broker": bool(found.get("stop_attached"))}
 
-def _cancel(ev, pos, reason):
+def _cancel(ev, pos, reason, *, expected_plan=None):
     with _locked(pos["account"]) as conn:
         current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
-        if (current["execution_plan"] or {}).get("exness_legs"):
+        if expected_plan is not None and current["execution_plan"] != expected_plan:
+            return {"status": "retry", "reason": reason}
+        legs = (current["execution_plan"] or {}).get("exness_legs") or {}
+        if any(not leg_never_opened(leg) for leg in legs.values()):
             return {"status": "retry", "reason": reason}
         conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "pending").values(status="cancelled"))
     _done(ev["id"], reason)
@@ -705,6 +778,7 @@ def _cancel(ev, pos, reason):
 
 # --- exits, stops, labels --------------------------------------------------------------------
 def _mark_closing(conn, pos, reason, now):
+    pos = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
     if pos["status"] == "open":
         plan = {**(pos["execution_plan"] or {}), "notification_close_reason": reason, "closing_since": now}
         conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == "open")
@@ -1098,8 +1172,12 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
             dec = evaluate_staged_entry(plan, pos["side"], sub_candles, now, cost_to_risk=cost_to_risk)
             if dec["action"] == "wait":
                 if dec["bars_waited"] != plan.get("bars_waited"):
-                    plan["bars_waited"] = dec["bars_waited"]
                     with _locked(account) as conn:
+                        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "staging")).mappings().first()
+                        if not current or current["execution_plan"] != pos["execution_plan"]:
+                            continue
+                        plan = dict(current["execution_plan"] or {})
+                        plan["bars_waited"] = dec["bars_waited"]
                         conn.execute(
                             update(POS)
                             .where(POS.c.id == pos["id"], POS.c.status == "staging")
@@ -1112,6 +1190,10 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
             elif dec["action"] == "enter":
                 try:
                     with _locked(account) as conn:
+                        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "staging")).mappings().first()
+                        if not current or current["execution_plan"] != pos["execution_plan"]:
+                            continue
+                        plan = dict(current["execution_plan"] or {})
                         with OrmSession(bind=conn) as s:
                             require_entries_allowed(s, plan.get("entry_environment") or entry_environment(pos["venue"]))
                         plan["stage"] = "pending"
@@ -1139,21 +1221,26 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
         elif pos["status"] == "open":
             if (
                 plan.get("partial_enabled")
-                and not plan.get("tp1_done")
                 and not plan.get("split_legs")
                 and not plan.get("single_leg_fallback")
-                and plan.get("tp1") is not None
                 and quote is not None
                 and quote_at is not None
                 and now - quote_at <= 30
             ):
                 px = float(quote["bid"]) if pos["side"] == "long" else float(quote["ask"])
-                hit = px >= float(plan["tp1"]) if pos["side"] == "long" else px <= float(plan["tp1"])
-                if hit and hasattr(broker, "partial_close"):
-                    result = _partial(pos, broker, now)
-                    if result:
-                        out.append(result)
-            elif pos["venue"] != "exness" and plan.get("tp1_done") and plan.get("tp1_be_stop") is not None:
+                for part in take_profits(plan):
+                    if part["name"] == "main" or part.get("price") is None:
+                        continue
+                    hit = px >= float(part["price"]) if pos["side"] == "long" else px <= float(part["price"])
+                    if hit and hasattr(broker, "partial_close"):
+                        result = _partial(pos, broker, now, part=part, apply_stop=False)
+                        if result:
+                            out.append(result)
+            if pos["venue"] != "exness":
+                with db.Session() as session:
+                    pos = session.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
+                plan = pos.get("execution_plan") or {}
+            if pos["venue"] != "exness" and plan.get("tp1_be_stop") is not None:
                 be_stop = float(plan["tp1_be_stop"])
                 needs_be = (
                     (pos["side"] == "long" and float(pos["stop"]) < be_stop - 1e-9)
@@ -1166,30 +1253,40 @@ def advance_execution(*, account, symbol, sub_candles, quote, quote_at, broker, 
 
 def _tp1_be_stop(pos, plan):
     direction = 1 if pos["side"] == "long" else -1
-    risk_dist = float(plan.get("risk_dist") or abs(float(pos["entry"]) - float(pos["stop"])))
+    risk_dist = float(plan.get("risk_dist") or abs(float(pos["entry"]) - float(plan.get("initial_stop") if plan.get("initial_stop") is not None else pos["stop"])))
     return float(pos["entry"]) + direction * 0.10 * risk_dist
 
 
-def _partial(pos, broker, now, *, recover_only=False):
+def _partial(pos, broker, now, *, recover_only=False, part=None, apply_stop=True):
     # PaperCommand is committed with the wallet mutation, so replay cannot cut twice.
     with _locked(pos["account"]) as conn:
         current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
         plan = dict(current["execution_plan"] or {})
-        if current["status"] != "open" or plan.get("tp1_done") or plan.get("single_leg_fallback"):
+        part = part or next((item for item in take_profits(plan) if item["name"] == "tp1"), None)
+        if not part:
             return None
-        if recover_only and not plan.get("tp1_pending"):
+        name = part["name"]
+        if current["status"] != "open" or plan.get(f"{name}_done") or plan.get(f"{name}_skipped") or plan.get("single_leg_fallback"):
             return None
-        plan["tp1_pending"] = True
+        if recover_only and not plan.get(f"{name}_pending"):
+            return None
+        plan[f"{name}_pending"] = True
         conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
-    result = broker.find_partial(pos["order_id"]) if hasattr(broker, "find_partial") else None
+    dynamic = name != "tp1" or len(take_profits(plan)) > 2 or part["fraction"] != 0.5
+    result = (broker.find_partial(pos["order_id"], name) if dynamic else broker.find_partial(pos["order_id"])) if hasattr(broker, "find_partial") else None
     if result is None:
         if recover_only:
             return None
-        result = broker.partial_close(pos["order_id"], pos["symbol"], pos["side"], plan.get("partial_fraction", 0.5))
+        kwargs = {"name": name, "parts": take_profits(plan)} if dynamic else {}
+        result = broker.partial_close(pos["order_id"], pos["symbol"], pos["side"], part["fraction"], **kwargs)
     with _locked(pos["account"]) as conn:
         cur = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().one()
         plan = dict(cur["execution_plan"] or {})
-        if cur["status"] != "open" or not plan.pop("tp1_pending", False):
+        if cur["status"] != "open" or not plan.pop(f"{name}_pending", False):
+            return None
+        if result["status"] == "skipped":
+            plan[f"{name}_skipped"] = True
+            conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
             return None
         if result["status"] == "single_leg_fallback":
             plan["single_leg_fallback"] = True
@@ -1197,13 +1294,22 @@ def _partial(pos, broker, now, *, recover_only=False):
             return None
         if result["status"] != "partial_closed":
             return None
-        be_stop = _tp1_be_stop(cur, plan)
-        plan.update(tp1_done=True, tp1_be_stop=be_stop, partial_realized_net=result.get("realized_net"))
+        stop_r = part.get("stop_r")
+        initial_stop = plan.get("initial_stop") if plan.get("initial_stop") is not None else cur["stop"]
+        risk_dist = float(plan.get("risk_dist") or abs(float(cur["entry"]) - float(initial_stop)))
+        be_stop = None if stop_r is None else float(cur["entry"]) + (1 if cur["side"] == "long" else -1) * float(stop_r) * risk_dist
+        plan[f"{name}_done"] = True
+        if result.get("realized_net") is not None:
+            plan["partial_realized_net"] = float(plan.get("partial_realized_net") or 0) + float(result["realized_net"])
+        if be_stop is not None:
+            previous = plan.get("tp1_be_stop")
+            plan["tp1_be_stop"] = (max if cur["side"] == "long" else min)(be_stop, previous) if previous is not None else be_stop
         conn.execute(update(POS).where(POS.c.id == pos["id"]).values(size=float(result["remaining_size"]), execution_plan=plan))
         with OrmSession(bind=conn) as session:
-            notify_runner_partial(session, cur, result, be_stop, now)
+            notify_runner_partial(session, cur, {**result, "tp_name": name}, be_stop, now)
             session.flush()
-    _apply_trailing_stop({**cur, "execution_plan": plan}, be_stop, broker, now=now)
+    if apply_stop and be_stop is not None:
+        _apply_trailing_stop({**cur, "execution_plan": plan}, plan["tp1_be_stop"], broker, now=now)
     return {"status": "partial_closed", "position_id": pos["id"], "realized_net": result.get("realized_net")}
 
 
@@ -1269,8 +1375,18 @@ def _alert_unconfirmed_submission(pos, now):
         if not current:
             return
         legs = (current["execution_plan"] or {}).get("exness_legs") or {}
-        if not any(leg.get("state") in ("submitting", "accepted") and type(leg.get("at")) in (int, float)
-                   and math.isfinite(leg["at"]) and now >= leg["at"] + 300 for leg in legs.values()):
+        if legs and all(leg.get("state") == "unsent" for leg in legs.values()):
+            return
+        if not legs and not current["broker_order_id"]:
+            phase = conn.execute(select(EV.c.phase).where(EV.c.position_id == pos["id"])).scalar()
+            if phase != "submitting":
+                return
+        times = [leg["at"] for leg in legs.values() if leg.get("state") in ("submitting", "accepted", "not_opened")
+                 and type(leg.get("at")) in (int, float) and math.isfinite(leg["at"]) and leg["at"] > 0]
+        if not times:
+            candle = conn.execute(select(EV.c.candle_close).where(EV.c.position_id == pos["id"])).scalar()
+            times = [candle] if candle else []
+        if times and now < min(times) + 300:
             return
         with OrmSession(bind=conn) as session:
             notify_runner_pending_alert(session, current)
@@ -1282,7 +1398,8 @@ def approve_legacy_position(position_id, broker_pid, broker, now=None):
         pos = session.execute(select(POS).where(POS.c.id == position_id, POS.c.venue == "exness", POS.c.status == "pending")).mappings().first()
         if not pos:
             raise ValueError("Pending Exness position not found")
-        legs = (pos["execution_plan"] or {}).get("exness_legs") or {}
+        legs = {name: leg for name, leg in ((pos["execution_plan"] or {}).get("exness_legs") or {}).items()
+                if not leg_never_opened(leg)}
         if len(legs) != 1 or any("before_ids" in leg or leg.get("pid") for leg in legs.values()):
             raise ValueError("Not an unresolved legacy submission")
         ev = session.execute(select(EV).where(EV.c.position_id == position_id)).mappings().first()
@@ -1293,6 +1410,43 @@ def approve_legacy_position(position_id, broker_pid, broker, now=None):
 
 
 def _recover_exness_tp1(pos, found, broker, now):
+    if take_profits(pos.get("execution_plan") or {}):
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == "open")).mappings().first()
+            if not current:
+                return
+            plan = dict(current.get("execution_plan") or {})
+            requested = {str(pid) for pid in plan.get("close_requested_ids") or []}
+            changed = False
+            for part in take_profits(plan):
+                name = part["name"]
+                summary = (found.get("leg_summaries") or {}).get(name) or {}
+                pid = (found.get("leg_ids") or {}).get(name)
+                if (name == "main" or plan.get(f"{name}_done") or not pid or str(pid) in requested
+                        or str(summary.get("pid")) != str(pid) or summary.get("at_target") is not True):
+                    continue
+                stop_r = part.get("stop_r")
+                if stop_r is not None:
+                    try:
+                        risk = float(plan.get("risk_dist") or abs(float(current["entry"]) - float(plan["initial_stop"])))
+                        target = float(current["entry"]) + (1 if current["side"] == "long" else -1) * float(stop_r) * risk
+                        if not math.isfinite(target) or target <= 0 or not math.isfinite(risk) or risk <= 0:
+                            continue
+                    except (KeyError, TypeError, ValueError, ArithmeticError):
+                        continue
+                    tighter = max if current["side"] == "long" else min
+                    plan["tp1_be_stop"] = tighter(target, plan.get("tp1_be_stop", target))
+                plan[f"{name}_done"] = True
+                changed = True
+            if changed:
+                conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
+            target = plan.get("tp1_be_stop")
+            if (target is None or plan.get("pending_stop") is not None or not found.get("open_ids")
+                    or any(leg.get("stop_sync") for leg in (plan.get("exness_legs") or {}).values())):
+                return
+            current = {**current, "execution_plan": plan}
+        _apply_trailing_stop(current, target, broker, now=now)
+        return True
     ids = found.get("leg_ids") or {}
     main_id, tp1_id = ids.get("main"), ids.get("tp1")
     if (found.get("complete") is not True or found.get("closed") or not main_id or not tp1_id
@@ -1324,10 +1478,12 @@ def _recover_exness_tp1(pos, found, broker, now):
             plan.update(tp1_done=True, tp1_be_stop=be_stop)
             conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
         be_stop = plan.get("tp1_be_stop")
-        if be_stop is None or plan.get("pending_stop") is not None:
+        if (be_stop is None or plan.get("pending_stop") is not None
+                or any(leg.get("stop_sync") for leg in legs.values())):
             return
         current = {**current, "execution_plan": plan}
     _apply_trailing_stop(current, be_stop, broker, now=now)
+    return True
 
 
 def _manual_close_recheck(pos, broker, now):
@@ -1339,15 +1495,24 @@ def _manual_close_recheck(pos, broker, now):
         if getattr(getattr(broker, "client", None), "is_live", True):
             raise RuntimeError("Demo broker required")
         found = broker.find_order(pos["order_id"])
-        if found and found.get("complete") is True:
-            open_ids = sorted(str(pid) for pid in found.get("open_ids", []))
+        if found:
+            result["unresolved"] = found.get("unresolved") or []
+        if found and found.get("known_complete", found.get("complete")) is True:
+            open_ids = {str(pid) for pid in found.get("open_ids", [])}
+            manifest = plan.get("exness_legs")
+            if manifest:
+                open_ids &= {str(leg["pid"]) for leg in manifest.values() if leg.get("pid")}
+            open_ids = sorted(open_ids)
             volumes = found.get("open_volumes")
-            if open_ids and isinstance(volumes, dict) and set(volumes) == set(open_ids):
+            if (open_ids and isinstance(volumes, dict)
+                    and (set(open_ids) <= set(volumes) if manifest else set(open_ids) == set(volumes))):
                 result = {"state": "open", "checked_at": now, "token": str(uuid.uuid4()),
                           "open_ids": open_ids, "attempt_tokens": attempts,
-                          "open_volumes": volumes, "open_lots": found.get("open_lots")}
+                          "open_volumes": {pid: volumes[pid] for pid in open_ids},
+                          "open_lots": found.get("open_lots") if set(volumes) == set(open_ids) else None,
+                          "unresolved": found.get("unresolved") or []}
             elif found.get("closed") is True:
-                result = {"state": "closed", "checked_at": now}
+                result = {"state": "closed", "checked_at": now, "unresolved": found.get("unresolved") or []}
     except Exception:
         logging.getLogger(__name__).warning("manual_close_recheck_failed position_id=%s", pos["id"])
     with _locked(pos["account"]) as conn:
@@ -1358,6 +1523,226 @@ def _manual_close_recheck(pos, broker, now):
                 and (current_plan.get("close_attempt_tokens") or {}) == attempts):
             current_plan["manual_recheck"] = result
             conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
+
+
+def _not_opened_values(current, manifest, leg, now):
+    values = {}
+    if current["status"] in ("open", "closing"):
+        volumes = [float(item["request"]["volume"]) for item in manifest.values() if not leg_never_opened(item)]
+        volume = float(leg["request"]["volume"])
+        if not volumes or any(not math.isfinite(value) or value <= 0 for value in volumes):
+            raise ValueError("invalid volume")
+        fraction = 1 - volume / sum(volumes)
+        values.update({field: float(current[field]) * fraction for field in ("size", "risk", "notional")})
+        leg["unopened_reduction"] = {field: float(current[field]) - values[field] for field in values}
+    leg.update(state="not_opened", not_opened_at=now)
+    return values
+
+
+def _settle_unopened(pos, found, broker, now):
+    legs = (pos.get("execution_plan") or {}).get("exness_legs") or {}
+    if len(legs) < 2 or not hasattr(broker, "probe_unopened"):
+        return False
+    changed = False
+    for name in found.get("unresolved") or []:
+        leg = legs.get(name) or {}
+        if (leg.get("state") not in ("submitting", "accepted") or leg.get("pid")
+                or not isinstance(leg.get("at"), (int, float)) or now < leg["at"] + 900
+                or now < (leg.get("last_probe_at") or 0) + 300):
+            continue
+        try:
+            result = broker.probe_unopened(pos, leg, now)
+        except Exception:
+            logging.getLogger(__name__).warning("runner_unopened_probe_failed position_id=%s leg=%s", pos["id"], name)
+            result = None
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("pending", "open", "closing")))).mappings().first()
+            if not current:
+                continue
+            plan = dict(current["execution_plan"] or {})
+            manifest = {key: dict(value) for key, value in (plan.get("exness_legs") or {}).items()}
+            current_leg = manifest.get(name) or {}
+            if (current_leg.get("pid") or current_leg.get("state") != leg.get("state")
+                    or current_leg.get("clean_reads", 0) != leg.get("clean_reads", 0)
+                    or current_leg.get("last_probe_at") != leg.get("last_probe_at")):
+                continue
+            current_leg["last_probe_at"] = now
+            current_leg["clean_reads"] = current_leg.get("clean_reads", 0) + 1 if result and result.get("clean") else 0
+            values = {}
+            if current_leg["clean_reads"] >= 3:
+                try:
+                    values.update(_not_opened_values(current, manifest, current_leg, now))
+                except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                    current_leg["clean_reads"] = 0
+            manifest[name] = current_leg
+            plan["exness_legs"] = manifest
+            values["execution_plan"] = plan
+            conn.execute(update(POS).where(POS.c.id == pos["id"]).values(**values))
+            if result is not None and not result.get("clean"):
+                with OrmSession(bind=conn) as session:
+                    queue(session, f"runner:unopened:{pos['id']}:{name}",
+                          f"Vị thế {html.escape(str(pos['id']))}, phần {html.escape(str(name))}: bằng chứng mơ hồ; PID {html.escape(', '.join(result.get('pids') or []) or 'không rõ')}\n"
+                          f"Kiểm tra: <code>{runner_approval_command(pos, name)}</code>")
+                    session.flush()
+            changed = True
+    return changed
+
+
+def _mark_late_stop_sync(current, plan, leg):
+    old_stop = leg.get("stop") or plan.get("initial_stop")
+    if old_stop is not None:
+        tighter = max if current["side"] == "long" else min
+        target = tighter(float(current["stop"]), float(plan.get("tp1_be_stop") or current["stop"]))
+        if tighter(float(old_stop), target) != float(old_stop):
+            leg["stop_sync"] = True
+
+
+def _restore_unopened(pos, found, *, expected=None):
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status.in_(("pending", "open", "closing")))).mappings().first()
+        if not current:
+            return False
+        plan = dict(current["execution_plan"] or {})
+        legs = {name: dict(leg) for name, leg in (plan.get("exness_legs") or {}).items()}
+        others = conn.execute(select(POS).where(POS.c.account == pos["account"], POS.c.venue == "exness", POS.c.id != pos["id"])).mappings().all()
+        claimed = {str(value) for other in others for value in (other["broker_order_id"], (other["execution_plan"] or {}).get("tp1_broker_order_id")) if value}
+        claimed.update(str(value) for other in others for leg in ((other["execution_plan"] or {}).get("exness_legs") or {}).values()
+                       for value in (leg.get("pid"), leg.get("response_pid")) if value)
+        values = {field: float(current[field]) for field in ("size", "risk", "notional")}
+        restored = []
+        for name, pid in found.get("recovered_legs", {}).items():
+            leg = legs.get(name) or {}
+            observed = ((pos.get("execution_plan") or {}).get("exness_legs") or {}).get(name) or {}
+            owned = {str(value) for other_name, other in legs.items() if other_name != name
+                     for value in (other.get("pid"), other.get("response_pid")) if value}
+            amounts = leg.get("unopened_reduction") or ({field: 0 for field in values} if current["status"] == "pending" else {})
+            if (leg.get("state") != "not_opened" or leg.get("pid") or str(pid) in claimed | owned
+                    or (expected is not None and leg != expected)
+                    or str(pid) in set(leg.get("before_ids") or [])
+                    or any(leg.get(field) != observed.get(field) for field in ("at", "request", "before_ids", "response_pid", "not_opened_at"))
+                    or any(not isinstance(amounts.get(field), (int, float)) or not math.isfinite(amounts[field]) or amounts[field] < 0
+                           for field in values)):
+                continue
+            for field in values:
+                values[field] += amounts[field]
+            leg.update(state="accepted", pid=str(pid))
+            for field in ("clean_reads", "last_probe_at", "last_history_at", "not_opened_at", "unopened_reduction", "owner_exclusions"):
+                leg.pop(field, None)
+            if current["status"] == "open":
+                _mark_late_stop_sync(current, plan, leg)
+            legs[name] = leg
+            claimed.add(str(pid))
+            if name == "main":
+                values["broker_order_id"] = str(pid)
+            restored.append((name, pid))
+        if not restored:
+            return False
+        plan["exness_legs"] = legs
+        values["execution_plan"] = plan
+        conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == current["status"]).values(**values))
+        with OrmSession(bind=conn) as session:
+            for name, pid in restored:
+                queue(session, f"runner:restored:{pos['id']}:{name}",
+                      f"Vị thế {html.escape(str(pos['id']))}, phần {html.escape(str(name))} đã xuất hiện và được quản lý lại; PID {html.escape(str(pid))}.")
+            session.flush()
+        return True
+
+
+def _recover_unopened_history(pos, broker, now, found):
+    if not hasattr(broker, "find_unopened_history"):
+        return pos, found
+    had_found = found is not None
+    found = dict(found or {})
+    recovered = dict(found.get("recovered_legs") or {})
+    for name, leg in ((pos.get("execution_plan") or {}).get("exness_legs") or {}).items():
+        if (name in recovered or leg.get("state") != "not_opened" or "before_ids" not in leg
+                or now < (leg.get("last_history_at") or 0) + 300):
+            continue
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == pos["status"])).mappings().first()
+            if not current:
+                continue
+            plan = dict(current["execution_plan"] or {})
+            legs = {key: dict(value) for key, value in (plan.get("exness_legs") or {}).items()}
+            if legs.get(name) != leg:
+                continue
+            legs[name]["last_history_at"] = now
+            plan["exness_legs"] = legs
+            conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=plan))
+            pos = {**current, "execution_plan": plan}
+        try:
+            pid = broker.find_unopened_history(pos["id"], name, now)
+            if pid:
+                recovered[name] = pid
+        except Exception:
+            logging.getLogger(__name__).warning("runner_unopened_history_failed position_id=%s leg=%s", pos["id"], name)
+    found["recovered_legs"] = recovered
+    return pos, found if had_found or recovered else None
+
+
+def _save_late_leg_ids(pos, found, *, expected=None):
+    ids = found.get("leg_ids") or {}
+    if len(set(ids.values())) != len(ids):
+        logging.getLogger(__name__).warning("runner_duplicate_leg_pid position_id=%s", pos["id"])
+        return None
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"], POS.c.status == pos["status"])).mappings().first()
+        if not current:
+            return None
+        others = conn.execute(select(POS).where(POS.c.account == pos["account"], POS.c.venue == "exness", POS.c.id != pos["id"])).mappings().all()
+        claimed = {str(value) for other in others for value in (other["broker_order_id"], (other["execution_plan"] or {}).get("tp1_broker_order_id")) if value}
+        claimed.update(str(value) for other in others for leg in ((other["execution_plan"] or {}).get("exness_legs") or {}).values()
+                       for value in (leg.get("pid"), leg.get("response_pid")) if value)
+        if claimed.intersection(ids.values()):
+            logging.getLogger(__name__).warning("runner_claimed_leg_pid position_id=%s", pos["id"])
+            return None
+        plan = dict(current["execution_plan"] or {})
+        manifest = plan.get("exness_legs")
+        legs = {name: dict(leg) for name, leg in (manifest or {}).items()}
+        if expected is not None and any(legs.get(name) != expected for name in ids):
+            return None
+        if any(name not in legs or leg_never_opened(legs[name])
+               or (legs[name].get("pid") and str(legs[name]["pid"]) != str(pid))
+               or any(other_name != name and str(pid) in {str(other.get("pid") or ""), str(other.get("response_pid") or "")}
+                      for other_name, other in legs.items()) for name, pid in ids.items()):
+            return None
+        for name, pid in ids.items():
+            if name in legs and not leg_never_opened(legs[name]) and not legs[name].get("pid"):
+                legs[name]["pid"] = pid
+                if current["status"] == "open":
+                    _mark_late_stop_sync(current, plan, legs[name])
+            if name in legs and str(pid) in (found.get("closed_ids") or ()):
+                legs[name].pop("stop_sync", None)
+        values = {}
+        if legs != manifest:
+            plan["exness_legs"] = legs
+            values["execution_plan"] = plan
+        if ids.get("main") and ids["main"] != current["broker_order_id"]:
+            values["broker_order_id"] = ids["main"]
+        if values:
+            conn.execute(update(POS).where(POS.c.id == pos["id"], POS.c.status == current["status"]).values(**values))
+        return {**current, **values}
+
+
+def _cancel_unopened_pending(pos, broker, now):
+    legs = (pos.get("execution_plan") or {}).get("exness_legs") or {}
+    if any(leg.get("state") == "not_opened" for leg in legs.values()):
+        try:
+            result = broker.recheck_unopened_before_cancel(pos, now)
+            if result.get("recovered_legs"):
+                if not _restore_unopened(pos, result):
+                    _alert_unconfirmed_submission(pos, now)
+                return
+            if not result.get("clean"):
+                _alert_unconfirmed_submission(pos, now)
+                return
+        except Exception:
+            logging.getLogger(__name__).warning("runner_unopened_cancel_recheck_failed position_id=%s", pos["id"])
+            _alert_unconfirmed_submission(pos, now)
+            return
+    with db.Session() as session:
+        ev = session.execute(select(EV).where(EV.c.position_id == pos["id"])).mappings().first()
+    _cancel(ev or {"id": pos["trace_id"]}, pos, "no broker legs opened", expected_plan=pos.get("execution_plan"))
 
 
 def recover(account, broker, now=None, *, entry_context=None):
@@ -1371,6 +1756,11 @@ def recover(account, broker, now=None, *, entry_context=None):
     for p in closed:
         _reconcile_closed_costs(p, broker, now)
     for p in rows:
+        if p["venue"] == "exness" and p["status"] == "pending":
+            legs = (p.get("execution_plan") or {}).get("exness_legs") or {}
+            if legs and all(leg_never_opened(leg) for leg in legs.values()) and any(leg.get("state") == "not_opened" for leg in legs.values()):
+                _cancel_unopened_pending(p, broker, now)
+                continue
         if p["status"] == "open" and (p.get("execution_plan") or {}).get("manual_close_request"):
             if p["venue"] == "exness" and getattr(getattr(broker, "client", None), "is_live", True):
                 logging.getLogger(__name__).error("manual_close_live_blocked position_id=%s", p["id"])
@@ -1390,6 +1780,23 @@ def recover(account, broker, now=None, *, entry_context=None):
             if (plan.get("manual_retry") or {}).get("pending_ids") and getattr(getattr(broker, "client", None), "is_live", True):
                 logging.getLogger(__name__).error("manual_retry_live_blocked position_id=%s", p["id"])
                 continue
+            legs = plan.get("exness_legs") or {}
+            if p["venue"] == "exness" and legs and any(
+                    leg.get("state") == "not_opened" or (not leg_never_opened(leg) and not leg.get("pid"))
+                    for leg in legs.values()):
+                try:
+                    found = broker.find_order(p["order_id"])
+                    p, found = _recover_unopened_history(p, broker, now, found)
+                    if found:
+                        saved = _save_late_leg_ids(p, found)
+                        if saved is not None:
+                            p = saved
+                            if found.get("recovered_legs") and _restore_unopened(p, found):
+                                with db.Session() as session:
+                                    p = session.execute(select(POS).where(POS.c.id == p["id"])).mappings().one()
+                            _settle_unopened(p, found, broker, now)
+                except Exception:
+                    logging.getLogger(__name__).warning("runner_closing_reconcile_failed position_id=%s", p["id"])
             result = close_position(p["id"], "retry", broker, now)
             if result.get("status") == "closing":
                 logging.getLogger(__name__).warning(
@@ -1408,13 +1815,30 @@ def recover(account, broker, now=None, *, entry_context=None):
             if p["status"] == "pending" and p["venue"] == "exness":
                 _alert_unconfirmed_submission(p, now)
             continue
+        if p["status"] == "open" and p["venue"] == "exness":
+            p, found = _recover_unopened_history(p, broker, now, found)
+        if p["status"] in ("open", "pending") and p["venue"] == "exness" and found and found.get("recovered_legs"):
+            if _restore_unopened(p, found):
+                continue
+        if (p["status"] == "open" and p["venue"] == "exness" and found and found.get("leg_ids")
+                and (p.get("execution_plan") or {}).get("exness_legs")):
+            p = _save_late_leg_ids(p, found)
+            if p is None:
+                continue
+        if p["venue"] == "exness" and found and _settle_unopened(p, found, broker, now):
+            with db.Session() as session:
+                current = session.execute(select(POS).where(POS.c.id == p["id"])).mappings().first()
+            legs = (current["execution_plan"] or {}).get("exness_legs") or {}
+            if current["status"] == "pending" and legs and all(leg_never_opened(leg) for leg in legs.values()):
+                _cancel_unopened_pending(current, broker, now)
+            continue
         if p["status"] == "open" and p["venue"] == "exness" and found and found.get("leg_summaries"):
             try:
                 with _locked(account) as conn, OrmSession(bind=conn) as session:
                     current = conn.execute(select(POS).where(POS.c.id == p["id"], POS.c.status == "open")).mappings().first()
                     if current:
                         summaries = found["leg_summaries"]
-                        if not found.get("closed") and found.get("open_ids"):
+                        if not found.get("closed") and (found.get("open_ids") or found.get("unresolved")):
                             for name, leg in summaries.items():
                                 notify_runner_leg_close(session, current, name, leg, found, now)
                         elif found.get("closed") and len(summaries) == len(found.get("leg_ids", {})):
@@ -1427,9 +1851,10 @@ def recover(account, broker, now=None, *, entry_context=None):
                         session.flush()
             except Exception:
                 logging.getLogger(__name__).exception("runner_leg_notification_failed position_id=%s", p["id"])
+        stop_attempted = False
         if p["status"] == "open" and p["venue"] == "exness" and found:
-            _recover_exness_tp1(p, found, broker, now)
-        if p["status"] == "open" and found and found.get("closed"):
+            stop_attempted = bool(_recover_exness_tp1(p, found, broker, now))
+        if p["status"] == "open" and found and found.get("closed") and not found.get("recovered_legs"):
             reason = (p.get("execution_plan") or {}).get("notification_close_reason", "broker_exit")
             _finalize(p, found.get("net_pnl"), "broker_stop_reconcile", now, reason,
                       paper_notified=found.get("paper_exit_reason") not in (None, "runner"),
@@ -1442,29 +1867,97 @@ def recover(account, broker, now=None, *, entry_context=None):
             with db.Session() as s:
                 ev = s.execute(select(EV).where(EV.c.position_id == p["id"])).mappings().first()
             if found is not None:
-                _adopt(ev or {"id": p["trace_id"]}, p, found, now)
+                result = _adopt(ev or {"id": p["trace_id"]}, p, found, now)
+                if p["venue"] == "exness" and result.get("status") == "retry":
+                    _alert_unconfirmed_submission(p, now)
             elif ev and ev["lease_until"] <= now:
-                if getattr(broker, "leg_reconciliation", False) and ev["phase"] == "submitting":
+                manifest = (p["execution_plan"] or {}).get("exness_legs") or {}
+                all_unsent = bool(manifest) and all(leg.get("state") == "unsent" for leg in manifest.values())
+                if getattr(broker, "leg_reconciliation", False) and ev["phase"] == "submitting" and not all_unsent:
                     continue
                 plan = p["execution_plan"] or {}
                 expires = max(ev["candle_close"] + ev["timeframe"], int(plan.get("expires_at") or 0) + 3600)
                 if now >= expires:
                     _cancel(dict(ev), p, "signal window expired")
-                elif ev["outcome"] == "staging" and entry_context:
+                elif entry_context and (all_unsent or ev["outcome"] == "staging"):
                     _submit(ev, broker, now, entry_context=entry_context)
-        elif p["status"] == "open" and hasattr(broker, "find_partial") and (p["execution_plan"] or {}).get("tp1_pending"):
-            _partial(p, broker, now, recover_only=True)
+        elif p["status"] == "open" and hasattr(broker, "find_partial") and any((p["execution_plan"] or {}).get(f"{part['name']}_pending") for part in take_profits(p["execution_plan"] or {})):
+            for part in take_profits(p["execution_plan"] or {}):
+                if (p["execution_plan"] or {}).get(f"{part['name']}_pending"):
+                    _partial(p, broker, now, recover_only=True, part=part)
         elif p["status"] == "open" and found and "unprotected" in found:
             protected = bool(found["stop_attached"])
-            if bool(p["stop_on_broker"]) != protected:
+            if found.get("open_ids") and bool(p["stop_on_broker"]) != protected:
                 with _locked(account) as conn:
                     conn.execute(update(POS).where(POS.c.id == p["id"], POS.c.status == "open")
                                  .values(stop_on_broker=protected))
+            with db.Session() as session:
+                current = session.execute(select(POS).where(POS.c.id == p["id"], POS.c.status == "open")).mappings().first()
+            if not current:
+                continue
+            p = dict(current)
             plan = p["execution_plan"] or {}
-            if plan.get("pending_stop") is not None:
-                _apply_trailing_stop(p, plan["pending_stop"], broker, now=now)
+            sync = {str(leg["pid"]) for leg in (plan.get("exness_legs") or {}).values()
+                    if leg.get("stop_sync") and leg.get("pid")}
+            closed_sync = sync.intersection(found.get("closed_ids") or ())
+            active_sync = sync.intersection(found.get("open_ids") or ())
+            confirmed = False
+            ready = False
+            if active_sync and not stop_attempted:
+                tighter = max if p["side"] == "long" else min
+                desired = tighter(float(p["stop"]), float(plan.get("tp1_be_stop") or p["stop"]))
+                target = desired
+                if plan.get("exness_stop_intents") and plan.get("pending_stop") is not None:
+                    target = float(plan["pending_stop"])
+                if tighter(float(p["stop"]), target) != float(p["stop"]):
+                    confirmed = _apply_trailing_stop(p, target, broker, now=now)
+                else:
+                    try:
+                        result = broker.update_stop(p["order_id"], p["symbol"], p["side"], target)
+                        if result.get("confirmed") is True:
+                            observed = float(result["stop"])
+                            confirmed = math.isfinite(observed) and tighter(observed, target) == observed
+                    except Exception:
+                        logging.getLogger(__name__).warning("runner_stop_sync_failed position_id=%s", p["id"])
+                ready = confirmed and target == desired
+            elif not active_sync and not stop_attempted and plan.get("pending_stop") is not None:
+                pending = float(plan["pending_stop"])
+                if abs(pending - float(p["stop"])) <= 1e-9:
+                    try:
+                        result = broker.update_stop(p["order_id"], p["symbol"], p["side"], pending)
+                        if result.get("confirmed") is True:
+                            observed = float(result["stop"])
+                            tighter = max if p["side"] == "long" else min
+                            confirmed = math.isfinite(observed) and tighter(observed, pending) == observed
+                    except Exception:
+                        logging.getLogger(__name__).warning("runner_stop_reconcile_failed position_id=%s", p["id"])
+                else:
+                    _apply_trailing_stop(p, pending, broker, now=now)
+            if closed_sync or confirmed:
+                with _locked(account) as conn:
+                    latest = conn.execute(select(POS).where(POS.c.id == p["id"], POS.c.status == "open")).mappings().first()
+                    if latest:
+                        latest_plan = dict(latest["execution_plan"] or {})
+                        legs = {name: dict(leg) for name, leg in (latest_plan.get("exness_legs") or {}).items()}
+                        tighter = max if latest["side"] == "long" else min
+                        latest_target = tighter(float(latest["stop"]), float(latest_plan.get("tp1_be_stop") or latest["stop"]))
+                        if latest_plan.get("pending_stop") is not None:
+                            latest_target = tighter(latest_target, float(latest_plan["pending_stop"]))
+                        intents = latest_plan.get("exness_stop_intents") or {}
+                        for leg in legs.values():
+                            pid = str(leg.get("pid"))
+                            if (pid in closed_sync or (ready and pid in active_sync and pid not in intents
+                                                       and tighter(target, latest_target) == target)):
+                                leg.pop("stop_sync", None)
+                        if "exness_legs" in latest_plan:
+                            latest_plan["exness_legs"] = legs
+                        if (confirmed and not intents and latest_plan.get("pending_stop") is not None
+                                and float(latest_plan["pending_stop"]) == (target if active_sync else pending)):
+                            latest_plan.pop("pending_stop", None)
+                        conn.execute(update(POS).where(POS.c.id == p["id"]).values(execution_plan=latest_plan))
             legs = plan.get("exness_legs") or {}
-            if legs and found["unprotected"] and now >= max(leg["at"] for leg in legs.values()) + 30:
+            sent_times = [leg["at"] for leg in legs.values() if not leg_never_opened(leg) and leg.get("at") is not None]
+            if sent_times and found["unprotected"] and now >= max(sent_times) + 30:
                 close_position(p["id"], "initial_sl_unconfirmed", broker, now)
     if hasattr(broker, "unmatched_positions"):
         try:

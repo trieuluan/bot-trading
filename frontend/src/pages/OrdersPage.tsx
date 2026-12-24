@@ -837,7 +837,7 @@ export function OrdersPage({
                       </td>
                       <td className="max-w-[205px] px-3 py-2.5 font-mono text-[11px] text-text-secondary">
                         <div className="truncate">{o.strategy ?? '—'}</div>
-                        {(o.split_parts?.length ?? 0) > 1 && <div className="text-text-muted">Tách {o.split_parts?.length} phần ({o.split_parts?.map((part) => part.status === 'closed' ? 'đã đóng' : part.size == null ? 'chưa rõ' : `${part.size} ${part.unit}`).join(' + ')})</div>}
+                        {(o.split_parts?.length ?? 0) > 1 && <div className="text-text-muted">Tách {o.split_parts?.length} phần ({o.split_parts?.map((part) => part.status === 'closed' ? 'đã đóng' : part.status === 'unknown' || part.size == null ? 'chưa rõ' : `${part.size} ${part.unit}`).join(' + ')})</div>}
                         {o.reason && (
                           <div
                             className="truncate font-sans text-[10px] text-text-muted"
@@ -1052,7 +1052,7 @@ export function OrdersPage({
                     </span>
                   </div>
 
-                  {(o.split_parts?.length ?? 0) > 1 && <div className="text-[11px] text-text-muted">Tách {o.split_parts?.length} phần ({o.split_parts?.map((part) => part.status === 'closed' ? 'đã đóng' : part.size == null ? 'chưa rõ' : `${part.size} ${part.unit}`).join(' + ')})</div>}
+                  {(o.split_parts?.length ?? 0) > 1 && <div className="text-[11px] text-text-muted">Tách {o.split_parts?.length} phần ({o.split_parts?.map((part) => part.status === 'closed' ? 'đã đóng' : part.status === 'unknown' || part.size == null ? 'chưa rõ' : `${part.size} ${part.unit}`).join(' + ')})</div>}
                   {o.status === 'closing' && !o.manual_close?.retry_pending && <div className="text-[11px] text-[var(--warn-text)]">{closeDetail(o)}</div>}
 
                   <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-border-subtle pt-2 text-[11px]">

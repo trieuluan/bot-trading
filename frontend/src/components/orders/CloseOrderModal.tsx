@@ -38,11 +38,14 @@ export function CloseOrderModal({
       ? 'Kết quả kiểm tra đã thay đổi hoặc hết hạn. Hãy kiểm tra lại.'
       : !retry && (current.status !== 'open' || !!current.manual_close?.requested_at)
         ? 'Lệnh đang đóng hoặc đã có yêu cầu đóng.' : '';
-  const parts = (order.split_parts ?? []).filter((part) => part.status !== 'closed').sort((a, b) => Number(b.name === 'tp1') - Number(a.name === 'tp1'));
+  const parts = (order.split_parts ?? []).filter((part) => retry
+    ? part.status === 'open' && !check?.unresolved?.includes(part.name)
+    : part.status !== 'closed').sort((a, b) =>
+    (Number(a.label?.match(/^TP(\d+)$/)?.[1]) || Infinity) - (Number(b.label?.match(/^TP(\d+)$/)?.[1]) || Infinity));
   const size =
-    order.size == null
+    (retry ? check?.open_lots ?? order.size : order.size) == null
       ? 'Chưa có dữ liệu'
-      : `${order.size} ${order.size_unit === 'coin' ? (order.symbol?.split('_')[0] ?? '') : (order.size_unit ?? '')}`;
+      : `${retry ? check?.open_lots ?? order.size : order.size} ${retry && check?.open_lots != null ? 'lot' : order.size_unit === 'coin' ? (order.symbol?.split('_')[0] ?? '') : (order.size_unit ?? '')}`;
   async function submit() {
     if (invalidReason) return;
     dialog.current?.focus();
@@ -117,7 +120,7 @@ export function CloseOrderModal({
           </button>
         </div>
         <div className="flex flex-col gap-3 overflow-y-auto p-4">
-          {parts.length > 1 && (
+          {!retry && parts.length > 1 && (
             <div className="flex gap-2 rounded-lg border border-warn-border bg-warn-bg p-3 text-xs text-[var(--warn-text)]">
               <AlertTriangle size={16} className="shrink-0" />
               <span>
@@ -163,15 +166,16 @@ export function CloseOrderModal({
               Giá cũ hoặc chưa có; không hiển thị lãi / lỗ tạm tính.
             </p>
           )}
-          {parts.length > 1 && (
+          {(retry || parts.length > 1) && (
             <div className="rounded-lg border border-warn-border bg-surface-2 p-3 text-xs text-text-secondary">
-              <strong className="text-[var(--warn-text)]">Các phần sẽ đóng cùng lúc:</strong>
+              <strong className="text-[var(--warn-text)]">{retry ? 'Các phần sẽ gửi đóng lại:' : 'Các phần sẽ đóng cùng lúc:'}</strong>
+              {retry && check?.unresolved?.map((name) => <p key={name} className="mt-2 text-[var(--warn-text)]">Chưa rõ kết quả phần {(current?.split_parts ?? order.split_parts ?? []).find((part) => part.name === name)?.label ?? name}. Lần gửi này không gồm phần đó.</p>)}
               {parts.map((part, index) => (
                 <div key={part.name} className="mt-2 flex flex-wrap justify-between gap-x-2 gap-y-0.5 font-mono">
                   <span className="whitespace-nowrap">
-                    Phần {index + 1} {part.name === 'tp1' ? '(TP1)' : '(Chạy theo xu hướng)'}
+                    Phần {index + 1} ({part.label ?? part.name})
                   </span>
-                  <span className="whitespace-nowrap">{part.size == null ? 'Chưa rõ' : `${part.size} ${part.unit}`}{fresh && part.floating_pnl != null ? ` · ${formatAccountMoney(part.floating_pnl, 'USD', { signed: true })}` : ''}</span>
+                  <span className="whitespace-nowrap">{part.status === 'unknown' || part.size == null ? 'Chưa rõ' : `${part.size} ${part.unit}`}{fresh && part.floating_pnl != null ? ` · ${formatAccountMoney(part.floating_pnl, 'USD', { signed: true })}` : ''}</span>
                 </div>
               ))}
             </div>

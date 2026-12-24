@@ -335,3 +335,107 @@ def test_execution_view_preserves_position_without_plan():
     assert _execution_view(None, {}) is None
     position.broker_order_id = None
     assert _execution_view(position, {})["order_ticket"] == "internal"
+
+
+def test_execution_view_normalizes_take_profits_without_mutation():
+    from backend.app.brain_api import _execution_view, _format_execution_badge
+
+    plan = {"initial_stop": 90, "tp1": 115, "tp2": 120, "partial_enabled": True,
+            "partial_fraction": 0.5, "tp1_done": True, "trail_activated": True,
+            "exness_legs": {"tp1": {}, "tp2": {}, "main": {"state": "not_opened"}}}
+    position = SimpleNamespace(execution_plan=plan, status="open", stop=100, entry=100,
+                               opened_at=1, id="position", broker_order_id="1", order_id="1", side="long")
+    view = _execution_view(position, {})
+    assert [(p["label"], p["r"], p["done"], p["not_opened"]) for p in view["take_profits"]] == [
+        ("TP1", 1.5, True, False), ("TP2", 2, False, True)]
+    assert "take_profits" not in plan
+    assert _format_execution_badge({"execution": view}, position) == "TP1 50% · TRAIL"
+    plan["take_profits"] = [{"name": "tp1", "price": 110, "fraction": .2},
+                            {"name": "tp2", "price": 120, "fraction": .3},
+                            {"name": "main", "price": 130, "fraction": .5}]
+    plan["tp2_done"] = True
+    view = _execution_view(position, {})
+    assert [part["r"] for part in view["take_profits"]] == [1, 2, 3]
+    assert _format_execution_badge({"execution": view}, position) == "TP1, TP2 50% · TRAIL"
+    plan["take_profits"] = []
+    assert _execution_view(position, {})["take_profits"] == []
+
+
+def test_execution_view_manifest_weights_and_labels():
+    from backend.app.brain_api import _execution_view
+    from backend.app.execution_policy import take_profit_labels
+    from backend.app.unified_orders import _runner_close_fields
+
+    parts = [{"name": "tp1", "price": 110, "fraction": .2},
+             {"name": "tp2", "price": 120, "fraction": .3},
+             {"name": "main", "price": 130, "fraction": .5}]
+    plan = {"initial_stop": 90, "take_profits": parts, "exness_legs": {
+        "tp1": {"request": {"volume": "0.02"}}, "tp2": {"request": {"volume": "0.03"}, "state": "unsent"},
+        "main": {"request": {"volume": "0.05"}}}}
+    pos = SimpleNamespace(execution_plan=plan, status="open", stop=90, entry=100,
+                          opened_at=1, id="id", broker_order_id="1", order_id="1", side="long")
+    view = _execution_view(pos, {})["take_profits"]
+    assert [p["label"] for p in view] == ["TP1", "TP2", "TP3"]
+    assert [p["fraction"] for p in view] == pytest.approx([.2, .3, .5])
+    assert view[1]["not_opened"]
+    del plan["exness_legs"]["tp1"]
+    view = _execution_view(pos, {})["take_profits"]
+    assert [p["label"] for p in view] == ["TP2", "TP3"]
+    assert [p["fraction"] for p in view] == pytest.approx([.375, .625])
+    assert take_profit_labels(view) == {"tp2": "TP2", "main": "TP3"}
+    plan["exness_legs"]["tp2"].pop("state")
+    pos.account = "demo"
+    assert [p["label"] for p in _runner_close_fields(pos, {})["split_parts"]] == ["TP2", "TP3"]
+    del plan["exness_legs"]["tp2"]["request"]
+    assert [p["fraction"] for p in _execution_view(pos, {})["take_profits"]] == pytest.approx([.375, .625])
+    del plan["exness_legs"]["tp2"]
+    assert _execution_view(pos, {})["take_profits"][0]["label"] == "TP"
+    plan.pop("exness_legs")
+    plan["single_leg_fallback"] = True
+    view = _execution_view(pos, {})["take_profits"]
+    assert len(view) == 1 and view[0]["fraction"] == 1 and view[0]["label"] == "TP"
+
+
+def test_dynamic_take_profit_stop_notification():
+    from backend.app.notifications import _runner_stop_lines
+
+    plan = {"initial_stop": 90, "tp1_done": True, "tp2_done": True,
+            "take_profits": [{"name": "tp2", "price": 120, "fraction": .3, "stop_r": .2},
+                             {"name": "tp1", "price": 115, "fraction": .2, "stop_r": .2},
+                             {"name": "main", "price": 130, "fraction": .5}]}
+    pos = {"entry": 100, "side": "long", "execution_plan": plan}
+    assert "📌 BE sau TP2" in _runner_stop_lines(pos, 100, 102)
+    plan["take_profits"][1]["stop_r"] = .1
+    assert "📌 BE sau TP1" in _runner_stop_lines(pos, 100, 101)
+
+
+def test_dynamic_take_profit_close_notifications(monkeypatch):
+    from backend.app import notifications
+
+    messages = []
+    monkeypatch.setattr(notifications, "queue", lambda session, key, message: messages.append(message))
+    pos = {"id": "id", "venue": "exness", "account": "demo", "symbol": "EURUSD", "side": "long",
+           "entry": 100, "risk": 100, "size": 1, "execution_plan": {"exness_legs": {"tp1": {}, "tp2": {}, "main": {}}},
+           "leg_summaries": {"tp1": {"pnl": 1}, "tp2": {"pnl": 2}, "main": {"pnl": 3}}}
+    notifications.notify_runner_leg_close(None, pos, "tp2", {"pid": "2", "volume": .3, "pnl": 2, "reason": "TP", "price": 120}, {}, 1)
+    assert "<code>TP2</code>" in messages[-1]
+    notifications.notify_runner_close(None, pos, 6, "manual", 1)
+    assert all(f"<code>{label}</code>" in messages[-1] for label in ("TP1", "TP2", "Phần chính"))
+
+
+def test_two_leg_notification_text_matches_e9ead55(monkeypatch):
+    from backend.app import notifications
+
+    messages = []
+    monkeypatch.setattr(notifications, 'queue', lambda session, key, message: messages.append(message))
+    pos = {'id': 'id', 'venue': 'exness', 'account': 'demo', 'symbol': 'EURUSD', 'side': 'long',
+           'entry': 100, 'risk': 100, 'size': 1, 'execution_plan': {'initial_stop': 90, 'tp1_done': True,
+           'exness_legs': {'tp1': {}, 'main': {}}}, 'leg_summaries': {'tp1': {'pnl': 1}, 'main': {'pnl': 3}}}
+    notifications.notify_runner_stop_update(None, pos, 90, 101, 1)
+    notifications.notify_runner_leg_close(None, pos, 'tp1', {'pid': '2', 'volume': .5, 'pnl': 1, 'reason': 'TP', 'price': 115}, {'original_lots': 1, 'open_lots': .5, 'open_leg_count': 1}, 1)
+    notifications.notify_runner_close(None, pos, 4, 'manual', 1)
+    assert messages == [
+        '🛡 <b>DỜI SL LONG</b> · <code>EURUSD</code> · #chờ xác nhận · <b>[DEMO · EXNESS]</b>\n🛑 SL <code>90</code> → <code>101</code> · Δ <code>+11</code>\n📐 SL <code>-1.00R → +0.10R</code> · Nâng <code>+1.10R</code> (risk gốc)\n📌 BE sau TP1\n🔒 Lãi khóa ước tính (chưa phí) <code>+1.00 USD</code>\n🕒 01/01/1970 07:00:01 UTC+7',
+        '📉 <b>ĐÓNG MỘT PHẦN</b> · <code>EURUSD</code> · #2 · <b>[DEMO · EXNESS]</b>\n📌 Phần lệnh <code>TP1</code> · Lý do: <code>TP</code>\n🎯 Giá chốt <code>115</code>\n📦 Đã đóng <code>0.50 lot</code>\n💵 PnL <code>+1.00 USD (+0.02R)</code>\nCòn giữ 1 phần / 0.50 lot\n🕒 01/01/1970 07:00:01 UTC+7\nMã lệnh: <code>id</code>',
+        '✅ <b>ĐÓNG LỆNH LONG · LÃI</b> · <code>EURUSD</code> · #chờ xác nhận · <b>[DEMO · EXNESS]</b>\n📌 Lý do: <code>Đóng tay</code>\n💵 Net PnL <code>+4.00 USD (+0.04R)</code>\n📊 PnL từng phần:\n<code>TP1</code>: <code>+1.00 USD</code>\n<code>Phần chính</code>: <code>+3.00 USD</code>\n🕒 01/01/1970 07:00:01 UTC+7',
+    ]

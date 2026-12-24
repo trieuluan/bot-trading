@@ -20,6 +20,7 @@ from .db import (
     Session,
     WorkspaceCandle,
 )
+from .execution_policy import leg_never_opened, take_profit_labels, take_profits
 from .exness_execution import execution_account_rows
 from .exness_mode import live_mode
 from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
@@ -65,18 +66,21 @@ def _runner_close_fields(position, broker_positions):
     plan = position.execution_plan or {}
     check = plan.get("manual_recheck") or {}
     legs = plan.get("exness_legs") or {}
+    labels = take_profit_labels([part for part in take_profits(plan) if part["name"] in legs])
     parts = []
     for name, leg in legs.items():
-        if leg.get("state") == "unsent":
+        if leg_never_opened(leg):
             continue
         pid = str(leg.get("pid") or "")
         observed = broker_positions.get((position.account, pid))
-        if check.get("state") in ("open", "used"):
+        if not pid or name in (check.get("unresolved") or []):
+            state = "unknown"
+        elif check.get("state") in ("open", "used") and check.get("open_ids") is not None:
             state = "open" if pid in check.get("open_ids", []) else "closed"
         else:
             state = "open" if observed else "unknown"
         volume = _num((observed or {}).get("volume"))
-        parts.append({"name": name, "ticket": pid or None, "size": volume, "unit": "lot", "status": state})
+        parts.append({"name": name, "label": labels.get(name, name), "ticket": pid or None, "size": volume, "unit": "lot", "status": state})
     attempts = plan.get("close_attempts") or {}
     submitted = [attempt.get("submitted_at") for attempt in attempts.values()
                  if isinstance(attempt, dict) and isinstance(attempt.get("submitted_at"), (int, float))]
@@ -86,7 +90,7 @@ def _runner_close_fields(position, broker_positions):
                              "missing_close_costs": plan.get("missing_close_costs"),
                              "submitted_at": max(submitted) if submitted else None,
                              "retry_pending": bool((plan.get("manual_retry") or {}).get("pending_ids")),
-                             "recheck": {key: check.get(key) for key in ("state", "checked_at", "token", "open_lots")}}}
+                             "recheck": {key: check.get(key) for key in ("state", "checked_at", "token", "open_lots", "unresolved")}}}
 
 
 def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):

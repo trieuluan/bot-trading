@@ -189,7 +189,7 @@ class StopChanges:
             plan.setdefault("exness_stop_closed", []).append({"pid": pid, "at": int(time.time())})
         return True
 
-    def callbacks(self, pid, order, target, key, expected_guard=None, release_n=0):
+    def callbacks(self, pid, order, target, key, expected_guard=None, release_n=0, catch_up=False):
         token = uuid4().hex
         prior = None
 
@@ -202,7 +202,14 @@ class StopChanges:
                 floor = plan.get("exness_stop_floors", {}).get(pid, current)
                 tighter = max if self.side == "long" else min
                 limit = tighter(current, floor)
-                if pid in active or tighter(limit, target) == limit:
+                if catch_up:
+                    matches = any(str(leg.get("pid")) == str(pid) and leg.get("stop_sync")
+                                  for leg in (plan.get("exness_legs") or {}).values())
+                    own_floor = (plan.get("exness_stop_floors") or {}).get(pid)
+                    if (not matches or pid in active or tighter(current, target) != target
+                            or (own_floor is not None and tighter(own_floor, target) == own_floor)):
+                        raise ValueError("Concurrent or obsolete stop change")
+                elif pid in active or tighter(limit, target) == limit:
                     raise ValueError("Concurrent or obsolete stop change")
                 release_guard = plan.get("exness_stop_release_guards", {}).get(pid)
                 current_release_n = plan.get("exness_stop_release_n", {}).get(pid, 0)

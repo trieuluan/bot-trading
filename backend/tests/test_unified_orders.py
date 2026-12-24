@@ -424,3 +424,19 @@ def test_runner_close_data_for_split_and_missing_costs(monkeypatch):
     assert row["size"] == pytest.approx(0.3) and row["size_unit"] == "lot"
     assert len(row["split_parts"]) == 2 and row["manual_close"]["closing_since"] == 200
     assert row["commission"] is None and row["swap"] is None and row["floating_pnl"] is None
+
+
+@pytest.mark.parametrize("state", ["open", "used"])
+@pytest.mark.parametrize("open_ids,expected", [(["1", "2"], ["open", "open", "unknown"]), (["2"], ["closed", "open", "unknown"])])
+def test_recheck_split_parts_preserves_unresolved(state, open_ids, expected):
+    from types import SimpleNamespace
+
+    from backend.app.unified_orders import _runner_close_fields
+
+    position = SimpleNamespace(id="position", account="demo", execution_plan={
+        "exness_legs": {"tp1": {"pid": "1"}, "tp2": {"pid": "2"}, "main": {}},
+        "manual_recheck": {"state": state, "open_ids": open_ids, "unresolved": ["main"]},
+    })
+    assert [part["status"] for part in _runner_close_fields(position, {})["split_parts"]] == expected
+    position.execution_plan["exness_legs"]["main"]["pid"] = "3"
+    assert _runner_close_fields(position, {})["split_parts"][-1]["status"] == "unknown"
