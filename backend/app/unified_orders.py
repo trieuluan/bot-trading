@@ -96,11 +96,11 @@ def _runner_close_fields(position, broker_positions):
 def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
     """Fetch latest bid/ask/fair marks per symbol without N+1 queries.
 
-    Returns dict[(market, symbol)] -> (bid_px, ask_px, mark_time).
+    Returns forex marks with their source as a fourth element.
     """
     from .exness_quotes import quotes
 
-    marks: dict[tuple[str, str], tuple[float, float, int | None]] = {}
+    marks: dict[tuple[str, str], tuple] = {}
     if futures_syms:
         for wallet in session.scalars(select(PaperWallet)).all():
             if not (1 <= wallet.id <= len(FUTURES_SYMBOLS)):
@@ -155,7 +155,7 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
                 ts = q.get("time")
                 mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
                 if px_b is not None and px_a is not None:
-                    marks[("forex", sym)] = (px_b, px_a, mark_time)
+                    marks[("forex", sym)] = (px_b, px_a, mark_time, "tick")
 
         missing_fx = fx_lookup_syms - {sym for market, sym in marks if market == "forex"}
         if missing_fx:
@@ -193,7 +193,7 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
                 a_px = _num(a_c.close) if a_c else b_px
                 t_val = int((b_c or a_c).time) if (b_c or a_c) else None
                 if b_px is not None and a_px is not None:
-                    marks[("forex", sym)] = (b_px, a_px, t_val)
+                    marks[("forex", sym)] = (b_px, a_px, t_val, "candle_15m")
     return marks
 
 
@@ -394,7 +394,7 @@ def orders():
             if is_open_shadow:
                 mark_pair = shadow_marks.get((market_name, trace.symbol))
                 if mark_pair is not None:
-                    cand_bid, cand_ask, cand_ts = mark_pair
+                    cand_bid, cand_ask, cand_ts = mark_pair[:3]
                     cand_px = cand_ask if side_val == "short" else cand_bid
                     if cand_ts is None or cand_ts >= (trace.as_of or 0):
                         mark_price = cand_px
@@ -577,6 +577,7 @@ def orders():
                             "swap": round(fx_swap, 2) if fx_swap is not None else None,
                             "current_price": fx_mark,
                             "mark_updated_at": fx_mark_tuple[2] if fx_mark_tuple else None,
+                            "mark_source": fx_mark_tuple[3] if fx_mark_tuple and len(fx_mark_tuple) > 3 else None,
                             "size_unit": "lot",
                             **_runner_close_fields(rp_fx if matched_by_pid else None, broker_positions),
                             "floating_pnl": fx_floating_pnl,
@@ -672,6 +673,7 @@ def orders():
                     "swap": None,
                     "current_price": fx_r_mark,
                     "mark_updated_at": fx_r_tuple[2] if fx_r_tuple else None,
+                    "mark_source": fx_r_tuple[3] if fx_r_tuple and len(fx_r_tuple) > 3 else None,
                     "size_unit": "units",
                     **_runner_close_fields(rp, broker_positions),
                     "floating_pnl": fx_r_float_pnl if rp.status == "open" else None,

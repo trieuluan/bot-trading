@@ -6,8 +6,10 @@ import json
 import logging
 import math
 import os
+import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError
 from urllib.parse import unquote
 from urllib.request import Request, urlopen
@@ -27,12 +29,12 @@ from .db import (
 from .execution_policy import take_profits
 from .exness_mode import demo_account_id, live_account_id
 from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
-from .notifications import price, when
+from .notifications import price
 
 LOG = logging.getLogger(__name__)
 POLL_TIMEOUT = 5
 STALE_SECONDS = 90
-HELP = ("<b>Lệnh chỉ xem</b>\n/balance - Số dư\n/orders - Lệnh đang mở hoặc đang đóng"
+HELP = ("<b>📖 LỆNH CHỈ XEM</b>\n/balance - Số dư\n/orders - Lệnh đang mở hoặc đang đóng"
         "\n/status - Trạng thái\n/help - Danh sách lệnh")
 MENU = [
     {"command": "balance", "description": "Xem số dư"},
@@ -55,7 +57,10 @@ def number(item, kind="price"):
         item = float(item)
         if not math.isfinite(item):
             raise ValueError
-        return price(item) if kind == "price" else format(item, "+,.2f" if kind == "pnl" else ",.2f")
+        if kind == "price":
+            return price(item)
+        rendered = format(item, "+,.2f" if kind == "pnl" else ",.2f")
+        return "0.00" if rendered in ("+0.00", "-0.00") else rendered
     except (TypeError, ValueError, OverflowError):
         return "chưa có dữ liệu"
 
@@ -69,11 +74,11 @@ def age_text(seconds):
 
 
 def stale(item):
-    rendered = stamp(item)
-    return rendered == "chưa có dữ liệu" or ", cũ " in rendered
+    age = age_seconds(item)
+    return age is None or age > STALE_SECONDS
 
 
-def stamp(item):
+def timestamp(item):
     try:
         if isinstance(item, str):
             try:
@@ -83,15 +88,77 @@ def stamp(item):
                 item = parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
         if isinstance(item, datetime):
             item = item.replace(tzinfo=item.tzinfo or timezone.utc).timestamp()
-        if isinstance(item, bool) or not isinstance(item, (int, float)):
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
             raise ValueError
         if item > 100_000_000_000:
             item /= 1000
-        age = max(0, int(time.time() - item))
-        suffix = f", cũ {age_text(age)}" if age > STALE_SECONDS else f", {age_text(age)} trước"
-        return when(item) + suffix
+        datetime.fromtimestamp(item, timezone.utc)
+        return item
     except (ValueError, TypeError, OverflowError, OSError):
-        return "chưa có dữ liệu"
+        return None
+
+
+def age_seconds(item):
+    parsed = timestamp(item)
+    return max(0, int(time.time() - parsed)) if parsed is not None else None
+
+
+def reply_time():
+    return datetime.fromtimestamp(time.time(), timezone(timedelta(hours=7))).strftime("%H:%M")
+
+
+def pnl_icon(item):
+    rendered = number(item, "pnl")
+    return "⚪" if rendered in ("0.00", "chưa có dữ liệu") else "🔴" if rendered.startswith("-") else "🟢"
+
+
+def decimal_value(item):
+    try:
+        if isinstance(item, bool):
+            return None
+        result = Decimal(str(item))
+        return result if result.is_finite() and abs(result.adjusted()) <= 100 else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def order_prices(items, symbol, forex):
+    values = [decimal_value(item) for item in items]
+    def decimals(item):
+        if forex:
+            return 3 if "JPY" in symbol or symbol == "XAUUSD" else 5
+        magnitude = abs(item)
+        return 2 if magnitude >= 100 else 4 if magnitude >= 1 else 5 if magnitude >= Decimal("0.01") else max(0, 3 - item.adjusted()) if item else 5
+    digits = [decimals(item) if item is not None else 0 for item in values]
+    extra = 0
+    while extra < 110:
+        rendered = [format(item, f".{digits[index] + extra}f") if item is not None else None
+                    for index, item in enumerate(values)]
+        valid = [(item, text) for item, text in zip(values, rendered) if item is not None]
+        if len({item for item, _ in valid}) == len({Decimal(text) for _, text in valid}):
+            break
+        extra += 1
+    return [(text if forex or abs(values[index]) >= 100 else text.rstrip("0").rstrip("."))
+            if text is not None else None for index, text in enumerate(rendered)]
+
+
+def order_size(item, unit):
+    amount = decimal_value(item)
+    if amount is None:
+        return "chưa rõ"
+    if unit == "lot":
+        return value(item)
+    magnitude = abs(amount)
+    digits = 0 if magnitude >= 100 else 2 if magnitude >= 1 else max(0, 3 - amount.adjusted()) if amount else 0
+    text = format(amount, f".{digits}f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def mark_time(row, forex):
+    mark = timestamp(row.get("mark_updated_at"))
+    if mark is not None and forex and row.get("mark_source") == "candle_15m" and mark + 900 <= time.time():
+        mark += 900
+    return mark
 
 
 def paper_mark_times():
@@ -102,9 +169,33 @@ def paper_mark_times():
             quotes = {FUTURES_SYMBOLS[wallet.id - 1]: wallet.quote for wallet in wallets
                       if 1 <= wallet.id <= len(FUTURES_SYMBOLS)}
             stamps = [(trade.symbol, (quotes.get(trade.symbol) or {}).get("time")) for trade in trades]
-        return [f"Giờ giá {value(symbol)}: {stamp(item)}" for symbol, item in stamps]
+        warnings = []
+        for symbol, item in stamps:
+            age = age_seconds(item)
+            name = value(symbol.removesuffix("_USDT") if isinstance(symbol, str) else symbol)
+            if age is None:
+                warnings.append(f"⚠️ Giá {name} chưa rõ giờ")
+            elif age > STALE_SECONDS:
+                warnings.append(f"⚠️ Giá {name} cũ {age_text(age)}")
+        return list(dict.fromkeys(warnings))
     except Exception:
-        return ["Giờ giá lệnh mở: không đọc được dữ liệu"]
+        return ["⚠️ Giá lệnh đang mở: không đọc được"]
+
+
+def paper_open_costs():
+    try:
+        with Session() as session:
+            trades = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_(None))).all()
+            cost = sum(float(trade.entry_fee or 0) + float(trade.funding_cost or 0) for trade in trades)
+        if not math.isfinite(cost):
+            raise ValueError
+        if cost == 0:
+            return None
+        if cost < 0:
+            return f"Funding nhận ròng {number(-cost, 'money')} đã cộng vào số dư"
+        return f"Phí {number(cost, 'money')} đã trừ vào số dư"
+    except Exception:
+        return "Phí các lệnh đang mở: không đọc được"
 
 
 def balance():
@@ -116,42 +207,40 @@ def balance():
         except Exception:
             LOG.warning("Không đọc được số dư nguồn %s", source)
             accounts[source] = None
-    blocks = []
+    blocks = [f"<b>💰 SỐ DƯ · {reply_time()}</b>"]
     for key, label in (("forex_demo", "Exness Demo"), ("forex_live", "Exness Live"),
                        ("futures_paper", "MEXC paper")):
         try:
             account = accounts.get(key)
             if not isinstance(account, dict):
-                blocks.append(f"<b>{label}</b>\nKhông đọc được dữ liệu.")
+                blocks.append(f"<blockquote><b>{label}</b>\nKhông đọc được dữ liệu.</blockquote>")
                 continue
             if key == "forex_live" and not any(account.get(field) is not None for field in ("balance", "equity", "synced_at", "unrealized_pnl")):
                 continue
             currency = account.get("currency")
-            if key.startswith("forex_"):
-                currency = None
-                try:
-                    with Session() as session:
-                        state = session.get(ExnessExecutionState, account.get("account_id")) if account.get("account_id") else None
-                        snapshot = state.snapshot if state and isinstance(state.snapshot, dict) else {}
-                        broker = snapshot.get("broker") or {}
-                        currency = (broker.get("account_state") or {}).get("currency")
-                except Exception:
-                    LOG.warning("Không đọc được đơn vị tiền %s", label)
             unmarked = account.get("equity_provenance") == "wallet_balance_unmarked_positions"
             equity = "chưa tính được" if unmarked else number(account.get("equity"), "money")
             pnl = "chưa tính được lãi/lỗ đang mở" if unmarked else number(account.get("unrealized_pnl"), "pnl")
-            warning = f"\nCảnh báo: dữ liệu cũ hoặc thiếu giờ ({stamp(account.get('synced_at'))})." if stale(account.get("synced_at")) else ""
+            age = age_seconds(account.get("synced_at"))
+            warning = "\n⚠️ Chưa rõ giờ cập nhật" if age is None else f"\n⚠️ Số liệu cũ {age_text(age)}" if age > STALE_SECONDS else ""
+            icon = pnl_icon(None if unmarked else account.get("unrealized_pnl"))
+            pnl_display = f"<b>{pnl}</b>" if icon != "⚪" else pnl
             block = (
-                f"<b>{label}</b>{warning}\nSố dư: {number(account.get('balance'), 'money')}"
-                f"\nEquity: {equity}\nLãi/lỗ đang mở: {pnl}"
-                f"\nĐơn vị: {value(currency)}\nCập nhật: {stamp(account.get('synced_at'))}"
+                f"<blockquote><b>{label}</b>{warning}\nEquity: <b>{equity} {value(currency)}</b>"
+                f"\n{icon} Đang mở: {pnl_display}"
             )
             if key == "futures_paper":
+                block += " <i>(theo giá)</i>"
+            block += f"\nSố dư: {number(account.get('balance'), 'money')}"
+            if key == "futures_paper":
+                costs = paper_open_costs()
+                if costs:
+                    block += f"\n<i>{costs}</i>"
                 block += "".join(f"\n{line}" for line in paper_mark_times())
-            blocks.append(block)
+            blocks.append(block + "</blockquote>")
         except Exception:
             LOG.warning("Không đọc được dữ liệu %s", label)
-            blocks.append(f"<b>{label}</b>\nKhông đọc được dữ liệu.")
+            blocks.append(f"<blockquote><b>{label}</b>\nKhông đọc được dữ liệu.</blockquote>")
     return blocks
 
 
@@ -159,20 +248,21 @@ def orders():
     prefix = []
     try:
         rows = [row for row in unified_orders.orders()
-                if row.get("environment") in ("paper", "demo", "live")
+                if isinstance(row, dict) and row.get("environment") in ("paper", "demo", "live")
                 and row.get("status") in ("open", "closing")]
     except Exception:
         LOG.warning("Không đọc được danh sách lệnh")
-        prefix = ["<b>Lệnh</b>\nKhông đọc được nguồn lệnh tổng hợp/Exness; MEXC paper đọc dự phòng."]
+        prefix = ["⚠️ Không đọc được lệnh Exness; MEXC paper đọc dự phòng."]
         try:
             with Session() as session:
                 trades = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_(None))).all()
                 rows = [{"symbol": trade.symbol, "side": trade.side, "environment": "paper",
-                         "status": "chưa xác minh (chưa ghi nhận đóng)", "entry": trade.entry, "stop": trade.stop,
+                         "status": "open", "unverified": True, "entry": trade.entry, "stop": trade.stop,
                          "target": trade.target, "size": trade.quantity, "size_unit": "coin"}
                         for trade in trades]
         except Exception:
-            return prefix + ["Không đọc được lệnh MEXC paper."]
+            rows = []
+            prefix.append("⚠️ Không đọc được lệnh MEXC paper.")
     if not prefix:
         try:
             with Session() as session:
@@ -229,112 +319,218 @@ def orders():
         LOG.warning("Không đọc được các mức TP runner")
         plans_failed = True
     demo_time = snapshot_times.get(demo_account_id())
-    if stale(demo_time):
-        prefix.append(f"Dữ liệu Exness Demo đã cũ hoặc thiếu giờ: {stamp(demo_time)}; chưa xác minh lệnh.")
-    if not rows:
-        return prefix + ["<b>Lệnh</b>\nKhông có lệnh MEXC paper đang mở." if prefix else
-                         "<b>Lệnh</b>\nKhông có lệnh đang mở hoặc đang đóng."]
-    blocks = prefix
+    grouped = {"demo": [], "live": [], "paper": []}
     for row in rows:
         try:
-            plan_available = row.get("runner_position_id") in plans and not plans_failed
-            try:
-                parts = take_profits(plans.get(row.get("runner_position_id"), {}))
-            except Exception:
-                parts, plan_available = [], False
-            targets = [part.get("price") for part in parts if isinstance(part, dict) and part.get("price") is not None]
-            if not targets:
-                targets = [target for target in (row.get("targets") or [row.get("target")]) if target is not None and target != ""]
-            if len(targets) == 1:
-                tp = f"TP: {number(targets[0])}"
-            elif targets:
-                tp = "\n".join(f"TP {index}: {number(target)}" for index, target in enumerate(targets, 1))
-            else:
-                tp = "TP: không đặt mức cố định" if plan_available else "TP: chưa có dữ liệu"
-            if plans_failed and row.get("runner_position_id"):
-                tp += "\nKhông đọc được đầy đủ các mức TP."
-            snapshot_at = row.get("snapshot_at")
+            environment = row["environment"]
             account = runner_accounts.get(row.get("runner_position_id"))
             if not account and row.get("source") == "forex_broker":
-                account = unquote(row.get("id", "").split(":", 2)[1]) if ":" in row.get("id", "") else None
-            if snapshot_at is None and account:
+                identity = row.get("id", "")
+                account = unquote(identity.split(":", 2)[1]) if ":" in identity else None
+            account = account or (demo_account_id() if environment == "demo" else live_account_id())
+            snapshot_at = row.get("snapshot_at")
+            if snapshot_at is None:
                 snapshot_at = snapshot_times.get(account)
-            is_forex = row.get("environment") in ("demo", "live")
-            if snapshot_at is None and row.get("environment") == "demo":
-                snapshot_at = demo_time
-            position_stamp = f"\nDữ liệu vị thế: {stamp(snapshot_at)}" if is_forex else ""
-            state_label = {"open": "đang mở", "closing": "đang đóng"}.get(row.get("status"), row.get("status"))
-            if is_forex and stale(snapshot_at):
-                state_label = f"chưa xác minh còn mở, dữ liệu cũ {stamp(snapshot_at)}"
-            side = {"long": "Mua (long)", "short": "Bán (short)"}.get(row.get("side"), row.get("side"))
-            environment = {"demo": "Exness Demo", "live": "Exness Live", "paper": "MEXC paper"}.get(row.get("environment"), row.get("environment"))
-            blocks.append(
-                f"<b>{value(row.get('symbol'))}</b> | {value(side)} | {value(environment)}"
-                f" | {value(state_label)}\nGiá vào: {number(row.get('entry'))}"
-                f"\nSL: {number(row.get('stop'))}\n{tp}"
-                f"\nKhối lượng: {number(row.get('size'))} {value(row.get('size_unit'))}"
-                f"\nLãi/lỗ: {number(row.get('floating_pnl'), 'pnl')} {'USDT' if row.get('market') == 'futures' else 'USD' if row.get('market') == 'forex' else ''}"
-                f"\nGiá cập nhật: {stamp(row.get('mark_updated_at'))}{position_stamp}"
-            )
+            unverified = bool(row.get("unverified")) or (environment != "paper" and stale(snapshot_at))
+            grouped[environment].append((row, snapshot_at, unverified))
         except Exception:
-            blocks.append("<b>Lệnh</b>\nKhông đọc được dữ liệu lệnh này.")
+            prefix.append("⚠️ Không đọc được dữ liệu một lệnh.")
+    verified_count = sum(not item[2] for group in grouped.values() for item in group)
+    unverified_count = sum(item[2] for group in grouped.values() for item in group)
+    heading = f"<b>📋 LỆNH ĐANG MỞ: {verified_count} · {reply_time()}</b>"
+    if unverified_count:
+        heading += f"\n⚠️ Chưa xác minh: {unverified_count} lệnh"
+    blocks = [heading] + prefix
+    if not grouped["demo"] and stale(demo_time):
+        age = age_seconds(demo_time)
+        warning = f"số cũ {age_text(age)}" if age is not None else "chưa rõ giờ cập nhật"
+        blocks.append(f"<blockquote><b>Exness Demo</b>\n⚠️ {warning}; chưa xác minh lệnh.</blockquote>")
+    if not rows and not prefix and not stale(demo_time):
+        blocks.append("Không có lệnh đang mở.")
+    for environment, label in (("demo", "Exness Demo"), ("live", "Exness Live"), ("paper", "MEXC paper")):
+        group = grouped[environment]
+        if not group:
+            continue
+        forex = environment != "paper"
+        uncertain = sum(item[2] for item in group)
+        title = f"<blockquote><b>{label} · {len(group)} lệnh</b>"
+        if forex and uncertain:
+            ages = [age_seconds(item[1]) for item in group if item[2]]
+            warning = "chưa rõ giờ cập nhật" if None in ages else f"số cũ {age_text(max(ages))}"
+            title += f"\n⚠️ {warning}"
+        if uncertain:
+            title += f"\n⚠️ {uncertain} lệnh chưa xác minh còn mở"
+            if len(group) != uncertain:
+                title += f" · {len(group) - uncertain} lệnh đã xác minh"
+        else:
+            pnls = [decimal_value(item[0].get("floating_pnl")) for item in group]
+            if any(item is None for item in pnls):
+                total = "<b>chưa đủ dữ liệu</b>"
+                fee_label = ""
+            else:
+                amount = format(sum(pnls), "+,.2f")
+                amount = "0.00" if amount in ("+0.00", "-0.00") else amount
+                total = f"<b>{amount} {'USD' if forex else 'USDT'}</b>"
+                fee_included = all((not forex and row.get("source") == "futures_paper") or
+                                   (forex and row.get("commission") is not None and row.get("swap") is not None)
+                                   for row, _, _ in group)
+                fee_label = f" <i>{'sau phí' if fee_included else 'chưa gồm đủ phí'}</i>"
+            icon = pnl_icon(None if any(item is None for item in pnls) else amount)
+            title += f"\n{icon} {total}{fee_label}"
+        if forex:
+            marks = [mark_time(row, True) for row, _, _ in group]
+            marks = [mark for mark in marks if mark is not None and age_seconds(mark) <= 1800]
+            if marks:
+                zone = timezone(timedelta(hours=7))
+                observed = datetime.fromtimestamp(min(marks), zone)
+                today = datetime.fromtimestamp(time.time(), zone).date()
+                title += "\nGiá tính đến " + observed.strftime("%H:%M" if observed.date() == today else "%H:%M %d/%m")
+        blocks.append(title + "</blockquote>")
+        for row, _, unverified in group:
+            try:
+                plan_available = row.get("runner_position_id") in plans and not plans_failed
+                try:
+                    parts = take_profits(plans.get(row.get("runner_position_id"), {})) if plan_available else []
+                    targets = [part.get("price") for part in parts if isinstance(part, dict) and part.get("price") is not None]
+                except Exception:
+                    targets, plan_available = [], False
+                if not targets:
+                    targets = [target for target in (row.get("targets") or [row.get("target")])
+                               if target is not None and target != ""]
+                symbol = row.get("symbol") if isinstance(row.get("symbol"), str) else "chưa rõ"
+                if not forex:
+                    symbol = symbol.removesuffix("_USDT")
+                prices = order_prices([row.get("entry"), row.get("stop"), *targets], symbol, forex)
+                entry, stop, *formatted_targets = prices
+                side = {"long": "Mua", "short": "Bán"}.get(row.get("side"), value(row.get("side")))
+                pnl = row.get("floating_pnl") if not unverified else None
+                pnl_text = number(pnl, "pnl")
+                if pnl_text == "chưa có dữ liệu":
+                    pnl_text = "chưa rõ lãi/lỗ"
+                state = " · đang đóng" if row.get("status") == "closing" else ""
+                if unverified:
+                    state += " · chưa xác minh còn mở"
+                line = f"{pnl_icon(pnl)} <b>{value(symbol)}</b> · {side} · <b>{pnl_text}</b>{state}"
+                mark = mark_time(row, forex)
+                age = age_seconds(mark)
+                if age is None and (not forex or row.get("current_price") is not None):
+                    line += "\n⚠️ Giá chưa rõ giờ"
+                elif age is not None and age > (1800 if forex else STALE_SECONDS):
+                    line += f"\n⚠️ Giá cũ {age_text(age)}"
+                line += f"\nVào {entry or 'chưa rõ'} · SL {stop or 'chưa rõ'}"
+                unit = row.get("size_unit")
+                label_unit = "đơn vị" if unit == "units" else value(unit)
+                size = f"{order_size(row.get('size'), unit)} {label_unit}"
+                if len(formatted_targets) == 1:
+                    line += f"\nTP {formatted_targets[0] or 'chưa rõ'} · {size}"
+                elif formatted_targets:
+                    targets_text = [f"TP{index} {target or 'chưa rõ'}" for index, target in enumerate(formatted_targets, 1)]
+                    lines = [" · ".join(targets_text[index:index + 2]) for index in range(0, len(targets_text), 2)]
+                    lines[-1] += f" · {size}"
+                    line += "\n" + "\n".join(lines)
+                else:
+                    known = plan_available or "targets" in row or (not forex and "target" in row)
+                    line += f"\n<i>{'TP không đặt' if known else 'TP chưa rõ'}</i> · {size}"
+                blocks.append(line)
+            except Exception:
+                LOG.warning("Không đọc được dữ liệu một lệnh")
+                blocks.append("⚠️ Không đọc được dữ liệu một lệnh.")
     return blocks
 
 
 def status():
-    lines = ["<b>Trạng thái</b>"]
+    lines = {}
+    healthy = True
     try:
         down = alerts.worker_down()
         with Session() as session:
             worker = session.get(BotState, 1)
             beat = worker.heartbeat if worker else None
-        lines.append(f"Worker: {'không còn heartbeat' if down else 'đang hoạt động'}; {stamp(beat)}")
+        age = age_seconds(beat)
+        if down is not False or age is None:
+            healthy = False
+            last = f" {age_text(age)}" if age is not None else ""
+            lines["Worker"] = f"<b>Mất tín hiệu{last}</b>"
+        else:
+            lines["Worker"] = f"{age_text(age)} trước"
     except Exception:
-        lines.append("Worker: không đọc được dữ liệu")
+        healthy = False
+        lines["Worker"] = "<b>Không đọc được</b>"
     try:
         result = status_api.runner_status()
         beat = result.get("heartbeat", {}).get("value")
         state = result.get("worker_status", {}).get("value")
-        state_text = {"online": "đang hoạt động", "stale": "không còn heartbeat"}.get(state, "chưa có dữ liệu")
-        lines.append(f"Runner: {state_text}; {stamp(beat)}")
+        age = age_seconds(beat)
+        if state != "online" or age is None:
+            healthy = False
+            last = f" {age_text(age)}" if age is not None else ""
+            lines["Runner"] = f"<b>Mất tín hiệu{last}</b>"
+        else:
+            lines["Runner"] = f"{age_text(age)} trước"
     except Exception:
-        lines.append("Runner: không đọc được dữ liệu")
+        healthy = False
+        lines["Runner"] = "<b>Không đọc được</b>"
     try:
         with Session() as session:
             halt = session.get(RiskHaltState, 1)
-            halt_text = "bật" if halt and halt.halted else "tắt" if halt else "chưa có dữ liệu"
-        lines.append(f"HALT: {halt_text}")
+            if halt is None or halt.halted is None:
+                healthy = False
+                lines["HALT"] = "<b>Chưa có dữ liệu</b>"
+            elif halt.halted:
+                healthy = False
+                lines["HALT"] = "<b>ĐANG BẬT</b>"
+            else:
+                lines["HALT"] = "<b>Tắt</b>"
     except Exception:
-        lines.append("HALT: không đọc được dữ liệu")
-    return ["\n".join(lines)]
+        healthy = False
+        lines["HALT"] = "<b>Không đọc được</b>"
+    title = "✅ HỆ THỐNG ỔN ĐỊNH" if healthy else "⚠️ CẢNH BÁO HỆ THỐNG"
+    body = "\n".join(f"{key}: {lines[key]}" for key in ("HALT", "Runner", "Worker"))
+    return [f"<b>{title} · {reply_time()}</b>\n\n<blockquote>{body}</blockquote>"]
 
 
 def chunks(blocks):
     current = ""
     for block in blocks:
-        if len(block.encode()) > 4096:
-            if current:
-                yield current
-                current = ""
-            part = ""
-            for line in block.split("\n"):
-                candidate = f"{part}\n{line}" if part else line
-                if len(candidate.encode()) > 4096:
-                    if part:
-                        yield part
-                    part = "<b>Tiếp tục lệnh</b>\n" + line
-                    if len(part.encode()) > 4096:
-                        part = "<b>Lệnh</b>\nMột trường quá dài; không thể hiển thị an toàn."
-                else:
-                    part = candidate
-            current = part
-            continue
         candidate = f"{current}\n\n{block}" if current else block
-        if len(candidate.encode()) > 4096:
-            yield current
-            current = block
-        else:
+        if len(candidate.encode()) <= 4096:
             current = candidate
+            continue
+        if current:
+            yield current
+            current = ""
+        if len(block.encode()) <= 4096:
+            current = block
+            continue
+        stack = []
+        parts = []
+        size = 0
+        pattern = r"</?(?:b|i|blockquote)>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);|[^<&]+|[<&]"
+        for match in re.finditer(pattern, block):
+            token = match.group()
+            if token.startswith("<") and token.endswith(">"):
+                closing = token.startswith("</")
+                next_stack = stack[:-1] if closing else stack + [token[1:-1]]
+                tail = "".join(f"</{tag}>" for tag in reversed(next_stack))
+                if size + len(token.encode()) + len(tail.encode()) > 4096:
+                    yield "".join(parts) + "".join(f"</{tag}>" for tag in reversed(stack))
+                    parts = [f"<{tag}>" for tag in stack]
+                    size = sum(len(part.encode()) for part in parts)
+                parts.append(token)
+                size += len(token.encode())
+                stack = next_stack
+                continue
+            atoms = [token] if token.startswith("&") and token.endswith(";") else token
+            for atom in atoms:
+                atom_size = len(atom.encode())
+                tail = "".join(f"</{tag}>" for tag in reversed(stack))
+                if size + atom_size + len(tail.encode()) > 4096:
+                    yield "".join(parts) + tail
+                    parts = [f"<{tag}>" for tag in stack]
+                    size = sum(len(part.encode()) for part in parts)
+                parts.append(atom)
+                size += atom_size
+        current = "".join(parts)
     if current:
         yield current
 
@@ -342,7 +538,7 @@ def chunks(blocks):
 def response(text):
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.strip() else ""
     if command in ("/help", "/start"):
-        return [HELP]
+        return [HELP.replace("</b>", f" · {reply_time()}</b>", 1)]
     if command == "/balance":
         return balance()
     if command == "/orders":
