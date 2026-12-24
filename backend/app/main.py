@@ -19,7 +19,6 @@ from sqlalchemy import func, select, text
 from .alerts import watchdog
 from .app_auth import AUTH_TTL, COOKIE, auth_token
 from .brain_api import router as brain_router
-from .manual_close import router as manual_close_router
 from .db import (
     BotState,
     Event,
@@ -45,6 +44,7 @@ from .forex_costs import spec_summary
 from .forex_market_sessions import market_session
 from .forex_symbols import configured_symbols, request_symbol
 from .futures_symbols import SYMBOLS, market_symbol, symbol_scope
+from .manual_close import router as manual_close_router
 from .market import Candle, DemoAdapter, serialize
 from .mexc import SOURCE, SYMBOL, TIMEFRAME, MarketDataError, MexcFuturesAdapter
 from .notifications import notifications_loop
@@ -55,6 +55,7 @@ from .risk_halt import router as risk_halt_router
 from .runtime_controls import router as controls_router
 from .settings import validate_mode
 from .status_api import router as status_api_router
+from .telegram_commands import telegram_commands_loop
 from .unified_orders import router as unified_orders_router
 
 _backfill_lock = threading.Lock()
@@ -67,15 +68,19 @@ async def lifespan(app):
     quotes.start()
     alert_task = asyncio.create_task(watchdog())
     notification_task = asyncio.create_task(notifications_loop())
+    telegram_task = asyncio.create_task(telegram_commands_loop())
     try:
         yield
     finally:
         alert_task.cancel()
         notification_task.cancel()
+        telegram_task.cancel()
         with suppress(asyncio.CancelledError):
             await alert_task
         with suppress(asyncio.CancelledError):
             await notification_task
+        with suppress(asyncio.CancelledError):
+            await telegram_task
         await quotes.stop()
 
 

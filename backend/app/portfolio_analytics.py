@@ -184,16 +184,7 @@ def _unpack_risk_percentages(session):
     return raw
 
 
-def read_account_capitals(session) -> dict[str, dict]:
-    (
-        paper_risk_pct,
-        paper_cap_pct,
-        demo_risk_pct,
-        demo_cap_pct,
-        live_risk_pct,
-        live_cap_pct,
-    ) = _unpack_risk_percentages(session)
-
+def _read_paper_capital(session, paper_risk_pct, paper_cap_pct):
     wallet = session.get(PaperWallet, 1)
     open_rows = session.scalars(select(PaperTrade).where(PaperTrade.exit_time.is_(None))).all()
     all_wallets = session.scalars(select(PaperWallet)).all()
@@ -260,6 +251,10 @@ def read_account_capitals(session) -> dict[str, dict]:
         "equity_provenance": paper_prov,
     }
 
+    return paper_cap
+
+
+def _read_exness_capitals(session, demo_risk_pct, demo_cap_pct, live_risk_pct, live_cap_pct, environment=None):
     states = session.scalars(select(ExnessExecutionState)).all()
     demo_id = demo_account_id() or None
     live_id = live_account_id() or None
@@ -268,25 +263,38 @@ def read_account_capitals(session) -> dict[str, dict]:
         (
             s
             for s in states
-            if demo_id and s.account == demo_id and _exness_state_mode(s.snapshot or {}) != "live"
+            if demo_id and s.account == demo_id
+            and _exness_state_mode(s.snapshot if isinstance(s.snapshot, dict) else {}) != "live"
         ),
         None,
-    ) or next((s for s in states if _exness_state_mode(s.snapshot or {}) == "demo"), None)
+    ) or next((s for s in states if _exness_state_mode(s.snapshot if isinstance(s.snapshot, dict) else {}) == "demo"), None)
 
     live_state = next(
         (s for s in states if live_id and s.account == live_id),
         None,
-    ) or next((s for s in states if _exness_state_mode(s.snapshot or {}) == "live"), None)
+    ) or next((s for s in states if _exness_state_mode(s.snapshot if isinstance(s.snapshot, dict) else {}) == "live"), None)
 
-    return {
-        "futures_paper": paper_cap,
-        "forex_demo": _extract_exness_account_capital(
+    result = {}
+    if environment in (None, "forex", "forex_demo"):
+        result["forex_demo"] = _extract_exness_account_capital(
             demo_state, demo_id, demo_risk_pct, demo_cap_pct, "forex_demo"
-        ),
-        "forex_live": _extract_exness_account_capital(
+        )
+    if environment in (None, "forex", "forex_live"):
+        result["forex_live"] = _extract_exness_account_capital(
             live_state, live_id, live_risk_pct, live_cap_pct, "forex_live"
-        ),
-    }
+        )
+    return result
+
+
+def read_account_capitals(session, environment=None) -> dict[str, dict]:
+    (paper_risk_pct, paper_cap_pct, demo_risk_pct, demo_cap_pct,
+     live_risk_pct, live_cap_pct) = _unpack_risk_percentages(session)
+    result = {}
+    if environment in (None, "futures_paper"):
+        result["futures_paper"] = _read_paper_capital(session, paper_risk_pct, paper_cap_pct)
+    if environment in (None, "forex", "forex_demo", "forex_live"):
+        result.update(_read_exness_capitals(session, demo_risk_pct, demo_cap_pct, live_risk_pct, live_cap_pct, environment))
+    return result
 
 
 def collect(environment):
