@@ -3,10 +3,7 @@ import type { EnvMode, UnifiedPair } from '../lib/shell-config';
 export type EvalState = 'ready' | 'no_signal' | 'unavailable' | 'invalid' | 'blocked';
 
 export type StrategyId =
-  | 'donchian_ts_momentum'
-  | 'ema_pullback'
-  | 'bb_squeeze_breakout'
-  | 'rsi2_mean_reversion';
+  'donchian_ts_momentum' | 'ema_pullback' | 'bb_squeeze_breakout' | 'rsi2_mean_reversion';
 
 export interface BrainSensorSnapshot {
   atr?: number | null;
@@ -28,14 +25,7 @@ export interface BrainSensorSnapshot {
 export type BrainTimeframe = 'H4' | 'D1';
 export type ChartTimeframe = 'M15' | 'H1' | 'H4' | 'D1';
 
-
-export type DiagnosticUiState =
-  | 'normal'
-  | 'loading'
-  | 'empty'
-  | 'error'
-  | 'unavailable'
-  | 'stale';
+export type DiagnosticUiState = 'normal' | 'loading' | 'empty' | 'error' | 'unavailable' | 'stale';
 
 export interface StrategyMeta {
   id: StrategyId;
@@ -207,6 +197,30 @@ export interface UnifiedOrderRow {
   current_price?: number | null;
   floating_r?: number | null;
   floating_pnl?: number | null;
+  mark_updated_at?: number | null;
+  size_unit?: 'lot' | 'units' | 'coin' | null;
+  runner_position_id?: string | null;
+  split_parts?: {
+    name: string;
+    ticket: string | null;
+    size: number | null;
+    unit: string;
+    status: string;
+    floating_pnl?: number | null;
+  }[];
+  manual_close?: {
+    requested_at: number | null;
+    closing_since: number | null;
+    submitted_at: number | null;
+    retry_pending: boolean;
+    missing_close_costs?: string[] | null;
+    recheck: {
+      state: string | null;
+      checked_at: number | null;
+      token: string | null;
+      open_lots: number | null;
+    };
+  };
   risk_amount?: number | null;
   usd_per_price_unit?: number | null;
   commission?: number | null;

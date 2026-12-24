@@ -19,6 +19,7 @@ from sqlalchemy import func, select, text
 from .alerts import watchdog
 from .app_auth import AUTH_TTL, COOKIE, auth_token
 from .brain_api import router as brain_router
+from .manual_close import router as manual_close_router
 from .db import (
     BotState,
     Event,
@@ -87,6 +88,7 @@ app.include_router(execution_router)
 app.include_router(quotes_router)
 app.include_router(status_api_router)
 app.include_router(unified_orders_router)
+app.include_router(manual_close_router)
 app.include_router(portfolio_analytics_router)
 
 

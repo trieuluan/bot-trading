@@ -724,22 +724,38 @@ def close_position(position_id, reason, broker, now=None):
         if current["status"] not in ("open", "closing"):
             return {"status": current["status"]}
         reason = _mark_closing(conn, current, reason, now)
+        retry = (current["execution_plan"] or {}).get("manual_retry") or {}
+        retry = retry if retry.get("pending_ids") else {}
 
     attempt_tokens = {}
+    prior_attempts = {}
 
     def intent(pid, submitted_at=None):
         with _locked(pos["account"]) as conn:
             current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
             updated = dict(current["execution_plan"] or {})
             sent = list(updated.get("close_requested_ids") or [])
-            if current["status"] != "closing" or pid in sent:
+            permit = dict(updated.get("manual_retry") or {})
+            attempts = dict(updated.get("close_attempt_tokens") or {})
+            is_retry = bool(retry)
+            if (current["status"] != "closing" or (not is_retry and pid in sent)
+                    or (is_retry and (permit.get("token") != retry.get("token")
+                        or pid not in permit.get("pending_ids", [])
+                        or attempts.get(pid) != (permit.get("attempt_tokens") or {}).get(pid)))):
                 raise RuntimeError("Close already authorized; reconcile first")
             token = str(uuid.uuid4())
-            attempts = dict(updated.get("close_attempt_tokens") or {})
+            records = dict(updated.get("close_attempts") or {})
+            if is_retry:
+                prior_attempts[pid] = (pid in sent, attempts.get(pid), records.get(pid), updated.get("notification_close_reason"))
+                history = dict(updated.get("close_attempt_history") or {})
+                history[pid] = [*(history.get(pid) or []), {"token": attempts.get(pid), "record": records.get(pid)}]
+                updated["close_attempt_history"] = history
+                permit["pending_ids"] = [item for item in permit["pending_ids"] if item != pid]
+                updated["manual_retry"] = permit
+                updated["notification_close_reason"] = "manual"
             attempts[pid] = token
             updated["close_attempt_tokens"] = attempts
-            updated["close_requested_ids"] = [*sent, pid]
-            records = dict(updated.get("close_attempts") or {})
+            updated["close_requested_ids"] = sent if pid in sent else [*sent, pid]
             records[pid] = {"submitted_at": submitted_at if submitted_at is not None else time.time(), "outcome": "unknown"}
             updated["close_attempts"] = records
             conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=updated))
@@ -752,11 +768,29 @@ def close_position(position_id, reason, broker, now=None):
             plan = dict(current["execution_plan"] or {})
             attempts = dict(plan.get("close_attempt_tokens") or {})
             if current["status"] == "closing" and attempts.get(pid) == attempt_tokens.get(pid) and pid in attempt_tokens:
-                attempts.pop(pid)
+                previous = prior_attempts.get(pid)
+                if previous and previous[1] is not None:
+                    attempts[pid] = previous[1]
+                else:
+                    attempts.pop(pid)
                 plan["close_attempt_tokens"] = attempts
-                plan["close_requested_ids"] = [p for p in plan.get("close_requested_ids", []) if p != pid]
+                if not previous or not previous[0]:
+                    plan["close_requested_ids"] = [p for p in plan.get("close_requested_ids", []) if p != pid]
                 records = dict(plan.get("close_attempts") or {})
-                records[pid] = {**records.get(pid, {}), "outcome": "not_sent"}
+                if previous:
+                    if previous[2] is not None:
+                        records[pid] = previous[2]
+                    else:
+                        records.pop(pid, None)
+                    permit = dict(plan.get("manual_retry") or {})
+                    if permit.get("token") == retry.get("token"):
+                        permit["pending_ids"] = [*permit.get("pending_ids", []), pid]
+                        plan["manual_retry"] = permit
+                        if all(attempts.get(item) == (permit.get("attempt_tokens") or {}).get(item)
+                               for item in permit.get("open_ids", [])):
+                            plan["notification_close_reason"] = previous[3]
+                else:
+                    records[pid] = {**records.get(pid, {}), "outcome": "not_sent"}
                 plan["close_attempts"] = records
                 conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
 
@@ -778,15 +812,29 @@ def close_position(position_id, reason, broker, now=None):
 
     try:
         kwargs = {"intent": intent, "not_sent": not_sent, "outcome": outcome} if getattr(broker, "leg_reconciliation", False) else {}
+        if retry and getattr(broker, "leg_reconciliation", False):
+            kwargs["retry"] = retry
+        if getattr(broker, "supports_close_reason", False) and reason == "manual":
+            kwargs["reason"] = "manual"
         res = broker.close(pos["order_id"] + ":close", pos["symbol"], pos["side"], pos["size"], **kwargs)
     except Exception as exc:  # stays 'closing' (still counted as exposure); recover() retries
         if pos["venue"] == "exness":
             _alert_close_uncertain(pos, now)
         return {"status": "closing", "reason": type(exc).__name__}
+    if res.get("retry_changed"):
+        with _locked(pos["account"]) as conn:
+            current = conn.execute(select(POS).where(POS.c.id == position_id)).mappings().one()
+            plan = dict(current["execution_plan"] or {})
+            if (plan.get("manual_retry") or {}).get("token") == retry.get("token"):
+                plan["manual_retry"] = {}
+                plan["manual_recheck"] = {"state": "changed"}
+                conn.execute(update(POS).where(POS.c.id == position_id).values(execution_plan=plan))
     if res.get("closed") is False:
         if pos["venue"] == "exness":
             _alert_close_uncertain(pos, now)
         return {"status": "closing", "reason": "broker close outcome unknown; reconcile before retry"}
+    if retry and attempt_tokens:
+        reason = "manual"
     return _finalize(pos, res.get("net_pnl"), res.get("source") or "broker_close", now, reason,
                      paper_notified=res.get("paper_exit_reason") not in (None, "runner"),
                      broker_closed_at=res.get("broker_closed_at"), deal_time=res.get("deal_time"),
@@ -1282,6 +1330,36 @@ def _recover_exness_tp1(pos, found, broker, now):
     _apply_trailing_stop(current, be_stop, broker, now=now)
 
 
+def _manual_close_recheck(pos, broker, now):
+    plan = pos.get("execution_plan") or {}
+    request = plan.get("manual_recheck") or {}
+    attempts = plan.get("close_attempt_tokens") or {}
+    result = {"state": "unavailable", "checked_at": now}
+    try:
+        if getattr(getattr(broker, "client", None), "is_live", True):
+            raise RuntimeError("Demo broker required")
+        found = broker.find_order(pos["order_id"])
+        if found and found.get("complete") is True:
+            open_ids = sorted(str(pid) for pid in found.get("open_ids", []))
+            volumes = found.get("open_volumes")
+            if open_ids and isinstance(volumes, dict) and set(volumes) == set(open_ids):
+                result = {"state": "open", "checked_at": now, "token": str(uuid.uuid4()),
+                          "open_ids": open_ids, "attempt_tokens": attempts,
+                          "open_volumes": volumes, "open_lots": found.get("open_lots")}
+            elif found.get("closed") is True:
+                result = {"state": "closed", "checked_at": now}
+    except Exception:
+        logging.getLogger(__name__).warning("manual_close_recheck_failed position_id=%s", pos["id"])
+    with _locked(pos["account"]) as conn:
+        current = conn.execute(select(POS).where(POS.c.id == pos["id"])).mappings().first()
+        current_plan = dict(current["execution_plan"] or {}) if current else {}
+        if (current and current["status"] == "closing"
+                and (current_plan.get("manual_recheck") or {}).get("request_id") == request.get("request_id")
+                and (current_plan.get("close_attempt_tokens") or {}) == attempts):
+            current_plan["manual_recheck"] = result
+            conn.execute(update(POS).where(POS.c.id == pos["id"]).values(execution_plan=current_plan))
+
+
 def recover(account, broker, now=None, *, entry_context=None):
     """Reconcile after restart: finish closes, adopt broker-side stop exits, drop expired pendings/stagings."""
     now = _now(now)
@@ -1293,12 +1371,25 @@ def recover(account, broker, now=None, *, entry_context=None):
     for p in closed:
         _reconcile_closed_costs(p, broker, now)
     for p in rows:
+        if p["status"] == "open" and (p.get("execution_plan") or {}).get("manual_close_request"):
+            if p["venue"] == "exness" and getattr(getattr(broker, "client", None), "is_live", True):
+                logging.getLogger(__name__).error("manual_close_live_blocked position_id=%s", p["id"])
+                continue
+            close_position(p["id"], "manual", broker, now)
+            continue
         if p["status"] == "staging":
             exp = int((p.get("execution_plan") or {}).get("expires_at") or now)
             if now >= exp + 3600:
                 _cancel_staging(account, p["id"], now, "staging expired on recover")
             continue
         if p["status"] == "closing":
+            plan = p.get("execution_plan") or {}
+            if p["venue"] == "exness" and (plan.get("manual_recheck") or {}).get("state") == "pending":
+                _manual_close_recheck(p, broker, now)
+                continue
+            if (plan.get("manual_retry") or {}).get("pending_ids") and getattr(getattr(broker, "client", None), "is_live", True):
+                logging.getLogger(__name__).error("manual_retry_live_blocked position_id=%s", p["id"])
+                continue
             result = close_position(p["id"], "retry", broker, now)
             if result.get("status") == "closing":
                 logging.getLogger(__name__).warning(

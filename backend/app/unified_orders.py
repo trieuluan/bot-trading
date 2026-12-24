@@ -59,6 +59,36 @@ def _num(value):
         return None
 
 
+def _runner_close_fields(position, broker_positions):
+    if position is None:
+        return {"runner_position_id": None}
+    plan = position.execution_plan or {}
+    check = plan.get("manual_recheck") or {}
+    legs = plan.get("exness_legs") or {}
+    parts = []
+    for name, leg in legs.items():
+        if leg.get("state") == "unsent":
+            continue
+        pid = str(leg.get("pid") or "")
+        observed = broker_positions.get((position.account, pid))
+        if check.get("state") in ("open", "used"):
+            state = "open" if pid in check.get("open_ids", []) else "closed"
+        else:
+            state = "open" if observed else "unknown"
+        volume = _num((observed or {}).get("volume"))
+        parts.append({"name": name, "ticket": pid or None, "size": volume, "unit": "lot", "status": state})
+    attempts = plan.get("close_attempts") or {}
+    submitted = [attempt.get("submitted_at") for attempt in attempts.values()
+                 if isinstance(attempt, dict) and isinstance(attempt.get("submitted_at"), (int, float))]
+    return {"runner_position_id": position.id, "split_parts": parts,
+            "manual_close": {"requested_at": (plan.get("manual_close_request") or {}).get("requested_at"),
+                             "closing_since": plan.get("closing_since"),
+                             "missing_close_costs": plan.get("missing_close_costs"),
+                             "submitted_at": max(submitted) if submitted else None,
+                             "retry_pending": bool((plan.get("manual_retry") or {}).get("pending_ids")),
+                             "recheck": {key: check.get(key) for key in ("state", "checked_at", "token", "open_lots")}}}
+
+
 def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
     """Fetch latest bid/ask/fair marks per symbol without N+1 queries.
 
@@ -217,15 +247,17 @@ def orders():
                 fx_contract_sizes[inst.symbol] = cs
 
         exness_open_meta: dict[tuple[str, str], dict] = {}
+        broker_positions = {}
         for state in states:
             for bpos in (state.snapshot or {}).get("broker", {}).get("positions", []):
                 bpid = str(bpos.get("position_id") or "")
                 if not bpid:
                     continue
                 exness_open_meta[(state.account, bpid)] = {
-                    "commission": _num(bpos.get("commission")) or 0.0,
-                    "swap": _num(bpos.get("swap")) or 0.0,
+                    "commission": _num(bpos.get("commission")),
+                    "swap": _num(bpos.get("swap")),
                 }
+                broker_positions[(state.account, bpid)] = bpos
 
         mexc_by_trade_id = {
             str(rp.broker_order_id): rp for rp in runner_rows if rp.venue == "mexc" and rp.broker_order_id
@@ -235,6 +267,11 @@ def orders():
             for rp in runner_rows
             if rp.venue == "exness" and rp.broker_order_id
         }
+        for rp in runner_rows:
+            if rp.venue == "exness":
+                for leg in ((rp.execution_plan or {}).get("exness_legs") or {}).values():
+                    if leg.get("pid"):
+                        exness_by_pid[(rp.account, str(leg["pid"]))] = rp
         fut_syms_needed = {t.symbol for t in futures if t.exit_time is None} | {
             t.symbol
             for t in shadow_traces
@@ -311,6 +348,9 @@ def orders():
                     "commission": round(-entry_fee, 4) if is_open else None,
                     "swap": round(-funding_cost, 4) if is_open else None,
                     "current_price": mark_px,
+                    "mark_updated_at": fut_mark_tuple[2] if fut_mark_tuple else None,
+                    "size_unit": "coin",
+                    **_runner_close_fields(rp, broker_positions),
                     "floating_pnl": floating_pnl,
                     "floating_r": floating_r,
                 },
@@ -429,12 +469,15 @@ def orders():
         for account, environment in accounts.items():
             for symbol in symbols[account]:
                 _, _, _, positions = execution_account_rows(account, symbol)
-                for position in positions:
+                for position in sorted(positions, key=lambda row: row.get("status") != "open"):
                     if environment == "live" and position.get("status") != "closed":
                         continue
                     pid = str(position["position_id"])
                     seen_exness_pids.add((account, pid))
                     rp_fx = exness_by_pid.get((account, pid))
+                    matched_by_pid = rp_fx is not None
+                    if rp_fx and rp_fx.id in matched_runner_ids and rp_fx.status in ("open", "closing"):
+                        continue
                     if rp_fx is None:
                         pos_side = {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side"))
                         pos_open = position.get("open_time")
@@ -470,8 +513,8 @@ def orders():
                         else None
                     )
                     meta_costs = exness_open_meta.get((account, pid), {})
-                    fx_comm = float(meta_costs.get("commission") or 0.0)
-                    fx_swap = float(meta_costs.get("swap") or 0.0)
+                    fx_comm = meta_costs.get("commission")
+                    fx_swap = meta_costs.get("swap")
 
                     fx_risk_amt = _num(rp_fx.risk) if rp_fx else None
                     initial_stop = _num((rp_fx.execution_plan or {}).get("initial_stop")) if rp_fx else None
@@ -491,7 +534,7 @@ def orders():
                         and pos_side_val in ("long", "short")
                     ):
                         sign = 1.0 if pos_side_val == "long" else -1.0
-                        if usd_per_price_unit is not None:
+                        if usd_per_price_unit is not None and fx_comm is not None and fx_swap is not None:
                             fx_floating_pnl = round(sign * (fx_mark - pos_entry) * usd_per_price_unit + fx_comm + fx_swap, 2)
                             if fx_risk_amt and fx_risk_amt > 0:
                                 fx_floating_r = round(fx_floating_pnl / fx_risk_amt, 3)
@@ -507,7 +550,7 @@ def orders():
                             "market": "forex",
                             "environment": environment,
                             "side": pos_side_val,
-                            "status": position.get("status"),
+                            "status": rp_fx.status if rp_fx and rp_fx.status == "closing" else position.get("status"),
                             "strategy": position.get("strategy") or (rp_fx.strategy if rp_fx else None),
                             "entry": pos_entry,
                             "exit": position.get("close_price"),
@@ -519,21 +562,44 @@ def orders():
                             "r_multiple": position.get("pnl") / fx_risk_amt if environment == "demo" and position.get("status") == "closed" and position.get("pnl") is not None and fx_risk_amt and fx_risk_amt > 0 else None,
                             "opened_at": position.get("open_time"),
                             "closed_at": position.get("close_time"),
-                            "reason": position.get("close_reason"),
+                            "reason": (((rp_fx.execution_plan or {}).get("notification_close_reason") or position.get("close_reason"))
+                                       if rp_fx and rp_fx.status == "closed" else position.get("close_reason")),
                         },
                         extra={
                             "trace_id": rp_fx.trace_id if rp_fx else None,
                             "risk_amount": round(fx_risk_amt, 2) if fx_risk_amt is not None else None,
                             "usd_per_price_unit": usd_per_price_unit,
-                            "commission": round(fx_comm, 2),
-                            "swap": round(fx_swap, 2),
+                            "commission": round(fx_comm, 2) if fx_comm is not None else None,
+                            "swap": round(fx_swap, 2) if fx_swap is not None else None,
                             "current_price": fx_mark,
+                            "mark_updated_at": fx_mark_tuple[2] if fx_mark_tuple else None,
+                            "size_unit": "lot",
+                            **_runner_close_fields(rp_fx if matched_by_pid else None, broker_positions),
                             "floating_pnl": fx_floating_pnl,
                             "floating_r": fx_floating_r,
                             "cost_complete": position.get("cost_complete"),
                             "cost_missing": position.get("cost_missing", []),
                         },
                     )
+                    parts = row.get("split_parts") or []
+                    if len(parts) > 1 and rp_fx and rp_fx.status in ("open", "closing"):
+                        open_parts = [part for part in parts if part["status"] == "open"]
+                        row["size"] = (sum(part["size"] for part in open_parts)
+                                       if all(part["status"] != "unknown" and
+                                              (part["status"] != "open" or part["size"] is not None)
+                                              for part in parts) else None)
+                        values = []
+                        for part in open_parts:
+                            observed = broker_positions.get((account, part["ticket"])) or {}
+                            part_entry, part_comm, part_swap = (_num(observed.get(field)) for field in ("open_price", "commission", "swap"))
+                            if None in (part["size"], part_entry, part_comm, part_swap, fx_mark, q2usd):
+                                values = []
+                                break
+                            sign = 1.0 if pos_side_val == "long" else -1.0
+                            part["floating_pnl"] = round(sign * (fx_mark - part_entry) * part["size"] * contract_sz * q2usd + part_comm + part_swap, 2)
+                            values.append(part["floating_pnl"])
+                        row["floating_pnl"] = round(sum(values), 2) if values and len(values) == len(open_parts) else None
+                        row["floating_r"] = round(row["floating_pnl"] / fx_risk_amt, 3) if row["floating_pnl"] is not None and fx_risk_amt and fx_risk_amt > 0 else None
                     rows.append(row)
                     if rp_fx and rp_fx.order_id:
                         order_key_by_row_id[rp_fx.order_id] = row["id"]
@@ -546,7 +612,7 @@ def orders():
             if rp.broker_order_id and (rp.account, str(rp.broker_order_id)) in seen_exness_pids:
                 continue
             fx_r_risk = _num(rp.risk)
-            fx_r_tuple = live_marks.get(("forex", rp.symbol)) if rp.status == "open" else None
+            fx_r_tuple = live_marks.get(("forex", rp.symbol)) if rp.status in ("open", "closing") else None
             fx_r_mark = (fx_r_tuple[1] if rp.side == "short" else fx_r_tuple[0]) if fx_r_tuple else None
             fx_r_units = _num(rp.size)
             fx_r_q2usd = _fx_quote_to_usd(rp.symbol, live_marks, _num(rp.entry))
@@ -559,7 +625,7 @@ def orders():
             fx_r_float_pnl = None
             fx_initial_stop = _num((rp.execution_plan or {}).get("initial_stop"))
             if (
-                rp.status == "open"
+                rp.status in ("open", "closing")
                 and fx_r_mark is not None
                 and rp.entry is not None
                 and rp.side in ("long", "short")
@@ -592,17 +658,20 @@ def orders():
                     "r_multiple": (rp.net_pnl / rp.risk) if rp.net_pnl is not None and rp.risk else None,
                     "opened_at": rp.opened_at,
                     "closed_at": rp.closed_at,
-                    "reason": rp.status,
+                    "reason": (rp.execution_plan or {}).get("notification_close_reason") if rp.status == "closed" else rp.status,
                 },
                 extra={
                     "trace_id": rp.trace_id,
                     "risk_amount": round(fx_r_risk, 2) if fx_r_risk is not None else None,
                     "usd_per_price_unit": fx_r_usd_unit,
-                    "commission": 0.0,
-                    "swap": 0.0,
+                    "commission": None,
+                    "swap": None,
                     "current_price": fx_r_mark,
-                    "floating_pnl": fx_r_float_pnl,
-                    "floating_r": fx_r_float_r,
+                    "mark_updated_at": fx_r_tuple[2] if fx_r_tuple else None,
+                    "size_unit": "units",
+                    **_runner_close_fields(rp, broker_positions),
+                    "floating_pnl": fx_r_float_pnl if rp.status == "open" else None,
+                    "floating_r": fx_r_float_r if rp.status == "open" else None,
                 },
             )
             rows.append(row)
@@ -651,7 +720,7 @@ def _matches_status(row: dict, status: str | None) -> bool:
     if want == "pending":
         return row_status in ("pending", "staging", "waiting", "queued")
     if want == "open":
-        return row_status in ("open", "active") or (
+        return row_status in ("open", "active", "closing") or (
             row.get("environment") == "shadow" and row.get("closed_at") is None
         )
     return False

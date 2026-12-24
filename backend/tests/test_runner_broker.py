@@ -102,7 +102,7 @@ def test_mexc_close_notifications_and_recovery(monkeypatch):
         paper.close_position(s, paper.lock_wallet(s), trade, "manual", 1700000400, price=100)
     runner.recover("paper", broker, now=1700000500)
     notifications.deliver(now=2000000000)
-    assert len(sent) == 3 and f"#{third}" in sent[-1] and "Đóng thủ công" in sent[-1]
+    assert len(sent) == 3 and f"#{third}" in sent[-1] and "Đóng tay" in sent[-1]
 
 
 def _exness_client(positions=None, mutate_resp=None):

@@ -33,7 +33,7 @@ export function normalizeOrderStatusGroup(
   if (s === 'pending' || s === 'staging' || s === 'waiting' || s === 'queued') {
     return 'pending';
   }
-  if (s === 'open' || s === 'active') {
+  if (s === 'open' || s === 'active' || s === 'closing') {
     return 'open';
   }
   return 'other';

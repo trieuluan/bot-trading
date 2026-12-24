@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { OrderReplayDrawer } from '../components/orders/OrderReplayDrawer';
+import { CloseOrderModal } from '../components/orders/CloseOrderModal';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { fetchUnifiedOrders, formatAccountMoney } from '../lib/c7-api';
 import {
@@ -51,6 +52,26 @@ const ENV_PILLS: { id: OrdersFilterState['environment']; label: string }[] = [
 ];
 
 function StatusPill({ status, order }: { status: string | null; order?: UnifiedOrderRow }) {
+  if (status === 'closing') {
+    const check = order?.manual_close?.recheck;
+    const since = order?.manual_close?.submitted_at ?? order?.manual_close?.closing_since;
+    const text =
+      order?.manual_close?.retry_pending ? 'Đang gửi lại' :
+      check?.state === 'open' && check.checked_at != null && Date.now() / 1000 - check.checked_at <= 60
+        ? 'Exness xác nhận còn mở'
+        : check?.state === 'pending'
+          ? 'Đang kiểm tra'
+          : check?.state === 'unavailable'
+            ? 'Chưa kiểm tra được'
+            : since == null || Date.now() / 1000 - since >= 15
+              ? 'Chưa rõ kết quả'
+              : 'Đang đóng';
+    return (
+      <span className="inline-flex rounded border border-warn-border bg-warn-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--warn-text)]">
+        {text}
+      </span>
+    );
+  }
   if (order?.environment === 'shadow') {
     if (order.closed_at) {
       return (
@@ -95,7 +116,7 @@ function StatusPill({ status, order }: { status: string | null; order?: UnifiedO
     return (
       <span className="inline-flex items-center gap-1 rounded border border-info-border bg-info-bg px-2 py-0.5 text-[11px] font-semibold text-[var(--info-text)] whitespace-nowrap">
         <ArrowUpRight size={11} aria-hidden="true" />
-        <span>{status ?? 'open'}</span>
+        <span>{(order?.split_parts?.filter((part) => part.status === 'open').length ?? 0) > 1 ? `Đang mở (${order?.split_parts?.filter((part) => part.status === 'open').length} phần)` : (status ?? 'open')}</span>
       </span>
     );
   }
@@ -105,6 +126,16 @@ function StatusPill({ status, order }: { status: string | null; order?: UnifiedO
       <span>{status ?? 'unknown'}</span>
     </span>
   );
+}
+
+function closeDetail(order: UnifiedOrderRow): string {
+  const check = order.manual_close?.recheck;
+  if (check?.state === 'open' && check.checked_at && Date.now() / 1000 - check.checked_at <= 60) {
+    return `Đã kiểm tra lúc ${new Date(check.checked_at * 1000).toLocaleTimeString('vi-VN')}: ${check.open_lots == null ? 'khối lượng chưa rõ' : `${check.open_lots} lot`} vẫn đang mở.`;
+  }
+  const sent = order.manual_close?.submitted_at;
+  const size = order.size == null ? 'khối lượng chưa rõ' : `${order.size} ${order.size_unit ?? ''}`;
+  return sent ? `Đã gửi lúc ${new Date(sent * 1000).toLocaleTimeString('vi-VN')}, ${size}; chưa rõ kết quả.` : `Khối lượng ${size}.`;
 }
 
 function SideChip({ side }: { side: string | null }) {
@@ -160,10 +191,21 @@ export function OrdersPage({
   }));
   const [offset, setOffset] = useState(0);
   const [items, setItems] = useState<UnifiedOrderRow[]>([]);
+  const [recentClosed, setRecentClosed] = useState<{ order: UnifiedOrderRow; seenAt: number }[]>([]);
+  const observedOpen = useRef(new Set<string>());
+  const loadQueue = useRef<Promise<void>>(Promise.resolve());
+  const inFlight = useRef(0);
+  const generation = useRef(0);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(!demoMode);
   const [error, setError] = useState<string | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<UnifiedOrderRow | null>(null);
+  const [closeOrder, setCloseOrder] = useState<UnifiedOrderRow | null>(null);
+  const [actionError, setActionError] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const triggerRow = useRef<HTMLElement | null>(null);
+  const page = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!initialQuery) return;
@@ -204,50 +246,113 @@ export function OrdersPage({
     return found?.symbol;
   }, [filter.query]);
 
-  const loadOrders = useCallback(async () => {
-    if (demoMode) {
-      const filtered = filterUnifiedOrders(DEMO_UNIFIED_ORDERS, filter);
-      setItems(filtered.slice(offset, offset + PAGE_SIZE));
-      setTotal(filtered.length);
-      setLoading(false);
-      setError(null);
-      return;
-    }
+  const loadOrders = useCallback(
+    (silent = false) => {
+      const version = generation.current;
+      const run = async () => {
+      if (version !== generation.current) return;
+      if (demoMode) {
+        const filtered = filterUnifiedOrders(DEMO_UNIFIED_ORDERS, filter);
+        setItems(filtered.slice(offset, offset + PAGE_SIZE));
+        setTotal(filtered.length);
+        setLoading(false);
+        setError(null);
+        return;
+      }
 
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchUnifiedOrders({
-        symbol: matchedPairSymbol,
-        market: filter.market !== 'all' ? filter.market : undefined,
-        environment: filter.environment !== 'all' ? filter.environment : undefined,
-        status: filter.status !== 'all' ? filter.status : undefined,
-        offset,
-        limit: PAGE_SIZE,
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const res = await fetchUnifiedOrders({
+          symbol: matchedPairSymbol,
+          market: filter.market !== 'all' ? filter.market : undefined,
+          environment: filter.environment !== 'all' ? filter.environment : undefined,
+          status: filter.status !== 'all' ? filter.status : undefined,
+          offset,
+          limit: PAGE_SIZE,
+        });
+        if (version !== generation.current) return;
+        setItems(Array.isArray(res.items) ? res.items : []);
+        setTotal(typeof res.total === 'number' ? res.total : 0);
+        for (const order of res.items ?? []) {
+          if (order.runner_position_id && ['open', 'closing'].includes(order.status ?? '') && (order.status === 'closing' || order.manual_close?.requested_at)) observedOpen.current.add(order.runner_position_id);
+        }
+        const now = Date.now();
+        setRecentClosed((previous) => previous.filter((entry) => now - entry.seenAt < 60_000));
+        try {
+          // ponytail: scan closed pages while tracking open positions; use an ID lookup API if history grows large.
+          let start = 0;
+          const present = new Set<string | null | undefined>();
+          for (let page = 0; observedOpen.current.size && page >= 0;) {
+            const active = await fetchUnifiedOrders({ status: 'open', offset: page, limit: 200 });
+            if (version !== generation.current) return;
+            for (const order of active.items) present.add(order.runner_position_id);
+            page = active.items.length && page + active.items.length < active.total ? page + active.items.length : -1;
+          }
+          const missing = new Set([...observedOpen.current].filter((id) => !present.has(id)));
+          while (missing.size) {
+            const closed = await fetchUnifiedOrders({ status: 'closed', offset: start, limit: 200 });
+            if (version !== generation.current) return;
+            const now = Date.now();
+            const newlyClosed = closed.items.filter((order) => order.runner_position_id && missing.has(order.runner_position_id));
+            for (const order of newlyClosed) { observedOpen.current.delete(order.runner_position_id!); missing.delete(order.runner_position_id!); }
+            setRecentClosed((previous) => [
+              ...previous.filter((entry) => now - entry.seenAt < 60_000),
+              ...newlyClosed.filter((order) => order.manual_close?.requested_at || order.manual_close?.recheck.state === 'closed').map((order) => ({ order, seenAt: now })),
+            ]);
+            start += closed.items.length;
+            if (!closed.items.length || start >= closed.total) break;
+          }
+        } catch {
+          // Keep observed IDs for the next successful poll.
+        }
+      } catch (err) {
+        if (!silent && version === generation.current) {
+          setError(err instanceof Error ? err.message : 'Không tải được sổ lệnh unified');
+          setItems([]);
+          setTotal(0);
+        }
+      } finally {
+        if (version === generation.current) setLoading(false);
+      }
+      };
+      inFlight.current += 1;
+      const next = loadQueue.current.then(run, run).finally(() => {
+        inFlight.current = Math.max(0, inFlight.current - 1);
       });
-      setItems(Array.isArray(res.items) ? res.items : []);
-      setTotal(typeof res.total === 'number' ? res.total : 0);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không tải được sổ lệnh unified');
-      setItems([]);
-      setTotal(0);
-    } finally {
-      setLoading(false);
-    }
-  }, [demoMode, filter, matchedPairSymbol, offset]);
+      loadQueue.current = next;
+      return next;
+    },
+    [demoMode, filter, matchedPairSymbol, offset],
+  );
 
   useEffect(() => {
-    loadOrders();
+    generation.current += 1;
+    void loadOrders();
+    const timer = window.setInterval(() => {
+      if (inFlight.current > 0) return;
+      void loadOrders(true);
+    }, 5000);
+    return () => { generation.current += 1; window.clearInterval(timer); };
   }, [loadOrders]);
 
   const visibleRows = useMemo(() => {
-    if (demoMode) return items;
-    return filterUnifiedOrders(items, {
-      ...filter,
-      market: 'all',
-      environment: 'all',
-      status: 'all',
-    });
+    const rows = demoMode
+      ? items
+      : filterUnifiedOrders(items, {
+          ...filter,
+          market: 'all',
+          environment: 'all',
+          status: 'all',
+        });
+    return rows.map((order) =>
+      !order.runner_position_id || !['open', 'closing'].includes(order.status ?? '') ||
+      (order.current_price != null && order.mark_updated_at != null && Date.now() / 1000 - order.mark_updated_at <= 30)
+        ? order
+        : { ...order, floating_pnl: null, floating_r: null },
+    );
   }, [demoMode, items, filter]);
 
   const summary = useMemo(() => summarizeFilteredOrders(visibleRows), [visibleRows]);
@@ -263,8 +368,100 @@ export function OrdersPage({
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(total, offset + PAGE_SIZE);
 
+  async function mutate(order: UnifiedOrderRow, action: 'close' | 'recheck' | 'retry', confirmedToken?: string | null) {
+    if (!order.runner_position_id) throw new Error('Missing position');
+    const response = await fetch(
+      `/api/orders/runner/${encodeURIComponent(order.runner_position_id)}/${action}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:
+          action === 'retry'
+            ? JSON.stringify({ token: confirmedToken })
+            : undefined,
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    await loadOrders(true);
+  }
+
+  function closeModal() {
+    setCloseOrder(null);
+    requestAnimationFrame(() => {
+      if (trigger.current?.isConnected && !trigger.current.disabled) trigger.current.focus();
+      else if (triggerRow.current?.isConnected) triggerRow.current.focus();
+      else page.current?.focus();
+    });
+  }
+
+  function closeAction(order: UnifiedOrderRow) {
+    if (
+      demoMode ||
+      !order.runner_position_id ||
+      !['paper', 'demo'].includes(order.environment ?? '') ||
+      !['open', 'closing'].includes(order.status ?? '')
+    )
+      return null;
+    const closing = order.status === 'closing';
+    const check = order.manual_close?.recheck;
+    const since =
+      order.manual_close?.submitted_at ??
+      order.manual_close?.closing_since ??
+      order.manual_close?.requested_at;
+    const uncertain = closing && (since == null || Date.now() / 1000 - since >= 15);
+    const checkedOpen =
+      check?.state === 'open' &&
+      check.token &&
+      check.checked_at != null &&
+      Date.now() / 1000 - check.checked_at <= 60;
+    if (
+      closing &&
+      (order.environment === 'paper' ||
+        !uncertain ||
+        check?.state === 'pending' ||
+        order.manual_close?.retry_pending)
+    )
+      return (
+        <span className="text-[11px] text-text-muted">
+          {order.manual_close?.retry_pending ? 'Đang gửi lại…' : check?.state === 'pending' ? 'Đang kiểm tra…' : 'Đang chờ kết quả…'}
+        </span>
+      );
+    if (!closing && order.manual_close?.requested_at)
+      return <span className="text-[11px] text-text-muted">Đang chờ đóng…</span>;
+    const needsCheck = closing && !checkedOpen;
+    return (
+      <button
+        type="button"
+        disabled={busyId === order.id}
+        onKeyDown={(event) => event.stopPropagation()}
+        onClick={async (event) => {
+          event.stopPropagation();
+          setActionError('');
+          if (needsCheck) {
+            setBusyId(order.id);
+            try {
+              await mutate(order, 'recheck');
+            } catch {
+              setActionError('Chưa gửi được yêu cầu kiểm tra. Hãy làm mới và thử lại.');
+            } finally {
+              setBusyId(null);
+            }
+          } else {
+            trigger.current = event.currentTarget;
+            triggerRow.current = event.currentTarget.closest('tr, article');
+            setCloseOrder(order);
+          }
+        }}
+      className={`inline-flex min-h-11 max-w-full shrink-0 items-center justify-center rounded border px-2 text-center text-[11px] font-bold leading-tight disabled:opacity-50 ${needsCheck ? 'border-warn-border bg-warn-bg text-[var(--warn-text)]' : checkedOpen ? 'border-bear-border bg-[var(--accent-danger)] text-white' : 'border-bear-border bg-bear-bg text-[var(--bear-text)]'}`}
+      >
+        {needsCheck ? 'Kiểm tra lại trên Exness' : checkedOpen ? 'Xác nhận gửi lại' : 'Đóng lệnh'}
+      </button>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-4">
+    <div ref={page} tabIndex={-1} className="flex flex-col gap-4">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -291,7 +488,9 @@ export function OrdersPage({
           ) : (
             <button
               type="button"
-              onClick={loadOrders}
+              onClick={() => {
+                void loadOrders();
+              }}
               disabled={loading}
               aria-label="Làm mới sổ lệnh"
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md border border-border-base bg-surface-2 px-2.5 text-xs font-semibold text-text-primary hover:bg-surface-3 disabled:opacity-50"
@@ -302,6 +501,66 @@ export function OrdersPage({
           )}
         </div>
       </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-bear-border bg-bear-bg p-3 text-xs text-[var(--bear-text)]"
+        >
+          {actionError}
+        </div>
+      )}
+      {recentClosed.filter(({ seenAt }) => Date.now() - seenAt < 60_000).map(({ order }) => (
+        <div key={`closed-${order.id}`} role="status" className="rounded-xl border border-bull-border bg-bull-bg p-3 text-xs text-[var(--bull-text)]">
+          <strong>{order.manual_close?.recheck.state === 'closed' ? 'Đã kiểm tra: lệnh đã đóng' : 'Đã đóng lệnh'} {order.symbol} #{order.ticket}.</strong>{' '}
+          {order.reason === 'manual' && 'Lý do: Đóng tay. '}
+          Giá đóng: {order.exit == null ? 'Chưa có' : formatPriceValue(order.exit)}. Lãi / lỗ: {order.net_pnl == null ? 'Chưa có' : formatAccountMoney(order.net_pnl, order.market === 'futures' ? 'USDT' : 'USD', { signed: true })}.
+          {order.market === 'forex' && (order.manual_close?.missing_close_costs == null
+            ? ' Chưa biết thông tin phí đóng / swap từ sàn.'
+            : order.manual_close.missing_close_costs.length > 0 ? ' Phí đóng / swap chưa đủ từ sàn.' : '')}
+        </div>
+      ))}
+      {visibleRows
+        .filter(
+          (order) =>
+            order.status === 'closing' &&
+            order.environment === 'demo' &&
+            !order.manual_close?.retry_pending &&
+            Date.now() / 1000 -
+              (order.manual_close?.submitted_at ?? order.manual_close?.closing_since ?? 0) >=
+              15,
+        )
+        .map((order) => (
+          <div
+            key={order.id}
+            role="status"
+            className="flex gap-2 rounded-xl border border-warn-border bg-warn-bg p-3 text-xs leading-relaxed text-[var(--warn-text)]"
+          >
+            <AlertTriangle size={16} className="shrink-0" />
+            <span>
+              {order.manual_close?.recheck.state === 'open' && order.manual_close.recheck.checked_at != null && Date.now() / 1000 - order.manual_close.recheck.checked_at <= 60 ? (
+                <>
+                  <strong>Đã kiểm tra trên Exness:</strong> {order.symbol} #{order.ticket} vẫn đang
+                  mở. {closeDetail(order)} Xác nhận gửi lại nếu muốn đóng tay.
+                </>
+              ) : order.manual_close?.recheck.state === 'unavailable' ? (
+                <>
+                  <strong>
+                    Chưa kiểm tra được {order.symbol} #{order.ticket}.
+                  </strong>{' '}
+                  Hãy thử kiểm tra lại.
+                </>
+              ) : (
+                <>
+                  <strong>
+                    Chưa rõ kết quả đóng {order.symbol} #{order.ticket}:
+                  </strong>{' '}
+                  {closeDetail(order)} Bot không tự gửi lại. Hãy kiểm tra lại trên Exness.
+                </>
+              )}
+            </span>
+          </div>
+        ))}
 
       {/* Filter bar */}
       <section
@@ -446,7 +705,9 @@ export function OrdersPage({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={loadOrders}
+              onClick={() => {
+                void loadOrders();
+              }}
               className="rounded border border-bear-border bg-surface-1 px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-2"
             >
               Thử lại
@@ -487,7 +748,8 @@ export function OrdersPage({
         <>
           {/* Desktop Table */}
           <div className="hidden overflow-x-auto rounded-xl border border-border-base bg-surface-1 lg:block">
-            <table className="w-full border-collapse text-left text-xs">
+            <table className="w-full table-fixed border-collapse text-left text-xs">
+              <colgroup>{['8%', '9%', '8%', '7%', '12%', '7%', '9%', '7%', '6%', '7%', '10%', '10%'].map((width, index) => <col key={index} style={{ width }} />)}</colgroup>
               <thead>
                 <tr className="border-b border-border-base bg-surface-2 text-[11px] font-semibold uppercase tracking-wide text-text-muted">
                   <th className="px-3 py-2.5">Mã</th>
@@ -548,6 +810,7 @@ export function OrdersPage({
                       aria-label={`Mở replay lệnh ${o.ticket ?? o.id} ${o.symbol ?? ''}`}
                       onClick={() => setSelectedOrder(o)}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           setSelectedOrder(o);
@@ -574,12 +837,17 @@ export function OrdersPage({
                       </td>
                       <td className="max-w-[205px] px-3 py-2.5 font-mono text-[11px] text-text-secondary">
                         <div className="truncate">{o.strategy ?? '—'}</div>
+                        {(o.split_parts?.length ?? 0) > 1 && <div className="text-text-muted">Tách {o.split_parts?.length} phần ({o.split_parts?.map((part) => part.status === 'closed' ? 'đã đóng' : part.size == null ? 'chưa rõ' : `${part.size} ${part.unit}`).join(' + ')})</div>}
                         {o.reason && (
                           <div
                             className="truncate font-sans text-[10px] text-text-muted"
                             title={o.reason}
                           >
-                            {isShadow ? `Chặn: ${o.reason}` : o.reason}
+                            {isShadow
+                              ? `Chặn: ${o.reason}`
+                              : o.reason === 'manual'
+                                ? 'Đóng tay'
+                                : o.reason}
                           </div>
                         )}
                       </td>
@@ -663,22 +931,26 @@ export function OrdersPage({
                       </td>
                       <td className="px-3 py-2.5">
                         <StatusPill status={o.status} order={o} />
+                        {o.status === 'closing' && !o.manual_close?.retry_pending && <div className="mt-1 text-[10px] text-[var(--warn-text)]">{closeDetail(o)}</div>}
                       </td>
                       <td className="px-3 py-2.5 text-right">
-                        {onOpenOrderOnChart && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenOrderOnChart(o);
-                            }}
-                            title="Mở lệnh này trên Chart Workspace lớn"
-                            className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border-base bg-surface-2 px-2 text-[11px] font-semibold text-text-primary hover:border-border-active hover:bg-surface-3"
-                          >
-                            <CandlestickChart size={12} aria-hidden="true" />
-                            <span>Chart</span>
-                          </button>
-                        )}
+                        <div className="flex flex-col items-end justify-end gap-1.5">
+                          {onOpenOrderOnChart && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenOrderOnChart(o);
+                              }}
+                              title="Mở lệnh này trên Chart Workspace lớn"
+                              className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border-base bg-surface-2 px-2 text-[11px] font-semibold text-text-primary hover:border-border-active hover:bg-surface-3"
+                            >
+                              <CandlestickChart size={12} aria-hidden="true" />
+                              <span>Chart</span>
+                            </button>
+                          )}
+                          {closeAction(o)}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -714,6 +986,7 @@ export function OrdersPage({
                   key={o.id}
                   onClick={() => setSelectedOrder(o)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       setSelectedOrder(o);
@@ -779,24 +1052,30 @@ export function OrdersPage({
                     </span>
                   </div>
 
+                  {(o.split_parts?.length ?? 0) > 1 && <div className="text-[11px] text-text-muted">Tách {o.split_parts?.length} phần ({o.split_parts?.map((part) => part.status === 'closed' ? 'đã đóng' : part.size == null ? 'chưa rõ' : `${part.size} ${part.unit}`).join(' + ')})</div>}
+                  {o.status === 'closing' && !o.manual_close?.retry_pending && <div className="text-[11px] text-[var(--warn-text)]">{closeDetail(o)}</div>}
+
                   <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-border-subtle pt-2 text-[11px]">
                     <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-text-secondary tabular-nums">
                       <Clock size={12} aria-hidden="true" />
                       <span>{formatOrderTimestamp(o.opened_at, tzMode, activeTimeZone)}</span>
                     </span>
-                    {onOpenOrderOnChart && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenOrderOnChart(o);
-                        }}
-                        className="inline-flex min-h-[28px] items-center gap-1 rounded border border-border-base bg-surface-2 px-2 font-mono text-[11px] font-semibold text-text-secondary hover:border-border-active hover:bg-surface-3 hover:text-text-primary"
-                      >
-                        <CandlestickChart size={12} aria-hidden="true" />
-                        <span>Chart</span>
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      {onOpenOrderOnChart && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenOrderOnChart(o);
+                          }}
+                          className="inline-flex min-h-11 items-center gap-1 rounded border border-border-base bg-surface-2 px-2 font-mono text-[11px] font-semibold text-text-secondary hover:border-border-active hover:bg-surface-3 hover:text-text-primary"
+                        >
+                          <CandlestickChart size={12} aria-hidden="true" />
+                          <span>Chart</span>
+                        </button>
+                      )}
+                      {closeAction(o)}
+                    </div>
                   </div>
                 </article>
               );
@@ -847,6 +1126,16 @@ export function OrdersPage({
               : undefined
           }
           onClose={() => setSelectedOrder(null)}
+        />
+      )}
+      {closeOrder && (
+        <CloseOrderModal
+          order={items.find((item) => item.id === closeOrder.id) ?? closeOrder}
+          retry={closeOrder.status === 'closing'}
+          current={items.find((item) => item.id === closeOrder.id) ?? null}
+          confirmedToken={closeOrder.manual_close?.recheck.token ?? null}
+          onClose={closeModal}
+          onSubmit={() => mutate(items.find((item) => item.id === closeOrder.id) ?? closeOrder, closeOrder.status === 'closing' ? 'retry' : 'close', closeOrder.manual_close?.recheck.token)}
         />
       )}
     </div>

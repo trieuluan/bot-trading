@@ -19,7 +19,7 @@ from .alerts import send_alert
 from .db import PaperNotification, RunnerPosition, Session
 
 EXIT_LABELS = {
-    "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng thủ công",
+    "stop_loss": "Chạm SL", "take_profit": "Chạm TP", "manual": "Đóng tay",
     "liquidation": "Thanh lý Cross",
     "time_stop": "Time-stop (lệnh chết)", "ladder_complete": "Hoàn tất bậc chốt", "signal_invalidation": "Tín hiệu HTF bị phá", "funding_exit": "Funding quá cao", "recovered_stop_loss": "Chạm SL (đối soát nến)", "recovered_take_profit": "Chạm TP (đối soát nến)",
     "channel_exit": "Thoát kênh", "runner_channel_exit": "Thoát kênh", "weekend_flatten": "Đóng trước cuối tuần", "initial_sl_unconfirmed": "SL ban đầu chưa xác nhận", "broker_stop_match": "Chạm SL (đối soát broker)", "broker_exit": "Broker đóng lệnh", "unknown": "Chưa rõ",

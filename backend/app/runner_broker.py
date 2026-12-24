@@ -29,6 +29,7 @@ def _cmd_id(key, action="open"):
 
 class MexcPaperBroker:
     stop_capable = True  # paper worker applies SL/TP on every quote (sync_paper_stops)
+    supports_close_reason = True
 
     def __init__(self, now=None):
         self.now = now
@@ -181,7 +182,7 @@ class MexcPaperBroker:
             trade.stop = next_stop
             return {"updated": True, "stop": next_stop}
 
-    def close(self, key, symbol, side, size):
+    def close(self, key, symbol, side, size, *, reason="runner"):
         from . import paper
         from .futures_symbols import symbol_scope
 
@@ -190,7 +191,7 @@ class MexcPaperBroker:
             wallet = paper.lock_wallet(s)
             trade = s.get(PaperTrade, s.get(PaperCommand, _cmd_id(order_key)).result["trade_id"])
             if trade.exit_time is None:
-                paper.close_position(s, wallet, trade, "runner", int(self.now or time.time()))
+                paper.close_position(s, wallet, trade, reason, int(self.now or time.time()))
             return {"net_pnl": trade.net_pnl, "source": "mexc_paper", "paper_exit_reason": trade.exit_reason,
                     "broker_closed_at": trade.exit_time, "exit_price": trade.exit,
                     "close_fee": trade.exit_fee, "funding": trade.funding_cost}
@@ -532,6 +533,13 @@ class ExnessDemoBroker:
                "leg_ids": ids, "open_ids": open_ids, "closed": closed, "complete": complete,
                "stop_attached": complete and bool(open_ids) and open_ids == protected_ids,
                "unprotected": bool(open_ids - protected_ids), "split_legs": "tp1" in legs}
+        try:
+            open_volumes = {str(row["position_id"]): str(positive_decimal(row["volume"]).normalize())
+                            for row in snap["positions"] if str(row.get("position_id")) in open_ids}
+            if set(open_volumes) == open_ids:
+                out["open_volumes"] = open_volumes
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            pass
         if ids.get("tp1") and not manifest and not plan.get("tp1_broker_order_id"):
             with Session.begin() as session:
                 current = session.get(RunnerPosition, pos.id, with_for_update=True)
@@ -1108,18 +1116,22 @@ class ExnessDemoBroker:
             result["stop"] = min(stops) if side == "long" else max(stops)
         return result
 
-    def close(self, key, symbol, side, size, *, intent=None, not_sent=None, outcome=None):
+    def close(self, key, symbol, side, size, *, intent=None, not_sent=None, outcome=None, retry=None):
         order_key = key.removesuffix(":close")
         found = self.find_order(order_key)
         if found is None:
             return {"closed": False}
+        if retry and (not found.get("complete") or set(found.get("open_ids") or []) != set(retry["open_ids"])
+                      or found.get("open_volumes") != retry.get("open_volumes")):
+            return {"closed": False, "retry_changed": True}
         for pid in found["leg_ids"].values():
-            if pid in found["open_ids"]:
+            if pid in found["open_ids"] and (not retry or pid in retry["pending_ids"]):
                 kwargs = {"on_submit": lambda submission, pid=pid: intent(pid, submission.get("submitted_at"))} if intent else {}
                 if not_sent:
                     kwargs["on_not_sent"] = lambda pid=pid: not_sent(pid)
                 try:
-                    delete_key = hashlib.sha256(json.dumps([key, str(pid)], separators=(",", ":")).encode()).hexdigest()[:32]
+                    key_parts = [key, str(pid)] + ([retry["token"]] if retry else [])
+                    delete_key = hashlib.sha256(json.dumps(key_parts, separators=(",", ":")).encode()).hexdigest()[:32]
                     self.client.mutate("DELETE", delete_key,
                                        position_id=pid, quote_source=self._quote_source(symbol), **kwargs)
                     if outcome:
