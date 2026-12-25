@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend.app import exness_execution as ee
@@ -131,6 +132,65 @@ def test_verify_and_sync_account_sets_c6_snapshot():
         assert state.snapshot["demo_verified"] is True
         assert state.snapshot["stop_management_available"] is True
         assert state.snapshot["verified_at"] == NOW
+
+
+def test_sync_deals_preserves_snapshot_updates_during_fetch(monkeypatch):
+    api = dummy_api()
+    ee.beat(api.account_id, NOW)
+
+    def concurrent_history(*_args):
+        ee.record_error(api.account_id, ValueError("sentinel"), now=NOW)
+        return iter(())
+
+    monkeypatch.setattr(ee, "history", concurrent_history)
+    ee.sync_deals(api, now=NOW + 1)
+    with Session() as session:
+        snapshot = session.get(ExnessExecutionState, api.account_id).snapshot
+    assert snapshot["error"] == "ValueError"
+    assert snapshot["history_until"] == NOW
+
+
+def test_sync_deals_uses_connection_mode_after_mode_change(monkeypatch):
+    api = dummy_api(account_id="live-history")
+    api._mode = "real"
+
+    def changing_history(*_args):
+        monkeypatch.setattr(ee, "live_mode", lambda: False)
+        return iter(())
+
+    monkeypatch.setattr(ee, "history", changing_history)
+    ee.sync_deals(api, now=NOW)
+    with Session() as session:
+        assert session.get(ExnessExecutionState, api.account_id).enabled is False
+
+
+def test_verification_discards_snapshot_after_mode_change(monkeypatch):
+    api = dummy_api()
+    original_get = api.get
+
+    def changing_get(path, params=None):
+        result = original_get(path, params)
+        if path.endswith("/snapshot"):
+            monkeypatch.setattr(ee, "active_mode", lambda session=None: "real")
+        return result
+
+    api.get = changing_get
+    assert ee.verify_and_sync_account(api, now=NOW) == "mode_changed"
+    with Session() as session:
+        snapshot = session.get(ExnessExecutionState, api.account_id).snapshot
+    assert "verified_at" not in snapshot
+
+
+def test_live_control_rejects_snapshot_without_stop_verification(monkeypatch, live_config):
+    monkeypatch.setattr(ee, "opening_configured", lambda: True)
+    monkeypatch.setattr(ee.time, "time", lambda: NOW)
+    with Session.begin() as session:
+        session.add(ExnessExecutionState(account="100", enabled=False, started_at=NOW, snapshot={
+            "account_mode": "real", "verified_at": NOW,
+        }))
+    with pytest.raises(HTTPException) as error:
+        ee.control(ee.ExecutionControl(enabled=True), account="100")
+    assert error.value.status_code == 409
 
 
 def test_verify_and_sync_account_falls_back_when_first_symbol_in_break(monkeypatch):

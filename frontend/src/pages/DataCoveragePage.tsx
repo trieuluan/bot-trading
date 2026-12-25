@@ -20,6 +20,7 @@ import {
 import { type EnvFilter } from '../lib/shell-config';
 import { useTimezone } from '../lib/timezone-context';
 import type { UnavailableField } from '../types/brain';
+import { coverageKey, coverageSource } from '../lib/coverage-source';
 
 interface DataCoveragePageProps {
   envFilter: EnvFilter;
@@ -112,9 +113,10 @@ export function DataCoveragePage({ envFilter, initialFilter }: DataCoveragePageP
   const gapAuditMap = useMemo(() => {
     const map = new Map<string, { count: number; lastChecked: string | number | null }>();
     for (const audit of data?.gaps?.audits ?? []) {
-      const existing = map.get(audit.symbol);
+      const key = coverageKey(audit.workspace_id, audit.symbol);
+      const existing = map.get(key);
       if (!existing) {
-        map.set(audit.symbol, { count: audit.count, lastChecked: audit.last_checked_at });
+        map.set(key, { count: audit.count, lastChecked: audit.last_checked_at });
       } else {
         existing.count += audit.count;
       }
@@ -424,7 +426,7 @@ export function DataCoveragePage({ envFilter, initialFilter }: DataCoveragePageP
                   {filteredCandles.map((row, idx) => {
                     const forex = isForexSource(row);
                     const tfLabel = normalizeTf(row.timeframe);
-                    const audit = gapAuditMap.get(row.symbol);
+                    const audit = gapAuditMap.get(coverageKey(row.workspace_id, row.symbol));
                     const costLabel = forex
                       ? data?.swap?.status === 'observed'
                         ? 'Swap: Có'
@@ -440,7 +442,7 @@ export function DataCoveragePage({ envFilter, initialFilter }: DataCoveragePageP
                       >
                         <td className="px-4 py-2.5">
                           <div className="font-mono font-bold text-text-primary">{row.symbol}</div>
-                          <div className="text-[11px] text-text-muted">{row.source}</div>
+                          <div className="text-[11px] text-text-muted">{coverageSource(row.workspace_id, row.source)}</div>
                         </td>
                         <td className="px-4 py-2.5 font-mono text-text-secondary">
                           {tfLabel}

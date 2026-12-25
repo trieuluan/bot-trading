@@ -57,6 +57,104 @@ def test_workspace_candles_isolate_venue_symbol_and_price_side():
         assert client.get("/api/workspaces/exness_forex/candles?before=900").json()["candles"] == []
 
 
+def test_forex_views_follow_mode_without_cross_source_cache(monkeypatch):
+    from backend.app import brain_api, main
+    from backend.app.db import ForexInstrumentState
+
+    mode = ["demo"]
+    monkeypatch.setattr(main, "active_mode", lambda: mode[0])
+    monkeypatch.setattr(main, "active_account_id", lambda value: value)
+    monkeypatch.setattr(brain_api, "active_account_id", lambda value: value)
+    monkeypatch.setattr(main.quotes, "active_account", "demo")
+    monkeypatch.setattr(main.quotes, "snapshot", lambda symbol: {"quote": {"bid": 999, "ask": 1000, "time": 1800}})
+    main._dashboard_cache.clear()
+    now = int(main.time.time())
+    with Session.begin() as session:
+        for workspace, price, contract in (("exness_forex", 100, "100"), ("exness_forex_live", 200, "200")):
+            session.add(WorkspaceCandle(workspace_id=workspace, symbol="XAUUSD", timeframe="15m",
+                                        price_type="bid", time=900, open=price, high=price, low=price, close=price))
+            session.add(ForexInstrumentState(workspace_id=workspace, symbol="XAUUSD", checked_at=now + price, retry_at=now + 60,
+                                            snapshot={"observed_at": now, "contract_size": contract}))
+    with TestClient(app) as client:
+        for selected, expected in (("demo", 100), ("real", 200), ("demo", 100)):
+            mode[0] = selected
+            candle_response = client.get("/api/workspaces/exness_forex/candles").json()
+            assert candle_response["account_mode"] == selected
+            bars = candle_response["candles"]
+            assert [bar["close"] for bar in bars] == [expected]
+            dash = client.get("/api/workspaces/exness_forex/dashboard").json()
+            assert dash["account_mode"] == selected
+            assert dash["instrument"]["checked_at"] == now + expected
+            market = client.get("/api/workspaces/exness_forex/markets").json()["markets"][0]
+            assert market["price"] == (999 if selected == "demo" else expected)
+            with Session() as session:
+                info = brain_api._exness_market_info(session, "XAUUSD", now, mode=selected, account=selected)
+                assert info["price"] == (999 if selected == "demo" else expected)
+                assert info["contract_size"] == expected
+        assert client.get("/api/workspaces/exness_forex_live/candles").status_code == 404
+        assert client.get("/api/workspaces/exness_forex_live/dashboard").status_code == 404
+        with Session.begin() as session:
+            session.query(WorkspaceCandle).filter_by(workspace_id="exness_forex_live").delete()
+            session.query(ForexInstrumentState).filter_by(workspace_id="exness_forex_live").delete()
+        mode[0] = "real"
+        main._dashboard_cache.clear()
+        assert client.get("/api/workspaces/exness_forex/candles").json()["candles"] == []
+        assert client.get("/api/workspaces/exness_forex/dashboard").json()["instrument"]["profile"] is None
+        assert client.get("/api/workspaces/exness_forex/markets").json()["markets"][0]["price"] is None
+        with Session() as session:
+            info = brain_api._exness_market_info(session, "XAUUSD", now, mode="real", account="real")
+            assert info["price"] is None and info["contract_size"] is None
+
+
+def test_cost_conversion_uses_selected_workspace():
+    from backend.app.forex_conversion import cost_context
+
+    now = 3600
+    with Session.begin() as session:
+        for workspace, bid, ask in (("exness_forex", 100, 101), ("exness_forex_live", 200, 201)):
+            for side, price in (("bid", bid), ("ask", ask)):
+                session.add(WorkspaceCandle(workspace_id=workspace, symbol="USDJPY", timeframe="15m",
+                                            price_type=side, time=1800, open=price, high=price, low=price, close=price))
+    profile = {"quote_currency": "JPY", "account_currency": "USD", "commission_per_unit": 0}
+    with Session() as session:
+        assert cost_context(profile, now, session, workspace_id="exness_forex")["quote_to_account_loss"] == "0.01"
+        assert cost_context(profile, now, session, workspace_id="exness_forex_live")["quote_to_account_loss"] == "0.005"
+    with Session.begin() as session:
+        session.query(WorkspaceCandle).filter_by(workspace_id="exness_forex_live").delete()
+    with Session() as session, pytest.raises(ValueError, match="unavailable or stale"):
+        cost_context(profile, now, session, workspace_id="exness_forex_live")
+
+
+@pytest.mark.parametrize("initial,switched", [("demo", "real"), ("real", "demo")])
+def test_exness_backfill_discards_page_after_mode_switch(monkeypatch, initial, switched):
+    from types import SimpleNamespace
+
+    from backend.app import exness_feed, main
+
+    mode = [initial]
+    workspace = exness_feed.workspace_for_mode(initial)
+    monkeypatch.setattr(main, "active_mode", lambda: mode[0])
+    monkeypatch.setattr(main, "data_enabled", lambda: True)
+    with Session.begin() as session:
+        session.add(WorkspaceCandle(workspace_id=workspace, symbol="XAUUSD", timeframe="15m",
+                                    price_type="bid", time=9000, open=100, high=100, low=100, close=100))
+
+    class FakeApi:
+        _mode = initial
+        candle_limit = 500
+        client = SimpleNamespace(close=lambda: None)
+
+        def candles(self, symbol, timeframe, start, end):
+            mode[0] = switched
+            return [{"untrusted": "must not be written"}]
+
+    monkeypatch.setattr(exness_feed, "connect_exness", lambda selected: FakeApi())
+    main.backfill_older_exness_candles("XAUUSD", "15m", 9000, 10, mode=initial)
+    with Session() as session:
+        rows = session.query(WorkspaceCandle).all()
+        assert [(row.workspace_id, row.time) for row in rows] == [(workspace, 9000)]
+
+
 @pytest.mark.parametrize("path", [
     "/api/workspaces/missing/dashboard", "/api/workspaces/missing/candles",
 ])

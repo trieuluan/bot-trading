@@ -25,13 +25,14 @@ class Broker:
         return {"confirmed": False}
 
 
-def candle(t, symbol="XAUUSD", price_type="bid"):
+def candle(t, symbol="XAUUSD", price_type="bid", workspace_id="exness_forex"):
     with db.Session.begin() as session:
-        session.add(WorkspaceCandle(workspace_id="exness_forex", symbol=symbol, timeframe="4h",
+        session.add(WorkspaceCandle(workspace_id=workspace_id, symbol=symbol, timeframe="4h",
                                     price_type=price_type, time=t, open=100, high=100, low=100, close=100))
 
 
-def test_recover_attached_stop_alerts_only_after_real_closed_h4():
+def test_recover_attached_stop_alerts_only_after_real_closed_h4(monkeypatch):
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "acc-ex")
     start = 14400 * 100 + 100
     _position(plan={"pending_stop": 95, "exness_stop_intents": {
         "p1": {"token": "one", "target": 95},
@@ -65,6 +66,21 @@ def test_recover_attached_stop_alerts_only_after_real_closed_h4():
     assert len(messages) == 3
     with db.Session() as session:
         assert len(session.scalars(select(PaperNotification)).all()) == 3
+
+def test_live_stop_alert_ignores_demo_candles(monkeypatch):
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "other")
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "acc-ex")
+    start = 14400 * 100 + 100
+    _position(plan={"exness_stop_intents": {"p1": {"token": "one", "target": 95, "operation_id": "2"}}})
+    broker = Broker()
+    runner.recover("acc-ex", broker, start)
+    stamp = 14400 * 101
+    candle(stamp)
+    runner.recover("acc-ex", broker, stamp + 14400)
+    assert not _state()[2]
+    candle(stamp, workspace_id="exness_forex_live")
+    runner.recover("acc-ex", broker, stamp + 14400)
+    assert "trail_stall" in _state()[1]["exness_stop_alerts"]["p1"]
 
 
 @pytest.mark.parametrize("symbol,pid,order,target", [("AUDUSD", "26722532", "54320378", 0.64682), ("GBPUSD", "26836003", "54560297", 1.28706)])

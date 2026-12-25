@@ -17,6 +17,8 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StrictBool
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .db import (
     ExnessDeal,
@@ -29,6 +31,7 @@ from .exness_costs import deal_cost_audit
 from .exness_demo_client import ExnessDemoClient, ExnessLiveClient, positive_decimal, validate_quote
 from .exness_mode import (
     active_account_id,
+    active_mode,
     demo_account_id,
     execution_configured,
     live_mode,
@@ -113,23 +116,30 @@ def _deal_amount(raw):
         return None
 
 
+def _locked_account_state(session, account, now, *, is_live):
+    insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
+    session.execute(insert(ExnessExecutionState).values(
+        account=account, enabled=not is_live, started_at=now,
+        snapshot={"history_from": now - 86400},
+    ).on_conflict_do_nothing(index_elements=["account"]))
+    return session.get(ExnessExecutionState, account, with_for_update=True, populate_existing=True)
+
+
 def sync_deals(api, now=None):
     now = int(time.time()) if now is None else int(now)
-    with Session.begin() as session:
+    is_live = getattr(api, "_mode", None) == "real" if hasattr(api, "_mode") else live_mode()
+    with Session() as session:
         state = session.get(ExnessExecutionState, api.account_id)
-        if state is None:
-            state = ExnessExecutionState(
-                account=api.account_id,
-                enabled=not live_mode(),
-                started_at=now,
-                snapshot={"history_from": now - 86400},
-            )
-            session.add(state)
-        start = state.snapshot.get("history_until", state.started_at - 86400)
-        if start >= now:
+        start = state.snapshot.get("history_until", state.started_at - 86400) if state else now - 86400
+    if start >= now:
+        return
+    end = min(now, start + 86400)
+    items = list(history(api, "deals", max(1, start - 1), end))
+    with Session.begin() as session:
+        state = _locked_account_state(session, api.account_id, now, is_live=is_live)
+        if state.snapshot.get("history_until", state.started_at - 86400) != start:
             return
-        end = min(now, start + 86400)
-        for item in history(api, "deals", max(1, start - 1), end):
+        for item in items:
             deal = item["deal"]
             identifier = str(deal["deal_id"])
             if session.get(ExnessDeal, (api.account_id, identifier)):
@@ -152,18 +162,12 @@ def sync_deals(api, now=None):
         state.snapshot = {**state.snapshot, "history_until": end, "history_synced_at": now}
 
 
-def beat(account, now=None):
+def beat(account, now=None, *, is_live=None):
     now = int(time.time()) if now is None else int(now)
+    if is_live is None:
+        is_live = live_mode()
     with Session.begin() as session:
-        state = session.get(ExnessExecutionState, account)
-        if state is None:
-            state = ExnessExecutionState(
-                account=account,
-                enabled=not live_mode(),
-                started_at=now,
-                snapshot={"history_from": now - 86400},
-            )
-            session.add(state)
+        state = _locked_account_state(session, account, now, is_live=is_live)
         state.snapshot = {**state.snapshot, "heartbeat": now}
 
 
@@ -172,8 +176,11 @@ def verify_and_sync_account(api, now=None):
     now = int(time.time()) if now is None else int(now)
     if not enabled():
         return "disabled"
-    beat(api.account_id, now)
-    is_live = live_mode()
+    mode = getattr(api, "_mode", active_mode())
+    is_live = mode == "real"
+    if active_mode() != mode or active_account_id(mode) != api.account_id:
+        return "mode_changed"
+    beat(api.account_id, now, is_live=is_live)
     client = execution_client(api)
     client.verify_account()
     avail = getattr(api, "available_instruments", configured_symbols())
@@ -193,15 +200,9 @@ def verify_and_sync_account(api, now=None):
         raise last_market_err
     broker = client.snapshot()
     with Session.begin() as session:
-        state = session.get(ExnessExecutionState, api.account_id)
-        if state is None:
-            state = ExnessExecutionState(
-                account=api.account_id,
-                enabled=not is_live,
-                started_at=now,
-                snapshot={"history_from": now - 86400},
-            )
-            session.add(state)
+        state = _locked_account_state(session, api.account_id, now, is_live=is_live)
+        if active_mode(session) != mode or active_account_id(mode) != api.account_id:
+            return "mode_changed"
         state.snapshot = {
             **state.snapshot,
             "heartbeat": now,
@@ -219,7 +220,7 @@ def verify_and_sync_account(api, now=None):
 def record_error(account, exc, now=None, symbol=None):
     now = int(time.time()) if now is None else int(now)
     with Session.begin() as session:
-        state = session.get(ExnessExecutionState, account)
+        state = session.get(ExnessExecutionState, account, with_for_update=True)
         if state:
             msg = type(exc).__name__ + ": " + str(exc)[:200]
             state.snapshot = {
@@ -534,6 +535,7 @@ def control(body: ExecutionControl, symbol: str = "XAUUSD", account: str | None 
             if (
                 not opening_configured()
                 or state.snapshot.get("account_mode") != "real"
+                or state.snapshot.get("stop_management_available") is not True
                 or not 0 <= time.time() - state.snapshot.get("verified_at", 0) < 90
             ):
                 raise HTTPException(409, "Live opening is disabled or account has not been recently verified")

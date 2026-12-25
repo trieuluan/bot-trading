@@ -5,7 +5,7 @@ import pytest
 from backend.app import runner
 from backend.app.db import ForexGapAudit, Session, WorkspaceCandle, WorkspaceFeedState
 from backend.app.exness import ExnessError
-from backend.app.exness_feed import WORKSPACE
+from backend.app.exness_feed import LIVE_WORKSPACE, WORKSPACE
 from backend.app.exness_gaps import recheck_h4_gaps, verified_closed_intervals
 from backend.app.exness_sessions import _closed_bucket
 from backend.app.market import Candle
@@ -44,7 +44,7 @@ def _bar_dict(stamp: int, price: float = 2650.0) -> dict:
     }
 
 
-def _seed_h4(symbol: str, times: list[int], *, checked_until: int) -> list[Candle]:
+def _seed_h4(symbol: str, times: list[int], *, checked_until: int, workspace_id=WORKSPACE) -> list[Candle]:
     candles = []
     rows = []
     for t in times:
@@ -53,7 +53,7 @@ def _seed_h4(symbol: str, times: list[int], *, checked_until: int) -> list[Candl
         for side in ("bid", "ask"):
             rows.append(
                 WorkspaceCandle(
-                    workspace_id=WORKSPACE,
+                    workspace_id=workspace_id,
                     symbol=symbol,
                     timeframe="4h",
                     price_type=side,
@@ -69,7 +69,7 @@ def _seed_h4(symbol: str, times: list[int], *, checked_until: int) -> list[Candl
         s.add_all(rows)
         s.merge(
             WorkspaceFeedState(
-                workspace_id=WORKSPACE,
+                workspace_id=workspace_id,
                 symbol=symbol,
                 timeframe="4h",
                 started_at=times[0],
@@ -77,6 +77,28 @@ def _seed_h4(symbol: str, times: list[int], *, checked_until: int) -> list[Candl
             )
         )
     return candles
+
+
+def test_h4_gap_backfill_and_rate_limit_are_scoped_to_connection():
+    start = int(datetime(2026, 10, 7, 0, 0, tzinfo=timezone.utc).timestamp())
+    end = start + 3 * H4
+    for workspace in (WORKSPACE, LIVE_WORKSPACE):
+        _seed_h4("XAUUSD", [start, start + 2 * H4], checked_until=end, workspace_id=workspace)
+    live = _DynamicGapApi(h4_rows=lambda lo, hi: [_bar_dict(lo, 4100)])
+    live._mode = "real"
+    assert recheck_h4_gaps(live, now=end, workspace_id=LIVE_WORKSPACE)[0]["status"] == "backfilled"
+    with Session() as session:
+        row = session.get(WorkspaceCandle, (LIVE_WORKSPACE, "XAUUSD", "4h", "bid", start + H4))
+        assert row.open == 4100
+        assert session.get(WorkspaceCandle, (WORKSPACE, "XAUUSD", "4h", "bid", start + H4)) is None
+        assert session.get(ForexGapAudit, (WORKSPACE, "XAUUSD", start, start + 2 * H4)) is None
+    demo = _DynamicGapApi(error=ExnessError("limited", 120, rate_limited=True))
+    demo._mode = "demo"
+    with pytest.raises(ExnessError):
+        recheck_h4_gaps(demo, now=end, workspace_id=WORKSPACE)
+    with Session() as session:
+        assert session.get(ForexGapAudit, (WORKSPACE, "XAUUSD", start, start + 2 * H4)).snapshot["status"] == "api_error"
+        assert session.get(ForexGapAudit, (LIVE_WORKSPACE, "XAUUSD", start, start + 2 * H4)).snapshot["status"] == "backfilled"
 
 
 def test_dynamic_broker_verified_gaps_bridge_h4_and_d1_across_symbols():

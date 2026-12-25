@@ -23,7 +23,8 @@ from .db import (
     WorkspaceCandle,
 )
 from .execution_policy import leg_never_opened, policy_summary, take_profit_labels, take_profits
-from .exness_mode import active_account_id, live_mode
+from .exness_feed import workspace_for_mode
+from .exness_mode import active_account_id, active_mode, live_mode
 from .exness_quotes import quotes
 from .forex_symbols import SYMBOLS as FOREX_SYMBOLS
 from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
@@ -143,8 +144,13 @@ def _mexc_market_info(session, symbol: str, now: int) -> dict:
     }
 
 
-def _exness_market_info(session, symbol: str, now: int) -> dict:
-    stream = quotes.snapshot(symbol)
+def _exness_market_info(session, symbol: str, now: int, *, mode=None, account=None) -> dict:
+    mode = mode or active_mode(session)
+    workspace_id = workspace_for_mode(mode)
+    account = active_account_id(mode) if account is None else account
+    stream = quotes.snapshot(symbol) if account and quotes.active_account == account else {}
+    if quotes.active_account != account:
+        stream = {}
     tick = stream.get("quote")
     price = tick["bid"] if tick else None
     spread = (tick["ask"] - tick["bid"]) if tick and tick.get("ask") and tick.get("bid") else None
@@ -152,7 +158,7 @@ def _exness_market_info(session, symbol: str, now: int) -> dict:
     recent = session.scalars(
         select(WorkspaceCandle)
         .where(
-            WorkspaceCandle.workspace_id == "exness_forex",
+            WorkspaceCandle.workspace_id == workspace_id,
             WorkspaceCandle.symbol == symbol,
             WorkspaceCandle.timeframe == "15m",
             WorkspaceCandle.price_type == "bid",
@@ -165,7 +171,7 @@ def _exness_market_info(session, symbol: str, now: int) -> dict:
         ask_bar = session.scalar(
             select(WorkspaceCandle)
             .where(
-                WorkspaceCandle.workspace_id == "exness_forex",
+                WorkspaceCandle.workspace_id == workspace_id,
                 WorkspaceCandle.symbol == symbol,
                 WorkspaceCandle.timeframe == "15m",
                 WorkspaceCandle.price_type == "ask",
@@ -180,11 +186,16 @@ def _exness_market_info(session, symbol: str, now: int) -> dict:
     if recent and price and len(recent) >= 2 and recent[-1].close > 0:
         change_24h = (price - recent[-1].close) / recent[-1].close * 100.0
 
-    inst = session.get(ForexInstrumentState, ("exness_forex", symbol))
-    default_cs = 100.0 if symbol == "XAUUSD" else 100_000.0
+    inst = session.get(ForexInstrumentState, (workspace_id, symbol))
+    default_cs = (100.0 if symbol == "XAUUSD" else 100_000.0) if mode == "demo" else None
     inst_snap = inst.snapshot if (inst and isinstance(inst.snapshot, dict)) else {}
     raw_cs = inst_snap.get("contract_size") or (inst_snap.get("trading_conditions") or {}).get("contract_size")
-    contract_size = float(raw_cs) if isinstance(raw_cs, (int, float)) and raw_cs > 0 else default_cs
+    try:
+        contract_size = float(raw_cs)
+        if not math.isfinite(contract_size) or contract_size <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        contract_size = default_cs
     return {
         "price": price,
         "change_24h_pct": change_24h,
@@ -494,7 +505,7 @@ def brain_overview():
         except Exception:
             mexc_equity = 10000.0
 
-        exness_acc = active_account_id()
+        exness_acc = active_account_id("real" if is_fx_live else "demo")
         exness_state = session.get(ExnessExecutionState, exness_acc) if exness_acc else None
         exness_broker_eq = (
             (((exness_state.snapshot if exness_state else None) or {}).get("broker") or {}).get("account_state") or {}
@@ -561,7 +572,7 @@ def brain_overview():
                     market="forex",
                     venue="Exness",
                     env="live" if is_fx_live else "demo",
-                    market_info=_exness_market_info(session, sym, now),
+                    market_info=_exness_market_info(session, sym, now, mode="real" if is_fx_live else "demo", account=exness_acc),
                     traces_by_strat=per_strat,
                     active_positions=pos_by_key.get(("exness", sym), []),
                     caps=fx_caps,
@@ -775,10 +786,14 @@ def brain_trace_detail(
         raw_sid = target_trace.strategy if target_trace is not None else target_pos.strategy
         sid = raw_sid if raw_sid in STRATEGY_IDS else "donchian_ts_momentum"
         market = "futures" if sym in FUTURES_SYMBOLS else "forex"
+        fx_mode = active_mode(session)
+        if target_pos is not None and market == "forex":
+            fx_mode = next((mode for mode in ("demo", "real") if active_account_id(mode) and active_account_id(mode) == target_pos.account), None)
         market_info = (
             _mexc_market_info(session, sym, now)
             if market == "futures"
-            else _exness_market_info(session, sym, now)
+            else _exness_market_info(session, sym, now, mode=fx_mode, account=target_pos.account if target_pos else None)
+            if fx_mode else {"price": None, "change_24h_pct": None, "spread": None, "funding_rate": None, "contract_size": None}
         )
 
         # Never let an open position overwrite a pure shadow trace or an unrelated historical trace.

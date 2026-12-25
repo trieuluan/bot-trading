@@ -33,6 +33,109 @@ def seed_baseline():
     from backend.app import runner
     assert runner.snapshot_opening_equity("10000", d, "broker_statement", venue="mexc", account="a")
 
+def test_exness_targets_keep_connection_candles_conversion_and_specs_separate(monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.app import exness_execution
+    from backend.app.exness_feed import LIVE_WORKSPACE, WORKSPACE
+    from backend.app.forex_costs import account_tag
+
+    monkeypatch.setattr(exness_execution, "execution_client", lambda api: SimpleNamespace(is_live=api._mode == "real"))
+    monkeypatch.setattr(exness_execution, "live_quote", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError()))
+    now = 1800000000 // H4 * H4
+    with db.Session.begin() as session:
+        for workspace, account, price, size in ((WORKSPACE, "demo-id", 100, "100"),
+                                                 (LIVE_WORKSPACE, "live-id", 200, "200")):
+            for symbol, timeframe, stamp in (("USDJPY", "4h", now - H4), ("USDJPY", "15m", now - 900)):
+                for side, value in (("bid", price), ("ask", price + 1)):
+                    session.add(db.WorkspaceCandle(workspace_id=workspace, symbol=symbol, timeframe=timeframe,
+                        price_type=side, time=stamp, open=value, high=value, low=value, close=value))
+            session.add(db.ForexInstrumentState(workspace_id=workspace, symbol="USDJPY", checked_at=now,
+                retry_at=now + 3000, snapshot={"instrument": "USDJPY", "observed_at": now,
+                "account_tag": account_tag(account), "contract_size": size}))
+    monkeypatch.setattr(w.time, "time", lambda: now)
+    demo_api = SimpleNamespace(_mode="demo", account_id="demo-id")
+    live_api = SimpleNamespace(_mode="real", account_id="live-id")
+    demo = w.fwd_exness_targets(demo_api, ["USDJPY"], mode="demo")[0]
+    live = w.fwd_exness_targets(live_api, ["USDJPY"], mode="live")[0]
+    demo_again = w.fwd_exness_targets(demo_api, ["USDJPY"], mode="demo")[0]
+    for target, value in ((demo, 100), (live, 200), (demo_again, 100)):
+        assert target.raw_candles(H4, now)[-1].close == value
+        assert target.sub_candles(900, now)[-1].close == value
+        assert target.quote()["bid"] == value
+        assert target.quote_to_account() == pytest.approx(1 / value)
+    assert live.entry_check(now) is True
+    assert live.entry_check(now + 3600) is False
+    with db.Session.begin() as session:
+        state = session.get(db.ForexInstrumentState, (LIVE_WORKSPACE, "USDJPY"))
+        state.snapshot = {**state.snapshot, "account_tag": account_tag("demo-id")}
+    assert live.entry_check(now) is False
+    with db.Session.begin() as session:
+        session.delete(session.get(db.ForexInstrumentState, (LIVE_WORKSPACE, "USDJPY")))
+    assert live.entry_check(now) is False
+    with pytest.raises(ValueError, match="mode mismatch"):
+        w.fwd_exness_targets(live_api, ["USDJPY"], mode="demo")
+
+def test_live_spec_missing_blocks_entry_but_not_quote_management(monkeypatch):
+    from backend.app import runner
+    calls = []
+    broker = Broker()
+    broker.stop_capable = True
+    entry = target(mode="live", broker=broker)
+    entry.venue, entry.account, entry.symbol = "exness", "live-id", "XAUUSD"
+    entry.entry_check = lambda now: False
+    monkeypatch.setattr(runner, "recover", lambda *args, **kwargs: calls.append("recover"))
+    monkeypatch.setattr(runner, "on_quote", lambda **kwargs: calls.append("manage") or [])
+    monkeypatch.setattr(runner, "_daily_loss_blocker", lambda *args, **kwargs: None)
+    result = w.tick([entry], now=CLOSE + 10, c6_passed=lambda: True)
+    assert calls == ["recover", "manage"]
+    assert result[0]["status"] == "blocked"
+    assert "instrument_spec_unavailable" in result[0]["reason"]
+    assert broker.submits == 0
+
+def test_legacy_exness_target_rejects_wrong_broker_environment():
+    from types import SimpleNamespace
+
+    api = SimpleNamespace(_mode="real", account_id="live-id",
+                          account=lambda: {"account_id": "live-id", "is_demo": True})
+    with pytest.raises(ValueError, match="account and connection mode mismatch"):
+        w.exness_targets(api, ["XAUUSD"], 1)
+
+@pytest.mark.parametrize("live_candle", ["missing", "stale"])
+def test_live_missing_or_stale_candles_never_use_fresh_demo(monkeypatch, live_candle):
+    from types import SimpleNamespace
+
+    from backend.app import exness_execution, runner
+    from backend.app.exness_feed import LIVE_WORKSPACE, WORKSPACE
+    from backend.app.forex_costs import account_tag
+
+    now = int(datetime(2026, 10, 14, 12, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(exness_execution, "execution_client", lambda api: SimpleNamespace(is_live=True))
+    monkeypatch.setattr(runner, "recover", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "on_quote", lambda **kwargs: [])
+    monkeypatch.setattr(w, "_advance_shadows", lambda *args: None)
+    with db.Session.begin() as session:
+        sources = [(WORKSPACE, now - H4, 100)]
+        if live_candle == "stale":
+            sources.append((LIVE_WORKSPACE, now - 2 * H4, 200))
+        for workspace, stamp, price in sources:
+            session.add(db.WorkspaceCandle(workspace_id=workspace, symbol="XAUUSD", timeframe="4h", price_type="bid",
+                time=stamp, open=price, high=price, low=price, close=price))
+        session.add(db.ForexInstrumentState(workspace_id=LIVE_WORKSPACE, symbol="XAUUSD", checked_at=now,
+            retry_at=now + 100, snapshot={"instrument": "XAUUSD", "observed_at": now,
+            "account_tag": account_tag("live-id")}))
+    entry = w.fwd_exness_targets(SimpleNamespace(_mode="real", account_id="live-id"), ["XAUUSD"], mode="live")[0]
+    entry.timeframes, entry.min_bars = (H4,), 0
+    entry.waits[H4] = (now, w.NO_DATA_RETRIES, 0)
+    entry.quote = lambda: {"bid": 200, "ask": 201, "time": now}
+    entry.equity = lambda: (10000, now, "test")
+    entry.features_fn = entry.d1_candles = entry.execution_policy = None
+    result = w.tick([entry], now=now, c6_passed=lambda: True)
+    assert result[0]["status"] == "unavailable"
+    assert result[0]["reason"].startswith("missing_candle")
+    with db.Session() as session:
+        assert not session.scalars(select(RunnerPosition)).all()
+
 def test_snapshot_exactly_midnight_utc_with_provenance():
     t = target(equity=lambda: (12345, DAY + 3, "exness_demo_snapshot"))
     assert not w.snapshot_tick([t], DAY - 1) and not w.snapshot_tick([t], DAY + 3600)

@@ -314,7 +314,8 @@ def test_exness_pending_broker_order_id_merges_without_duplicate_manual_row(monk
 @pytest.mark.parametrize("side,stop,mark", [("long", 90, 110), ("long", 100, 110), ("short", 110, 90), ("short", 100, 90)])
 def test_unified_orders_initial_risk_after_stop_move(monkeypatch, side, stop, mark):
     from backend.app import unified_orders
-    from backend.app.db import ExnessExecutionState, RunnerPosition
+    from backend.app.db import ExnessExecutionState, ForexInstrumentState, RunnerPosition
+    from backend.app.forex_costs import account_tag
 
     monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
     monkeypatch.setattr(unified_orders, "_latest_open_marks", lambda *args: {("forex", "EURUSD"): (mark, mark, 100)})
@@ -322,6 +323,8 @@ def test_unified_orders_initial_risk_after_stop_move(monkeypatch, side, stop, ma
                 "volume": 0.001, "status": "open", "open_time": 100}
     monkeypatch.setattr(unified_orders, "execution_account_rows", lambda *args: (None, None, None, [position]))
     with Session.begin() as session:
+        session.add(ForexInstrumentState(workspace_id="exness_forex", symbol="EURUSD", checked_at=1,
+                                         retry_at=1, snapshot={"contract_size": 100000, "account_tag": account_tag("demo")}))
         session.add(ExnessExecutionState(account="demo", enabled=True, started_at=1, snapshot={"broker": {"positions": [{"instrument": "EURUSD", "position_id": "123", "commission": 0, "swap": 0}]}}))
         session.add(RunnerPosition(id="runner", venue="exness", account="demo", symbol="EURUSD", strategy="test",
                                    side=side, status="open", size=100, entry=100, stop=stop, risk=1000,
@@ -373,6 +376,7 @@ def test_unified_orders_initial_risk_fallback_and_closed(monkeypatch, status, co
 def test_runner_fallback_open_keeps_floating_values(monkeypatch):
     from backend.app import unified_orders
     from backend.app.db import RunnerPosition
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
     monkeypatch.setattr(unified_orders, "_latest_open_marks", lambda *args: {("forex", "EURUSD"): (110, 110, 100)})
     with Session.begin() as session:
         session.add(RunnerPosition(id="fallback", venue="exness", account="demo", symbol="EURUSD", strategy="test",
@@ -383,6 +387,81 @@ def test_runner_fallback_open_keeps_floating_values(monkeypatch):
     assert row["commission"] is None and row["swap"] is None
     assert row["mark_updated_at"] == 100
 
+
+@pytest.mark.parametrize("selected", ["demo", "real"])
+def test_account_marks_contracts_conversion_and_order_candles(monkeypatch, selected):
+    from backend.app import unified_orders
+    from backend.app.db import ExnessExecutionState, ForexInstrumentState, RunnerPosition
+    from backend.app.exness_quotes import quotes
+    from backend.app.forex_costs import account_tag
+
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "real")
+    monkeypatch.setattr(unified_orders, "active_mode", lambda: selected)
+    monkeypatch.setattr(unified_orders, "active_account_id", lambda mode=None: selected)
+    monkeypatch.setattr(quotes, "active_account", selected)
+    monkeypatch.setattr(quotes, "_active_mode", selected)
+    tick_price = 110 if selected == "demo" else 210
+    monkeypatch.setattr(quotes, "snapshot", lambda sym: {"quote": {"bid": tick_price, "ask": tick_price + 1, "time": 90123}} if sym == "XAUUSD" else {})
+
+    def broker(account, symbol):
+        return None, None, None, [{"position_id": account, "side": "long", "open_price": 100,
+                                  "volume": 1, "status": "open", "open_time": 90000}]
+
+    monkeypatch.setattr(unified_orders, "execution_account_rows", broker)
+    with Session.begin() as session:
+        for account, workspace, price, contract, conversion in (("demo", "exness_forex", 120, 10, 100),
+                                                                 ("real", "exness_forex_live", 220, 20, 200)):
+            session.add(ExnessExecutionState(account=account, enabled=True, started_at=1, snapshot={"broker": {"positions": [
+                {"instrument": "XAUUSD", "position_id": account, "commission": 0, "swap": 0}]}}))
+            session.add(ForexInstrumentState(workspace_id=workspace, symbol="XAUUSD", checked_at=1, retry_at=1,
+                                            snapshot={"contract_size": contract, "account_tag": account_tag(account)}))
+            session.add(RunnerPosition(id=f"runner-{account}", venue="exness", account=account, symbol="EURJPY",
+                                       strategy="test", side="long", status="open", size=100, entry=100,
+                                       stop=90, risk=1000, notional=10000, order_id=f"order-{account}", opened_at=90000))
+            for symbol, value in (("XAUUSD", price), ("EURJPY", price), ("USDJPY", conversion)):
+                for side, offset in (("bid", 0), ("ask", 1)):
+                    val = value + offset
+                    session.add(WorkspaceCandle(workspace_id=workspace, symbol=symbol, timeframe="15m", price_type=side,
+                                                time=90000, open=val, high=val, low=val, close=val))
+    rows = unified_orders.orders()
+    broker_rows = {row["environment"]: row for row in rows if row["source"] == "forex_broker"}
+    for environment, tick_mode, candle_price, contract in (("demo", "demo", 120, 10), ("live", "real", 220, 20)):
+        row = broker_rows[environment]
+        price = tick_price if selected == tick_mode else candle_price
+        assert row["current_price"] == price
+        assert row["mark_source"] == ("tick" if selected == tick_mode else "candle_15m")
+        assert row["mark_updated_at"] == (90123 if selected == tick_mode else 90000)
+        assert row["floating_pnl"] == (price - 100) * contract
+    runners = {row["environment"]: row for row in rows if row["source"] == "forex_demo_runner"}
+    assert runners["demo"]["current_price"] == 120 and runners["live"]["current_price"] == 220
+    assert all(row["mark_source"] == "candle_15m" and row["mark_updated_at"] == 90000 for row in runners.values())
+    assert runners["demo"]["usd_per_price_unit"] != runners["live"]["usd_per_price_unit"]
+    for environment, expected in (("demo", 120), ("live", 220)):
+        candles = client.get("/api/orders/unified/" + broker_rows[environment]["id"] + "/candles").json()
+        assert candles["candles"][0]["close"] == expected
+    quotes.active_account = "demo"
+
+    def changing_snapshot(symbol):
+        quotes.active_account = "real"
+        quotes._active_mode = "real"
+        return {"quote": {"bid": 210, "ask": 211, "time": 90123}} if symbol == "XAUUSD" else {}
+
+    monkeypatch.setattr(quotes, "snapshot", changing_snapshot)
+    changed = {row["environment"]: row for row in unified_orders.orders() if row["source"] == "forex_broker"}
+    assert changed["demo"]["current_price"] == 120 and changed["demo"]["mark_source"] == "candle_15m"
+    with Session.begin() as session:
+        session.get(ForexInstrumentState, ("exness_forex_live", "XAUUSD")).snapshot = {"contract_size": 20, "account_tag": account_tag("demo")}
+    changed = {row["environment"]: row for row in unified_orders.orders() if row["source"] == "forex_broker"}
+    assert changed["live"]["floating_pnl"] is None
+    with Session.begin() as session:
+        session.query(WorkspaceCandle).filter_by(workspace_id="exness_forex_live").delete()
+    quotes.active_account = "demo"
+    quotes._active_mode = "demo"
+    monkeypatch.setattr(quotes, "snapshot", lambda sym: {})
+    live_rows = [row for row in unified_orders.orders() if row["environment"] == "live"]
+    assert all(row["current_price"] is None and row["floating_pnl"] is None for row in live_rows)
+
 def test_latest_marks_use_unix_seconds(monkeypatch):
     import time
     from backend.app import unified_orders
@@ -390,14 +469,33 @@ def test_latest_marks_use_unix_seconds(monkeypatch):
     from backend.app.exness_quotes import quotes
     from backend.app.futures_symbols import SYMBOLS
     now = int(time.time())
+    monkeypatch.setattr(quotes, "active_account", "demo")
+    monkeypatch.setattr(quotes, "_active_mode", "demo")
     monkeypatch.setattr(quotes, "snapshot", lambda symbol: {"quote": {"bid": 100, "ask": 101, "time": now}})
     with Session.begin() as session:
         wallet = session.get(PaperWallet, SYMBOLS.index("BTC_USDT") + 1)
         wallet.quote = {"bid1": 100, "ask1": 101, "time": now}
     with Session() as session:
-        marks = unified_orders._latest_open_marks(session, {"BTC_USDT"}, {"EURUSD"})
+        marks = unified_orders._latest_open_marks(session, {"BTC_USDT"}, {"EURUSD"}, "exness_forex", "demo")
     assert marks[("futures", "BTC_USDT")][2] == now
     assert marks[("forex", "EURUSD")][2] == now
+
+
+def test_mark_discards_tick_if_connection_changes_during_snapshot(monkeypatch):
+    from backend.app import unified_orders
+    from backend.app.exness_quotes import quotes
+
+    monkeypatch.setattr(quotes, "active_account", "demo")
+    monkeypatch.setattr(quotes, "_active_mode", "demo")
+
+    def snapshot(symbol):
+        quotes.active_account = "real"
+        return {"quote": {"bid": 100, "ask": 101, "time": 123}}
+
+    monkeypatch.setattr(quotes, "snapshot", snapshot)
+    with Session() as session:
+        marks = unified_orders._latest_open_marks(session, set(), {"EURUSD"}, "exness_forex", "demo")
+    assert ("forex", "EURUSD") not in marks
 
 
 def test_runner_close_data_for_split_and_missing_costs(monkeypatch):
@@ -440,3 +538,22 @@ def test_recheck_split_parts_preserves_unresolved(state, open_ids, expected):
     assert [part["status"] for part in _runner_close_fields(position, {})["split_parts"]] == expected
     position.execution_plan["exness_legs"]["main"]["pid"] = "3"
     assert _runner_close_fields(position, {})["split_parts"][-1]["status"] == "unknown"
+
+@pytest.mark.parametrize("environment,expected", [("live", "closed"), ("demo", "history_incomplete")])
+def test_closed_runner_wins_over_live_open_only_deal(monkeypatch, environment, expected):
+    from backend.app import unified_orders
+    from backend.app.db import RunnerPosition
+    account = "acct"
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID" if environment == "live" else "EXNESS_DEMO_ACCOUNT_ID", account)
+    with Session.begin() as session:
+        session.add(ExnessDeal(account=account, deal_id="1", position_id="123", event_time=100,
+            snapshot={"instrument": "EURUSD", "type": "open", "event_time": 100,
+                      "direction": "buy", "volume": "1", "price": "100"}))
+        session.add(RunnerPosition(id="closed-runner", venue="exness", account=account, symbol="EURUSD",
+            strategy="test", side="long", status="closed", size=100, entry=100, stop=90, risk=1000,
+            notional=10000, order_id="order", broker_order_id="123", opened_at=100, net_pnl=25))
+    rows = [row for row in unified_orders.orders() if row["ticket"] == "123"]
+    assert len(rows) == 1
+    assert rows[0]["status"] == expected
+    if environment == "live":
+        assert rows[0]["net_pnl"] == 25

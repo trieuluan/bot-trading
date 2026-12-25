@@ -7,7 +7,7 @@ from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 
 from .db import ForexInstrumentState, Session
 from .exness import ExnessError
-from .exness_feed import WORKSPACE
+from .exness_feed import WORKSPACE, workspace_for_mode
 from .exness_mode import active_account_id, live_mode, verify_live_account
 from .forex_symbols import checked_symbol
 
@@ -104,9 +104,11 @@ def normalize_specs(account, condition, now, account_id=None, symbol="XAUUSD", *
 
 def sync_specs(api, now=None, symbol="XAUUSD"):
     now = int(time.time()) if now is None else now
+    mode = getattr(api, "_mode", None)
+    workspace_id = workspace_for_mode(mode)
     try:
         with Session.begin() as session:
-            state = session.get(ForexInstrumentState, (WORKSPACE, symbol))
+            state = session.get(ForexInstrumentState, (workspace_id, symbol))
             aid = getattr(api, "account_id", None)
             profile = state.snapshot if state else None
             changed_standard = bool(profile and (
@@ -117,7 +119,7 @@ def sync_specs(api, now=None, symbol="XAUUSD"):
             if state and state.retry_at > now and not stale:
                 return
             if state is None:
-                state = ForexInstrumentState(workspace_id=WORKSPACE, symbol=symbol, checked_at=now, retry_at=now + SPEC_TTL)
+                state = ForexInstrumentState(workspace_id=workspace_id, symbol=symbol, checked_at=now, retry_at=now + SPEC_TTL)
                 session.add(state)
             else:
                 state.retry_at = now + SPEC_TTL
@@ -125,9 +127,11 @@ def sync_specs(api, now=None, symbol="XAUUSD"):
         return
     blocked = None
     try:
-        is_demo = not live_mode()
-        acc = api.account() if is_demo else verify_live_account(api)
+        is_demo = mode == "demo"
+        acc = api.account() if is_demo else verify_live_account(api, manage_only=True)
         aid = getattr(api, "account_id", acc.get("account_id"))
+        if not aid or str(acc.get("account_id")) != str(aid):
+            raise ValueError("Instrument account identity mismatch")
         snapshot = normalize_specs(acc, api.condition(symbol), now, account_id=aid, symbol=symbol, is_demo=is_demo)
         error = None
         retry = now + SPEC_TTL - 600  # ponytail: refresh before TTL so the worker's 60-90s loop never leaves a stale gap
@@ -136,10 +140,15 @@ def sync_specs(api, now=None, symbol="XAUUSD"):
             blocked = exc
         snapshot = None
         error = "Instrument specification unavailable; costs remain unverified"
-        retry = now + max(SPEC_TTL, int(getattr(exc, "retry_after", SPEC_TTL)))
+        invalid = isinstance(exc.__cause__, ValueError) or str(exc) in (
+            "Live Exness account not configured",
+            "Execution requires a broker-verified matching real USD account",
+        )
+        minimum = 300 if isinstance(exc, ExnessError) and not blocked and not invalid else SPEC_TTL
+        retry = now + max(minimum, int(getattr(exc, "retry_after", minimum)))
     try:
         with Session.begin() as session:
-            state = session.get(ForexInstrumentState, (WORKSPACE, symbol))
+            state = session.get(ForexInstrumentState, (workspace_id, symbol))
             if state is not None:
                 state.checked_at, state.error, state.retry_at = now, error, retry
                 if snapshot is not None:
@@ -149,10 +158,10 @@ def sync_specs(api, now=None, symbol="XAUUSD"):
     if blocked:
         raise blocked
 
-def spec_summary(session, now=None, symbol="XAUUSD"):
+def spec_summary(session, now=None, symbol="XAUUSD", *, workspace_id=WORKSPACE):
     now = int(time.time()) if now is None else now
     try:
-        state = session.get(ForexInstrumentState, (WORKSPACE, symbol))
+        state = session.get(ForexInstrumentState, (workspace_id, symbol))
     except Exception:
         return {
             "status": "unavailable",

@@ -13,7 +13,7 @@ from .forex_symbols import CONVERSION_SYMBOLS
 MAX_CONVERSION_AGE = 3600
 
 
-def conversion_to_usd(quote_currency, session=None, now=None):
+def conversion_to_usd(quote_currency, session=None, now=None, *, workspace_id=WORKSPACE):
     quote_currency = (quote_currency or "").upper()
     now = int(time.time()) if now is None else now
     if quote_currency == "USD":
@@ -44,7 +44,7 @@ def conversion_to_usd(quote_currency, session=None, now=None):
         candle = s.scalar(
             select(WorkspaceCandle)
             .where(
-                WorkspaceCandle.workspace_id == WORKSPACE,
+                WorkspaceCandle.workspace_id == workspace_id,
                 WorkspaceCandle.symbol == pair,
                 WorkspaceCandle.timeframe == "15m",
                 WorkspaceCandle.price_type == "bid",
@@ -63,7 +63,7 @@ def conversion_to_usd(quote_currency, session=None, now=None):
                 "verified": False,
             }
         ask = s.scalar(select(WorkspaceCandle).where(
-            WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == pair,
+            WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == pair,
             WorkspaceCandle.timeframe == "15m", WorkspaceCandle.price_type == "ask",
             WorkspaceCandle.time == candle.time,
         ))
@@ -103,7 +103,7 @@ def conversion_to_usd(quote_currency, session=None, now=None):
             s.close()
 
 
-def cost_context(profile, now, session=None, *, account=None, symbol=None):
+def cost_context(profile, now, session=None, *, account=None, symbol=None, workspace_id=WORKSPACE):
     if not profile or profile.get("account_currency") != "USD":
         raise ValueError("Only verified USD demo account costs supported")
     if account is not None or symbol is not None:
@@ -113,7 +113,7 @@ def cost_context(profile, now, session=None, *, account=None, symbol=None):
             raise ValueError("Instrument specification identity mismatch or stale")
         if profile.get("commission_source") == "configured_standard_account" and not standard_zero_commission(account):
             raise ValueError("Standard commission configuration no longer matches the account")
-    conversion = conversion_to_usd(profile.get("quote_currency"), session, now)
+    conversion = conversion_to_usd(profile.get("quote_currency"), session, now, workspace_id=workspace_id)
     if not conversion["verified"]:
         raise ValueError("Currency conversion unavailable or stale")
     commission = profile.get("commission_account_per_unit", profile.get("commission_per_unit"))

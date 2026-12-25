@@ -14,17 +14,21 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from .exness import ExnessError, ExnessReadOnly, signed_headers
-from .exness_mode import active_account_id, data_enabled, live_mode, verify_live_account
+from .exness_mode import active_account_id, active_mode, data_enabled, verify_live_account
 from .forex_symbols import SYMBOLS, configured_symbols, request_symbol
 
 TICKS_PATH = "/v1/server-events/accounts/{account_id}/ws/ticks"
 CHART_FRAMES = {"15m": 900, "1h": 3600, "4h": 14400}
 router = APIRouter()
 
+def selected_account():
+    mode = active_mode()
+    return active_account_id(mode), mode
+
 
 def stream_config(api):
     api.use_access_point()
-    if live_mode():
+    if getattr(api, "_mode", None) == "real":
         verify_live_account(api)
     limits = api.limits()["limits"]["websocket"]
     global_limits = limits["global_account_limits"]
@@ -85,15 +89,30 @@ class QuoteStream:
         self.recovery_after = 0
         self.recovery_attempts = {}
         self.active_account = None
+        self._active_mode = None
         self._ws = None
         self._loop = None
         self._wakeup = None
         self._mode_switch_requested = False
+        self._account_generation = 0
+        self._monitor_task = None
+        self._selected_account = None
+        self._selected_mode = None
+        self._selection_task = None
+        self._selection_at = 0.0
 
     def notify_mode_changed(self):
         """Interrupt active WebSocket stream so quotes reconnect to the newly selected Demo/Live account."""
-        target_acc = active_account_id()
-        if not data_enabled() or (self.active_account and self.active_account == target_acc):
+        self.apply_selection(*selected_account())
+
+    def apply_selection(self, target_acc, mode):
+        self._selected_account, self._selected_mode = target_acc, mode
+        if self.active_account and self.active_account == target_acc and self._active_mode == mode:
+            return
+        self._account_generation += 1
+        self.active_account = None
+        self._active_mode = None
+        if not data_enabled():
             return
         self._mode_switch_requested = True
         loop, ws, wakeup = self._loop, self._ws, self._wakeup
@@ -102,6 +121,34 @@ class QuoteStream:
                 loop.call_soon_threadsafe(lambda s=ws: asyncio.create_task(s.close()))
             if wakeup is not None:
                 loop.call_soon_threadsafe(wakeup.set)
+
+    async def monitor_selection(self):
+        while True:
+            try:
+                await self.refresh_selection()
+            except Exception:
+                logging.warning("Exness quote account selection unavailable")
+            await asyncio.sleep(1)
+
+    async def refresh_selection(self):
+        if self._selected_mode is not None and time.monotonic() - self._selection_at < 1:
+            return self._selected_account, self._selected_mode
+        if self._selection_task is None:
+            generation = self._account_generation
+            async def refresh():
+                try:
+                    account, mode = await asyncio.to_thread(selected_account)
+                    if generation == self._account_generation:
+                        if self.active_account:
+                            self.apply_selection(account, mode)
+                        else:
+                            self._selected_account, self._selected_mode = account, mode
+                        self._selection_at = time.monotonic()
+                finally:
+                    self._selection_task = None
+            self._selection_task = asyncio.create_task(refresh())
+        await asyncio.shield(self._selection_task)
+        return self._selected_account, self._selected_mode
 
     def accept_quote(self, quote, symbol="XAUUSD"):
         if symbol != "XAUUSD":
@@ -162,18 +209,26 @@ class QuoteStream:
 
         if self.recovery_api is None:
             self.recovery_api = connect_exness()
+        account = self.active_account
+        mode = self._active_mode
+        generation = self._account_generation
+        if not account or mode not in ("demo", "real") or getattr(self.recovery_api, "_mode", None) != mode or active_mode() != mode or self.recovery_api.account_id != account or active_account_id() != account:
+            raise ExnessError("Chart recovery account mismatch")
         code, seconds = FRAMES[frame]
         raw = self.recovery_api.candles(symbol, code, stamp, stamp + seconds, include_open=True)
+        if self._account_generation != generation or self._active_mode != mode or active_mode() != mode or self.active_account != account or active_account_id() != account:
+            raise ExnessError("Chart recovery account changed")
         if not raw or len(raw) > 1:
             raise ExnessError("Chart recovery expected one candle")
         return normalize_rows(raw, frame, stamp, stamp + seconds, symbol)
 
     async def recover_candle(self, symbol, frame, market, bar, gap_sequence):
         requested_at = time.time()
+        generation = self._account_generation
         try:
             recovered = await asyncio.to_thread(self.fetch_recovery, symbol, frame, bar["time"])
             current = self if symbol == "XAUUSD" else self.markets.get(symbol)
-            if (self.status != "connected" or current is not market or market.gap_sequence != gap_sequence
+            if (self._account_generation != generation or self.status != "connected" or current is not market or market.gap_sequence != gap_sequence
                     or not any(row is bar for row in market.candles[frame])):
                 return
             closed = bar["time"] + CHART_FRAMES[frame] <= requested_at
@@ -215,6 +270,7 @@ class QuoteStream:
     def start(self):
         if data_enabled():
             self.status = "connecting"
+            self._monitor_task = asyncio.create_task(self.monitor_selection())
             self.task = asyncio.create_task(self.run())
 
     async def _sleep_or_wakeup(self, seconds):
@@ -241,6 +297,10 @@ class QuoteStream:
             raise
 
     async def stop(self):
+        if self._monitor_task:
+            self._monitor_task.cancel()
+            await asyncio.gather(self._monitor_task, return_exceptions=True)
+            self._monitor_task = None
         if self.task:
             self.task.cancel()
             try:
@@ -273,8 +333,21 @@ class QuoteStream:
     async def run_once(self):
         api = None
         try:
-            api = ExnessReadOnly.from_env()
+            api = await asyncio.to_thread(ExnessReadOnly.from_env)
+            if self._mode_switch_requested:
+                return
+            if self._selected_mode is not None and (
+                self._selected_mode != getattr(api, "_mode", None) or self._selected_account != api.account_id
+            ):
+                self._mode_switch_requested = True
+                return
+            if self.active_account != api.account_id or self._active_mode != getattr(api, "_mode", None):
+                self.active_account = None
+                self.quote = None
+                self.markets = {}
+                self.candles = {frame: deque(maxlen=32) for frame in CHART_FRAMES}
             self.active_account = api.account_id
+            self._active_mode = getattr(api, "_mode", None)
             setup_delay = 60
             while True:
                 if self._mode_switch_requested:
@@ -334,7 +407,7 @@ class QuoteStream:
                                 if previous and quote["time"] < previous["time"]:
                                     continue
                                 self.accept_quote(quote, symbol)
-                                publish_entry({"status": "live", "symbol": symbol, "quote": quote})
+                                publish_entry({"status": "live", "symbol": symbol, "quote": quote, "account": api.account_id})
                                 delay = minimum_delay
                 except InvalidStatus as exc:
                     cause = f"http_{exc.response.status_code}"
@@ -369,7 +442,7 @@ class QuoteStream:
                     logging.warning("Exness quote websocket ended: cause=%s uptime=%.1fs retry_in=%ss",
                                     cause, time.time() - opened, delay)
                     for symbol in tuple(entry_subscribers):
-                        publish_entry({"status": "disconnected", "symbol": symbol})
+                        publish_entry({"status": "disconnected", "symbol": symbol, "account": api.account_id})
                         for symbol in tuple(chart_subscribers):
                             publish_chart(symbol)
                 if self._mode_switch_requested:
@@ -415,7 +488,8 @@ async def quote_events(symbol: str = "XAUUSD", purpose: str = "chart", frame: st
     request_symbol(symbol)
     if frame not in CHART_FRAMES:
         raise HTTPException(422, "Unsupported chart timeframe")
-    account = quotes.active_account or active_account_id()
+    account, mode = await quotes.refresh_selection()
+    generation = quotes._account_generation
     async def events():
         if purpose == "entry":
             queue = asyncio.Queue(maxsize=256)
@@ -424,14 +498,21 @@ async def quote_events(symbol: str = "XAUUSD", purpose: str = "chart", frame: st
                 # Entry stream chỉ nhận tick live hoặc heartbeat; không gửi snapshot cũ tránh quote_stale.
                 yield "data: " + json.dumps({"status": "waiting", "symbol": symbol, "kind": "ready"}) + "\n\n"
                 while True:
+                    if not account or quotes._account_generation != generation or quotes._active_mode != mode or quotes.active_account != account:
+                        yield "data: " + json.dumps({"status": "disconnected", "symbol": symbol, "account": account}) + "\n\n"
+                        return
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=1)
                     except asyncio.TimeoutError:
-                        if quotes.status != "connected":
+                        if quotes.status != "connected" or quotes._account_generation != generation or quotes._active_mode != mode or quotes.active_account != account:
                             event = {"status": "disconnected", "symbol": symbol}
                         else:
                             yield ": heartbeat\n\n"
                             continue
+                    if quotes._account_generation != generation or quotes._active_mode != mode or quotes.active_account != account:
+                        event = {"status": "disconnected", "symbol": symbol}
+                    elif event.get("account", account) != account:
+                        continue
                     yield "data: " + json.dumps({**event, "account": account}) + "\n\n"
                     if event["status"] != "live":
                         return
@@ -443,8 +524,17 @@ async def quote_events(symbol: str = "XAUUSD", purpose: str = "chart", frame: st
         try:
             while True:
                 signal.clear()
-                quotes.schedule_recovery(symbol, frame)
-                yield "data: " + json.dumps(quotes.snapshot(symbol)) + "\n\n"
+                selected_account = quotes._selected_account if quotes._selected_mode is not None else account
+                selected_mode = quotes._selected_mode if quotes._selected_mode is not None else mode
+                selected_generation = quotes._account_generation
+                if selected_account and quotes.active_account == selected_account and quotes._active_mode == selected_mode:
+                    quotes.schedule_recovery(symbol, frame)
+                    snapshot = quotes.snapshot(symbol)
+                    if quotes._account_generation != selected_generation or quotes._active_mode != selected_mode or quotes.active_account != selected_account:
+                        snapshot = {"symbol": symbol, "status": "waiting", "quote": None, "candles": {}}
+                else:
+                    snapshot = {"symbol": symbol, "status": "disabled" if quotes.status == "disabled" else "waiting", "quote": None, "candles": {}}
+                yield "data: " + json.dumps({**snapshot, "account_mode": selected_mode}) + "\n\n"
                 try:
                     await asyncio.wait_for(signal.wait(), timeout=1)
                 except asyncio.TimeoutError:

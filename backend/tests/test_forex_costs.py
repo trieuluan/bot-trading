@@ -4,7 +4,7 @@ import pytest
 
 from backend.app.db import ForexInstrumentState, Session
 from backend.app.exness import ExnessError
-from backend.app.exness_feed import WORKSPACE
+from backend.app.exness_feed import LIVE_WORKSPACE, WORKSPACE
 from backend.app.forex_costs import lot_size, normalize_specs, spec_summary, sync_specs
 from backend.app.forex_market_sessions import market_session
 
@@ -113,6 +113,7 @@ def test_live_standard_assumes_zero_only_for_pinned_broker_account(monkeypatch):
 def test_revoking_standard_pin_invalidates_cached_zero(monkeypatch):
     class API:
         account_id = "123"
+        _mode = "real"
 
         def account(self):
             return {**account(), "account_id": self.account_id, "is_demo": False}
@@ -125,11 +126,11 @@ def test_revoking_standard_pin_invalidates_cached_zero(monkeypatch):
     monkeypatch.setenv("EXNESS_LIVE_ZERO_COMMISSION_ACCOUNT_ID", "123")
     sync_specs(API(), 1000)
     with Session() as session:
-        assert spec_summary(session, 1001)["profile"]["commission_per_unit"] == 0
+        assert spec_summary(session, 1001, workspace_id=LIVE_WORKSPACE)["profile"]["commission_per_unit"] == 0
     monkeypatch.delenv("EXNESS_LIVE_ZERO_COMMISSION_ACCOUNT_ID")
     sync_specs(API(), 1001)
     with Session() as session:
-        assert spec_summary(session, 1002)["profile"]["commission_per_unit"] is None
+        assert spec_summary(session, 1002, workspace_id=LIVE_WORKSPACE)["profile"]["commission_per_unit"] is None
 
 @pytest.mark.parametrize("units,result", [(2.49, (2.0, 0.02)), (0.99, None), (1.0, (1.0, 0.01)), (30000, (20000.0, 200.0))])
 def test_decimal_lot_floor_min_max_preserves_risk_cap(units, result):
@@ -139,6 +140,8 @@ def test_refresh_persists_sanitized_profile_and_throttles_across_restart():
     calls = []
 
     class API:
+        _mode = "demo"
+        account_id = "not-to-store"
         def account(self):
             calls.append("account")
             return account()
@@ -157,6 +160,8 @@ def test_refresh_persists_sanitized_profile_and_throttles_across_restart():
 
 def test_success_refreshes_before_spec_ttl_gap():
     class API:
+        _mode = "demo"
+        account_id = "not-to-store"
         def account(self):
             return account()
 
@@ -167,6 +172,51 @@ def test_success_refreshes_before_spec_ttl_gap():
     with Session() as session:
         assert session.get(ForexInstrumentState, (WORKSPACE, "XAUUSD")).retry_at == 4000
 
+def test_specs_are_scoped_to_connection_even_when_selected_mode_changes(monkeypatch):
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "22")
+    selected = {"mode": "demo"}
+    monkeypatch.setattr("backend.app.forex_costs.live_mode", lambda: selected["mode"] == "real")
+
+    class API:
+        def __init__(self, mode, account_id, size):
+            self._mode, self.account_id, self.size = mode, account_id, size
+
+        def account(self):
+            return {**account(), "account_id": self.account_id, "is_demo": self._mode == "demo"}
+
+        def condition(self, _symbol):
+            selected["mode"] = "real" if self._mode == "demo" else "demo"
+            return {**specification(), "contract_size": self.size}
+
+    sync_specs(API("demo", "11", "100"), 1000)
+    sync_specs(API("real", "22", "200"), 1000)
+    with Session() as session:
+        assert spec_summary(session, 1001, workspace_id=WORKSPACE)["profile"]["contract_size"] == "100"
+        live = spec_summary(session, 1001, workspace_id=LIVE_WORKSPACE)
+        assert live["profile"]["contract_size"] == "200"
+        assert live["profile"]["costs_calibrated"] is False
+        assert spec_summary(session, 5000, workspace_id=LIVE_WORKSPACE)["status"] == "stale"
+
+def test_specs_reject_mismatched_broker_identity():
+    class API:
+        _mode = "demo"
+        account_id = "11"
+
+        def account(self):
+            return {**account(), "account_id": "22"}
+
+    sync_specs(API(), 1000)
+    with Session() as session:
+        assert spec_summary(session, 1001)["profile"] is None
+        assert spec_summary(session, 1001, workspace_id=LIVE_WORKSPACE)["profile"] is None
+
+def test_specs_require_known_connection_mode():
+    with pytest.raises(ValueError, match="Unsupported Exness environment"):
+        sync_specs(object(), 1000)
+    with Session() as session:
+        assert spec_summary(session, 1001)["profile"] is None
+        assert spec_summary(session, 1001, workspace_id=LIVE_WORKSPACE)["profile"] is None
+
 def test_failed_refresh_preserves_profile_but_marks_it_unusable():
     with Session.begin() as session:
         session.add(ForexInstrumentState(
@@ -175,6 +225,8 @@ def test_failed_refresh_preserves_profile_but_marks_it_unusable():
         ))
 
     class API:
+        _mode = "demo"
+        account_id = "not-to-store"
         def account(self):
             raise ExnessError("credential-not-to-leak", retry_after=7200)
 
@@ -185,6 +237,19 @@ def test_failed_refresh_preserves_profile_but_marks_it_unusable():
         assert result["profile"]["observed_at"] == 1000
         assert "credential-not-to-leak" not in str(result)
         assert session.get(ForexInstrumentState, (WORKSPACE, "XAUUSD")).retry_at == 9200
+
+@pytest.mark.parametrize("delay,expected", [(60, 2300), (600, 2600)])
+def test_transient_spec_error_retries_without_an_hour_delay(delay, expected):
+    class API:
+        _mode = "demo"
+        account_id = "test"
+        def account(self):
+            raise ExnessError("timeout", retry_after=delay)
+
+    sync_specs(API(), 2000)
+    with Session() as session:
+        assert session.get(ForexInstrumentState, (WORKSPACE, "XAUUSD")).retry_at == expected
+        assert spec_summary(session, 2001)["status"] != "ready"
 
 def test_operator_override_only_when_api_omits_commission(monkeypatch):
     monkeypatch.setenv("EXNESS_COMMISSION_PER_LOT_USD", "0")
@@ -214,11 +279,12 @@ def test_nonzero_override_is_round_turn_and_preserves_currency_guard(monkeypatch
 
 def test_cache_invalidated_when_account_changes():
     class API:
+        _mode = "demo"
         account_id = "new-account"
         calls = 0
         def account(self):
             API.calls += 1
-            return account()
+            return {**account(), "account_id": self.account_id}
         def condition(self, _):
             return specification()
     with Session.begin() as session:
@@ -314,3 +380,30 @@ def test_dashboard_and_markets_preserve_schedule_when_fx_conversion_or_commissio
         assert rows["XAUUSD"]["market_session"]["reason"] == "session_break"
         assert rows["USDJPY"]["market_session"]["status"] == "open"
         assert rows["USDJPY"]["blocked_reason"] is not None
+
+@pytest.mark.parametrize("failure", ["identity", "invalid_json"])
+def test_bad_spec_identity_or_format_keeps_long_retry(monkeypatch, failure):
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "123")
+    class API:
+        _mode = "real"
+        account_id = "123"
+        def account(self):
+            if failure == "invalid_json":
+                raise ExnessError("Invalid Exness JSON response") from ValueError()
+            return {"account_id": "wrong", "is_demo": False, "settings": {"currency": "USD"}}
+    sync_specs(API(), 2000)
+    with Session() as session:
+        assert session.get(ForexInstrumentState, (LIVE_WORKSPACE, "XAUUSD")).retry_at == 5600
+        assert spec_summary(session, 2001, workspace_id=LIVE_WORKSPACE)["status"] != "ready"
+
+@pytest.mark.parametrize("code", [401, 403, 429])
+def test_blocking_spec_errors_keep_long_retry_and_propagate(code):
+    class API:
+        _mode = "demo"
+        account_id = "123"
+        def account(self):
+            raise ExnessError("blocked", retry_after=60, account_blocked=code in (401, 403), rate_limited=code == 429)
+    with pytest.raises(ExnessError):
+        sync_specs(API(), 2000)
+    with Session() as session:
+        assert session.get(ForexInstrumentState, (WORKSPACE, "XAUUSD")).retry_at == 5600

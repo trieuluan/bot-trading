@@ -1314,11 +1314,16 @@ def _partial(pos, broker, now, *, recover_only=False, part=None, apply_stop=True
 
 
 def _observe_stop_alerts(pos, now):
-    from .runner_stop import StopChanges, STOP_INTENT_NO_OPID_ALERT_S, TRAIL_STALL_H4_BARS, age_ref
+    from .exness_feed import workspace_for_mode
+    from .exness_mode import demo_account_id, live_account_id
+    from .runner_stop import STOP_INTENT_NO_OPID_ALERT_S, TRAIL_STALL_H4_BARS, StopChanges, age_ref
 
     intents = (pos.get("execution_plan") or {}).get("exness_stop_intents") or {}
     if not intents:
         return
+    matching = [mode for mode, account in (("demo", demo_account_id()), ("real", live_account_id()))
+                if account and account == pos["account"]]
+    workspace_id = workspace_for_mode(matching[0]) if len(matching) == 1 else None
     changes = StopChanges(pos["id"], pos["account"], pos["order_id"], pos["symbol"], pos["side"])
     changes.observe(intents, now)
     with _locked(pos["account"]) as conn:
@@ -1348,7 +1353,7 @@ def _observe_stop_alerts(pos, now):
                     kinds.append("no_opid")
                 candle_start = (first // 14400 + 1) * 14400
                 closed_candles = session.execute(select(WorkspaceCandle.time).where(
-                    WorkspaceCandle.workspace_id == "exness_forex", WorkspaceCandle.symbol == pos["symbol"],
+                    WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == pos["symbol"],
                     WorkspaceCandle.timeframe == "4h", WorkspaceCandle.price_type == "bid",
                     WorkspaceCandle.time >= candle_start, WorkspaceCandle.time <= now - 14400,
                 ).limit(TRAIL_STALL_H4_BARS)).all()

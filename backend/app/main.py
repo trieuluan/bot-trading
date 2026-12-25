@@ -34,7 +34,7 @@ from .db import (
 from .exness_execution import enabled as demo_execution_enabled
 from .exness_execution import max_positions, max_positions_per_symbol
 from .exness_execution import router as execution_router
-from .exness_feed import feed_summary
+from .exness_feed import LIVE_WORKSPACE, feed_summary, workspace_for_mode
 from .exness_mode import active_account_id, active_mode, data_enabled
 from .exness_quotes import quotes
 from .exness_quotes import router as quotes_router
@@ -230,7 +230,7 @@ def workspace_values(workspace):
 @app.get("/api/workspaces")
 def workspaces():
     with Session() as session:
-        rows = session.scalars(select(Workspace).order_by(Workspace.id)).all()
+        rows = session.scalars(select(Workspace).where(Workspace.id != "exness_forex_live").order_by(Workspace.id)).all()
         return {"workspaces": [workspace_values(row) for row in rows]}
 
 
@@ -276,7 +276,7 @@ def backfill_older_candles(before, limit):
         _backfill_lock.release()
 
 
-def backfill_older_exness_candles(symbol: str, timeframe: str, before: int, limit: int):
+def backfill_older_exness_candles(symbol: str, timeframe: str, before: int, limit: int, *, mode=None):
     """Download one older closed bid/ask Exness page on scroll when stored history is exhausted."""
     if timeframe not in ("15m", "1h", "4h") or not data_enabled():
         return
@@ -287,10 +287,13 @@ def backfill_older_exness_candles(symbol: str, timeframe: str, before: int, limi
         from sqlalchemy.dialects.postgresql import insert as postgres_insert
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-        from .exness_feed import FRAMES, WORKSPACE, connect_exness, normalize_rows
+        from .exness_feed import FRAMES, connect_exness, normalize_rows, require_matching_workspace
+
+        mode = mode or active_mode()
+        workspace_id = workspace_for_mode(mode)
 
         where = (
-            WorkspaceCandle.workspace_id == WORKSPACE,
+            WorkspaceCandle.workspace_id == workspace_id,
             WorkspaceCandle.symbol == symbol,
             WorkspaceCandle.timeframe == timeframe,
             WorkspaceCandle.price_type == "bid",
@@ -306,14 +309,17 @@ def backfill_older_exness_candles(symbol: str, timeframe: str, before: int, limi
             return
 
         code, step = FRAMES[timeframe]
-        api = connect_exness()
+        api = connect_exness(mode)
+        require_matching_workspace(api, workspace_id)
         chunk = min(getattr(api, "candle_limit", 500), max(500, min(limit + 1, 1000)))
         end = min(((before + step - 1) // step) * step, oldest)
         start = max(0, end - chunk * step)
         if end <= start:
             return
         raw = api.candles(symbol, code, start, end)
-        entries = normalize_rows(raw, timeframe, start, end, symbol)
+        if active_mode() != mode:
+            return
+        entries = normalize_rows(raw, timeframe, start, end, symbol, workspace_id=workspace_id)
         if not entries:
             return
         with Session.begin() as session:
@@ -349,6 +355,10 @@ def workspace_candles(
     before: int | None = Query(None, ge=1),
     symbol: str | None = Query(None),
 ):
+    if workspace_id == LIVE_WORKSPACE:
+        raise HTTPException(404, "Unknown workspace")
+    mode = active_mode() if workspace_id == "exness_forex" else None
+    data_workspace = workspace_for_mode(mode) if mode else workspace_id
     with Session() as session:
         workspace = session.get(Workspace, workspace_id)
         if workspace is None:
@@ -365,7 +375,7 @@ def workspace_candles(
                 raise
     if not mexc and timeframe in ("15m", "1h", "4h") and before is not None and data_enabled():
         target_sym = request_symbol(symbol) if symbol else "XAUUSD"
-        backfill_older_exness_candles(target_sym, timeframe, before, limit)
+        backfill_older_exness_candles(target_sym, timeframe, before, limit, mode=mode)
     with Session() as session:
         workspace = session.get(Workspace, workspace_id)
         price_type = price_type or ("last" if workspace.venue == SOURCE else "bid")
@@ -378,7 +388,7 @@ def workspace_candles(
             if price_type == "last":
                 raise HTTPException(422, "Exness requires explicit bid or ask candles")
             query = select(WorkspaceCandle).where(
-                WorkspaceCandle.workspace_id == workspace_id,
+                WorkspaceCandle.workspace_id == data_workspace,
                 WorkspaceCandle.price_type == price_type,
             )
             model = WorkspaceCandle
@@ -447,6 +457,7 @@ def workspace_candles(
                 **workspace_values(workspace),
                 **({"symbol": symbol or workspace.symbol} if not mexc else {}),
             },
+            "account_mode": mode,
             "timeframe": timeframe,
             "has_more": has_more,
             "backfill_available": backfill_available,
@@ -473,19 +484,23 @@ _dashboard_lock = threading.Lock()
 @app.get("/api/workspaces/{workspace_id}/dashboard")
 def workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
     """Forex: tính một lần mỗi 5s cho mọi client của cặp."""
+    if workspace_id == LIVE_WORKSPACE:
+        raise HTTPException(404, "Unknown workspace")
     if workspace_id != "exness_forex":
         return _workspace_dashboard(workspace_id, symbol)
     request_symbol(symbol)
+    mode = active_mode()
+    cache_key = (mode, symbol)
     with _dashboard_lock:
-        hit = _dashboard_cache.get(symbol)
+        hit = _dashboard_cache.get(cache_key)
         if hit and time.monotonic() - hit[0] < 5:
             return hit[1]
-        value = _workspace_dashboard(workspace_id, symbol)
-        _dashboard_cache[symbol] = (time.monotonic(), value)
+        value = _workspace_dashboard(workspace_id, symbol, mode=mode)
+        _dashboard_cache[cache_key] = (time.monotonic(), value)
         return value
 
 
-def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
+def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD", *, mode=None):
     if workspace_id == "exness_forex":
         request_symbol(symbol)
     with Session() as session:
@@ -497,10 +512,13 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
             identity = {**identity, "symbol": symbol}
     if workspace_id == SOURCE:
         return {"workspace": identity, **dashboard()}
+    mode = mode or active_mode()
+    data_workspace = workspace_for_mode(mode)
+    account = active_account_id(mode)
     now = int(time.time())
     with Session() as session:
-        instrument = spec_summary(session, now, symbol=symbol)
-        session_status = market_session(instrument, now, symbol, os.getenv("EXNESS_ACCOUNT_ID") or None)
+        instrument = spec_summary(session, now, symbol=symbol, workspace_id=data_workspace)
+        session_status = market_session(instrument, now, symbol, account or None)
         try:
             if instrument["status"] == "stale":
                 raise ValueError("stale_specs")
@@ -510,13 +528,14 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
                     instrument["profile"],
                     int(time.time()),
                     session,
-                    account=active_account_id() or "unconfigured",
+                    account=account or "unconfigured",
                     symbol=symbol,
+                    workspace_id=data_workspace,
                 ),
             }
         except ValueError:
             instrument = {**instrument, "profile": None}
-    frames = feed_summary(symbol=symbol if workspace_id != SOURCE else "XAUUSD")
+    frames = feed_summary(symbol=symbol, workspace_id=data_workspace)
     m15 = next((item for item in frames if item["timeframe"] == "15m"), None)
     bars = m15["bars_per_side"] if m15 else 0
     last_sync = m15["last_sync"] if m15 else None
@@ -531,7 +550,7 @@ def _workspace_dashboard(workspace_id: str, symbol: str = "XAUUSD"):
         status = "error"
     return {
         "workspace": identity,
-        "account_mode": active_mode(),
+        "account_mode": mode,
         "instrument": instrument,
         "market_session": session_status,
         "mode": "demo_execution" if demo_execution_enabled() else "demo_read_only",
@@ -698,7 +717,9 @@ async def mexc_quote_events(symbol: str = "BTC_USDT", once: bool = False):
 @app.get("/api/workspaces/exness_forex/markets")
 def forex_markets():
     now = int(time.time())
-    account = active_account_id()
+    mode = active_mode()
+    account = active_account_id(mode)
+    data_workspace = workspace_for_mode(mode)
     with Session() as session:
         state = session.get(ExnessExecutionState, account)
         meta = state.snapshot if state else {}
@@ -709,13 +730,15 @@ def forex_markets():
         ).all()
         markets = []
         for symbol in configured_symbols():
-            specs = spec_summary(session, now, symbol)
-            frames = feed_summary(symbol)
-            stream = quotes.snapshot(symbol)
+            specs = spec_summary(session, now, symbol, workspace_id=data_workspace)
+            frames = feed_summary(symbol, workspace_id=data_workspace)
+            stream = quotes.snapshot(symbol) if account and quotes.active_account == account else {}
+            if quotes.active_account != account:
+                stream = {}
             last = session.scalar(
                 select(WorkspaceCandle)
                 .where(
-                    WorkspaceCandle.workspace_id == "exness_forex",
+                    WorkspaceCandle.workspace_id == data_workspace,
                     WorkspaceCandle.symbol == symbol,
                     WorkspaceCandle.timeframe == "15m",
                     WorkspaceCandle.price_type == "bid",
@@ -729,7 +752,7 @@ def forex_markets():
             try:
                 if not profile or specs["status"] == "stale":
                     raise ValueError("specs_unavailable_or_stale")
-                verified = cost_context(profile, now, session, account=account, symbol=symbol)
+                verified = cost_context(profile, now, session, account=account, symbol=symbol, workspace_id=data_workspace)
                 if verified.get("commission_per_unit") is None:
                     raise ValueError("commission_unverified")
             except ValueError as exc:

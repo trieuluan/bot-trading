@@ -441,6 +441,36 @@ def test_balance_real_exness_snapshots(monkeypatch):
     assert text.count("Equity: <b>101.00 USD</b>") == 2
 
 
+@pytest.mark.parametrize("age", [0, 91])
+def test_mirror_live_snapshot_in_balance_and_orders(monkeypatch, age):
+    from backend.app.db import ExnessExecutionState, Session
+    from bot import exness_mirror as mirror
+
+    now = 1_700_000_000
+    monkeypatch.setenv("EXNESS_LIVE_ACCOUNT_ID", "live")
+    monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
+    monkeypatch.setattr(mirror, "active_mode", lambda session=None: "demo")
+    monkeypatch.setattr(commands.time, "time", lambda: now - age)
+    api = SimpleNamespace(account_id="live", get=lambda path: {
+        "account_state": {"balance": 100, "equity": 101},
+        "positions": [{"position_id": "123", "instrument": "EURUSD", "direction": "buy",
+                       "volume": "0.1", "open_price": "1.05",
+                       "create_time": "2023-11-14T00:00:00Z"}], "orders": []})
+    assert mirror.sync_snapshot(api, "real")
+    with Session() as session:
+        snapshot = session.get(ExnessExecutionState, "live").snapshot
+        assert snapshot["account_mode"] == "real" and "heartbeat" not in snapshot
+        assert snapshot["verified_at"] == now - age
+    monkeypatch.setattr(commands.time, "time", lambda: now)
+    commands.unified_orders.orders()
+    balance = "\n".join(commands.balance())
+    orders = "\n".join(commands.orders())
+    assert "Exness Live" in balance and "101.00" in balance
+    assert "Exness Live" in orders and "EURUSD" in orders
+    assert ("Số liệu cũ" in balance) == bool(age)
+    assert ("chưa xác minh còn mở" in orders) == bool(age)
+
+
 @pytest.fixture
 def restore_near_wallet():
     from backend.app.db import PaperWallet, Session
@@ -746,9 +776,11 @@ def test_aligned_real_tick_keeps_actual_timestamp(monkeypatch):
     tick = 1_700_000_000 // 900 * 900
     now = tick + 31 * 60
     monkeypatch.setattr(commands.time, "time", lambda: now)
+    monkeypatch.setattr(quotes, "active_account", "demo")
+    monkeypatch.setattr(quotes, "_active_mode", "demo")
     monkeypatch.setattr(quotes, "snapshot", lambda symbol: {
         "quote": {"bid": 1.05, "ask": 1.06, "time": tick}})
-    marks = commands.unified_orders._latest_open_marks(FakeSession(), set(), {"EURUSD"})
+    marks = commands.unified_orders._latest_open_marks(FakeSession(), set(), {"EURUSD"}, account="demo")
     row = {"mark_updated_at": marks[("forex", "EURUSD")][2], "current_price": 1.05}
     assert commands.mark_time(row, True) == tick
     assert commands.age_seconds(commands.mark_time(row, True)) == 31 * 60
@@ -769,6 +801,8 @@ def test_real_unified_forex_mark_sources_and_render(monkeypatch, source, age, wa
     now = mark + age * 60
     monkeypatch.setattr(commands.time, "time", lambda: now)
     monkeypatch.setenv("EXNESS_DEMO_ACCOUNT_ID", "demo")
+    monkeypatch.setattr(quotes, "active_account", "demo")
+    monkeypatch.setattr(quotes, "_active_mode", "demo")
     monkeypatch.setattr(quotes, "snapshot", lambda symbol: {"quote": {
         "bid": 1.06, "ask": 1.07, "time": mark}} if source == "tick" else {})
     position = {"position_id": "123", "side": "long", "open_price": 1.05,
@@ -785,9 +819,10 @@ def test_real_unified_forex_mark_sources_and_render(monkeypatch, source, age, wa
                                    broker_order_id="456", opened_at=mark, execution_plan={}))
         if source == "candle_15m":
             for symbol in ("EURUSD", "GBPUSD"):
-                session.add(WorkspaceCandle(workspace_id="exness_forex", symbol=symbol, timeframe="15m",
-                                            price_type="bid", time=mark, open=1.06, high=1.06,
-                                            low=1.06, close=1.06))
+                for price_type in ("bid", "ask"):
+                    session.add(WorkspaceCandle(workspace_id="exness_forex", symbol=symbol, timeframe="15m",
+                                                price_type=price_type, time=mark, open=1.06, high=1.06,
+                                                low=1.06, close=1.06))
     rows = [row for row in commands.unified_orders.orders() if row.get("source") in
             ("forex_broker", "forex_demo_runner")]
     assert {row["source"] for row in rows} == {"forex_broker", "forex_demo_runner"}

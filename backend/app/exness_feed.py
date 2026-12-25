@@ -17,9 +17,22 @@ from .exness_mode import active_mode, live_mode, verify_live_account
 from .forex_symbols import checked_symbol, configured_symbols
 
 WORKSPACE = "exness_forex"
+LIVE_WORKSPACE = "exness_forex_live"
 FRAMES = {"15m": ("M15", 900), "1h": ("H1", 3600), "4h": ("H4", 14400)}
 HISTORY_FRAMES = {**FRAMES, "1m": ("M1", 60)}
 log = logging.getLogger("exness_feed")
+
+
+def workspace_for_mode(mode):
+    if mode not in ("demo", "real"):
+        raise ValueError("Unsupported Exness environment")
+    return LIVE_WORKSPACE if mode == "real" else WORKSPACE
+
+
+def require_matching_workspace(api, workspace_id):
+    mode = getattr(api, "_mode", None)
+    if mode is not None and (mode not in ("demo", "real") or workspace_for_mode(mode) != workspace_id):
+        raise ExnessError("Exness account and workspace mismatch")
 
 
 def _obs(event, **fields):
@@ -72,7 +85,7 @@ def connect_exness(mode=None, *, manage_only=False):
         raise
 
 
-def normalize_rows(rows, frame, start, end, symbol="XAUUSD"):
+def normalize_rows(rows, frame, start, end, symbol="XAUUSD", *, workspace_id=WORKSPACE):
     checked_symbol(symbol)
     step = HISTORY_FRAMES[frame][1]
     unique = {}
@@ -96,7 +109,7 @@ def normalize_rows(rows, frame, start, end, symbol="XAUUSD"):
                     raise ValueError
                 if values["low"] > min(values["open"], values["close"]) or values["high"] < max(values["open"], values["close"]):
                     raise ValueError
-                pair.append({"workspace_id": WORKSPACE, "symbol": symbol, "timeframe": frame,
+                pair.append({"workspace_id": workspace_id, "symbol": symbol, "timeframe": frame,
                              "price_type": side, "time": int(timestamp), "tick_volume": volume, **values})
             if any(pair[1][field] < pair[0][field] for field in ("open", "high", "low", "close")):
                 raise ValueError
@@ -108,7 +121,9 @@ def normalize_rows(rows, frame, start, end, symbol="XAUUSD"):
     return [item for stamp in sorted(unique) for item in unique[stamp]]
 
 
-def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", live_first=False):
+def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", live_first=False,
+              workspace_id=WORKSPACE):
+    require_matching_workspace(api, workspace_id)
     checked_symbol(symbol)
     if symbol not in getattr(api, "available_instruments", {symbol}):
         raise ExnessError(f"Instrument unavailable: {symbol}")
@@ -120,14 +135,16 @@ def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", li
     end = now // step * step
     try:
         with Session.begin() as session:
-            workspace = session.get(Workspace, WORKSPACE)
-            if workspace is None or workspace.venue != WORKSPACE:
+            workspace = session.get(Workspace, workspace_id)
+            if workspace is None or workspace.venue != workspace_id or workspace_id not in (WORKSPACE, LIVE_WORKSPACE):
                 raise ExnessError("Invalid Exness workspace; run migrations")
             state = session.scalar(select(WorkspaceFeedState).where(
-                WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.symbol == symbol, WorkspaceFeedState.timeframe == frame,
+                WorkspaceFeedState.workspace_id == workspace_id, WorkspaceFeedState.symbol == symbol, WorkspaceFeedState.timeframe == frame,
             ).with_for_update(skip_locked=True))
             if state is None:
-                state = WorkspaceFeedState(workspace_id=WORKSPACE, symbol=symbol, timeframe=frame)
+                if session.get(WorkspaceFeedState, (workspace_id, symbol, frame)) is not None:
+                    return {"status": "busy", "frame": frame}
+                state = WorkspaceFeedState(workspace_id=workspace_id, symbol=symbol, timeframe=frame)
                 session.add(state)
                 session.flush()
             if state.retry_at and state.retry_at.replace(tzinfo=timezone.utc) > current:
@@ -164,13 +181,13 @@ def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", li
                 raw = api.candles(symbol, code, window_start, window_end, now=now)
                 if len(raw) > cap:
                     raise ExnessError("Exness returned more candles than the declared request cap")
-                entries.extend(normalize_rows(raw, frame, window_start, window_end, symbol))
+                entries.extend(normalize_rows(raw, frame, window_start, window_end, symbol, workspace_id=workspace_id))
             first_writes = []
             if frame == "4h" and not older and entries:
                 try:
                     with session.begin_nested():
                         existing = set(session.execute(select(WorkspaceCandle.price_type, WorkspaceCandle.time).where(
-                            WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == symbol,
+                            WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == symbol,
                             WorkspaceCandle.timeframe == frame,
                             WorkspaceCandle.time.in_({entry["time"] for entry in entries}),
                         )))
@@ -200,31 +217,32 @@ def sync_page(api, frame, days=90, now=None, *, older=False, symbol="XAUUSD", li
         return result
     except ExnessError as exc:
         with Session.begin() as session:
-            state = session.get(WorkspaceFeedState, (WORKSPACE, symbol, frame), with_for_update=True)
+            state = session.get(WorkspaceFeedState, (workspace_id, symbol, frame), with_for_update=True)
             if state:
                 state.error = str(exc)[:200]
                 state.retry_at = current + timedelta(seconds=exc.retry_after)
             if exc.rate_limited:
                 for feed in session.scalars(select(WorkspaceFeedState).where(
-                    WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.timeframe.in_(FRAMES),
+                    WorkspaceFeedState.workspace_id == workspace_id, WorkspaceFeedState.timeframe.in_(FRAMES),
                 )):
                     retry_at = current + timedelta(seconds=exc.retry_after)
                     if feed.retry_at is None or feed.retry_at.replace(tzinfo=timezone.utc) < retry_at:
                         feed.retry_at = retry_at
         raise
 
-def sync_active_m1(api, symbol, start, now=None):
+def sync_active_m1(api, symbol, start, now=None, *, workspace_id=WORKSPACE):
     """Fetch one bounded page starting at the first missing bid/ask minute."""
+    require_matching_workspace(api, workspace_id)
     checked_symbol(symbol)
     if type(start) is not int or start < 0 or start % 60:
         raise ValueError("M1 start must be an aligned UTC timestamp")
     now = int(utcnow().timestamp()) if now is None else now
     end = now // 60 * 60
-    if feed_retry_delay(symbol) > 0:
+    if feed_retry_delay(symbol, workspace_id=workspace_id) > 0:
         return 0
     with Session() as session:
         stored = session.execute(select(WorkspaceCandle.time, WorkspaceCandle.price_type).where(
-            WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == symbol,
+            WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == symbol,
             WorkspaceCandle.timeframe == "1m", WorkspaceCandle.time >= start, WorkspaceCandle.time < end)).all()
     complete = {(stamp, side) for stamp, side in stored}
     first = start
@@ -233,7 +251,8 @@ def sync_active_m1(api, symbol, start, now=None):
     if first >= end:
         return 0
     batch_end = min(end, first + api.candle_limit * 60)
-    entries = normalize_rows(api.candles(symbol, "M1", first, batch_end, now=now), "1m", first, batch_end, symbol)
+    entries = normalize_rows(api.candles(symbol, "M1", first, batch_end, now=now), "1m", first, batch_end, symbol,
+                             workspace_id=workspace_id)
     with Session.begin() as session:
         insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
         for offset in range(0, len(entries), 500):
@@ -243,30 +262,30 @@ def sync_active_m1(api, symbol, start, now=None):
                 set_={field: getattr(statement.excluded, field) for field in ("open", "high", "low", "close", "tick_volume")}))
     return len(entries) // 2
 
-def feed_retry_delay(symbol=None):
+def feed_retry_delay(symbol=None, *, workspace_id=WORKSPACE):
     now = utcnow()
     with Session() as session:
         retry_at = session.scalar(select(func.max(WorkspaceFeedState.retry_at)).where(
-            WorkspaceFeedState.workspace_id == WORKSPACE,
+            WorkspaceFeedState.workspace_id == workspace_id,
             WorkspaceFeedState.timeframe.in_(FRAMES),
             *([WorkspaceFeedState.symbol == symbol] if symbol is not None else []),
         ))
         return max(0, (retry_at.replace(tzinfo=timezone.utc) - now).total_seconds()) if retry_at else 0
 
 
-def worker_heartbeat(enabled):
+def worker_heartbeat(enabled, *, workspace_id=WORKSPACE):
     with Session.begin() as session:
         for state in session.scalars(select(WorkspaceFeedState).where(
-            WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.timeframe.in_(FRAMES),
+            WorkspaceFeedState.workspace_id == workspace_id, WorkspaceFeedState.timeframe.in_(FRAMES),
         )):
             state.enabled = enabled
             state.worker_heartbeat = utcnow()
 
 
-def record_connection_failure(retry_after=60, *, rate_limited=False):
+def record_connection_failure(retry_after=60, *, rate_limited=False, workspace_id=WORKSPACE):
     with Session.begin() as session:
         for state in session.scalars(select(WorkspaceFeedState).where(
-            WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.timeframe.in_(FRAMES),
+            WorkspaceFeedState.workspace_id == workspace_id, WorkspaceFeedState.timeframe.in_(FRAMES),
         )):
             state.error = ("Exness rate limit; waiting before retry" if rate_limited
                            else "Exness connection/configuration unavailable; retrying")
@@ -275,13 +294,13 @@ def record_connection_failure(retry_after=60, *, rate_limited=False):
                 state.retry_at = retry_at
 
 
-def feed_summary(symbol="XAUUSD"):
+def feed_summary(symbol="XAUUSD", *, workspace_id=WORKSPACE):
     now = utcnow()
     with Session() as session:
-        rows = session.scalars(select(WorkspaceFeedState).where(WorkspaceFeedState.workspace_id == WORKSPACE, WorkspaceFeedState.symbol == symbol)).all()
+        rows = session.scalars(select(WorkspaceFeedState).where(WorkspaceFeedState.workspace_id == workspace_id, WorkspaceFeedState.symbol == symbol)).all()
         counts = {frame: (count, first, last) for frame, count, first, last in session.execute(
             select(WorkspaceCandle.timeframe, func.count(), func.min(WorkspaceCandle.time), func.max(WorkspaceCandle.time))
-            .where(WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == symbol, WorkspaceCandle.price_type == "bid")
+            .where(WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == symbol, WorkspaceCandle.price_type == "bid")
             .group_by(WorkspaceCandle.timeframe)
         )}
         frames = []
@@ -304,18 +323,19 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.days <= 365:
         parser.error("--days must be 1..365")
-    api = connect_exness()
+    api = connect_exness(active_mode())
     try:
+        workspace_id = workspace_for_mode(api._mode)
         now = int(utcnow().timestamp())
         for frame in FRAMES:
             while True:
-                result = sync_page(api, frame, days=args.days, now=now)
+                result = sync_page(api, frame, days=args.days, now=now, workspace_id=workspace_id)
                 print(json.dumps(result), flush=True)
                 if result["status"] == "current":
                     break
                 if result["status"] != "backfill":
                     raise ExnessError("Feed busy or in cooldown; rerun to resume")
-        print(json.dumps(feed_summary(), default=str), flush=True)
+        print(json.dumps(feed_summary(workspace_id=workspace_id), default=str), flush=True)
     finally:
         api.client.close()
 

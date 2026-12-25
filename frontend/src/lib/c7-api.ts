@@ -187,6 +187,7 @@ export function subscribeLiveChartStream(
   pair: UnifiedPair,
   timeframe: ChartTimeframe,
   onTick: (tick: LiveChartTick) => void,
+  accountMode?: 'demo' | 'real',
 ): () => void {
   if (typeof EventSource === 'undefined') {
     return () => {};
@@ -218,6 +219,7 @@ export function subscribeLiveChartStream(
     if (closed) return;
     try {
       const payload = JSON.parse(event.data) as Record<string, unknown>;
+      if (pair.market === 'forex' && payload.account_mode !== accountMode) return;
       const status = normalizeLiveStatus(payload.status);
       const q =
         payload.quote && typeof payload.quote === 'object'
@@ -312,6 +314,7 @@ export async function fetchWorkspaceCandles(
   timeframe: ChartTimeframe,
   limit = 360,
   before?: number | null,
+  accountMode?: 'demo' | 'real',
 ): Promise<WorkspaceCandlesResult> {
   const workspaceId = pair.market === 'futures' ? 'mexc_futures' : 'exness_forex';
   const priceType: 'last' | 'bid' = pair.market === 'futures' ? 'last' : 'bid';
@@ -344,6 +347,9 @@ export async function fetchWorkspaceCandles(
   }
 
   const data = await res.json();
+  if (pair.market === 'forex' && data.account_mode !== accountMode) {
+    throw new Error('Nguồn nến Forex đã thay đổi.');
+  }
   const rawCandles: Candle[] = Array.isArray(data.candles) ? data.candles : [];
   const candles = timeframe === 'D1' ? aggregateH4ToD1(rawCandles) : rawCandles;
   const lastCandleTime = candles.length > 0 ? candles[candles.length - 1].time : null;
@@ -374,6 +380,19 @@ export async function fetchWorkspaceCandles(
     isStale,
     lastCandleTime,
   };
+}
+
+export async function fetchForexAccountMode(symbol: string): Promise<'demo' | 'real'> {
+  const query = new URLSearchParams({ symbol });
+  const response = await fetch(`/api/workspaces/exness_forex/dashboard?${query}`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error('Không tải được nguồn Forex.');
+  const data = await response.json();
+  if (data.account_mode !== 'demo' && data.account_mode !== 'real') {
+    throw new Error('Không xác định được nguồn Forex.');
+  }
+  return data.account_mode;
 }
 
 export async function fetchUnifiedOrders(params: {

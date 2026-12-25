@@ -28,6 +28,12 @@ docker compose down           # giữ volume dữ liệu
 
 `docker compose down -v` xóa toàn bộ dữ liệu database, chỉ dùng khi chủ động reset.
 
+### Dữ liệu Forex Demo / Live
+
+Nến Demo và Live lưu ở hai workspace riêng. Luồng mirror trong `exness-feed` chỉ đọc tài khoản không được chọn, không giao dịch; lần tải lịch sử đầu có thể mất khoảng 2–4 giờ. `EXNESS_MIRROR_ENABLED` mặc định `true`; tắt nhanh bằng `EXNESS_MIRROR_ENABLED=false docker compose up -d --no-deps --no-build --force-recreate exness-feed`. Sau đó đặt `EXNESS_MIRROR_ENABLED=false` trong `.env`, nếu không lần deploy sau sẽ bật lại.
+
+Rollback chỉ khi Demo đang được chọn: dùng image cũ bằng `docker compose up -d --no-deps --no-build <service>`. Không chạy service migrate của image cũ: Alembic cũ không biết revision `0040`, sẽ lỗi và chặn các service phụ thuộc. Giữ nguyên revision `0040` và nến Live.
+
 ## Docker dev với hot reload
 
 Bật dev một lần bằng cách thêm vào `.env` (file không commit, production không có dòng này):

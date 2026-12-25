@@ -56,7 +56,8 @@ import {
   type ChartLayerKey,
   type ChartLayerToggles,
 } from './ChartLayerPanel';
-import { ChartPositionClusterTag, computeLiveOrderMetrics } from './ChartPositionClusterTag';
+import { ChartPositionClusterTag } from './ChartPositionClusterTag';
+import { computeLiveOrderMetrics } from '../../lib/forex-order-source';
 import { SignalInspectPopover, type SignalInspectTarget } from './SignalInspectPopover';
 
 export interface ChartPositionOverlay {
@@ -103,6 +104,7 @@ interface WorkspaceChartCanvasProps {
   hasMore?: boolean;
   loadingMore?: boolean;
   liveTick?: LiveChartTick | null;
+  accountMode?: 'demo' | 'real';
   onLiveBarUpdate?: (bar: LiveFormingCandle) => void;
   onLoadMore?: () => void;
   onSelectGhostOrder?: (orderId: string) => void;
@@ -161,6 +163,7 @@ function readThemePalette() {
 
 export function WorkspaceChartCanvas({
   pair,
+  accountMode,
   timeframe = 'H4',
   candles,
   evaluation,
@@ -916,12 +919,12 @@ export function WorkspaceChartCanvas({
         return {
           id: ord.id,
           y: Number(y),
-          metrics: computeLiveOrderMetrics(ord, pair, liveTick),
+          metrics: computeLiveOrderMetrics(ord, pair, liveTick, accountMode),
         };
       })
       .filter((t): t is NonNullable<typeof t> => t !== null);
     return clusterEntryTags(rawTags, height, 42);
-  }, [coordTick, liveTick, openPositions, overlays.entryZone, pair]);
+  }, [accountMode, coordTick, liveTick, openPositions, overlays.entryZone, pair]);
 
   const priceTags = useMemo(() => {
     void coordTick;
@@ -1979,6 +1982,7 @@ export function WorkspaceChartCanvas({
           </svg>
           {clusteredTags.map((tag) => (
             <ChartPositionClusterTag
+              accountMode={accountMode}
               key={tag.id}
               pair={pair}
               members={tag.members.map((m) => m.metrics)}

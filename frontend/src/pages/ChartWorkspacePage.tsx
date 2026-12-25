@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatTimeOnly } from '../lib/timezone';
 import { useTimezone } from '../lib/timezone-context';
+import { updateForexMode } from '../lib/forex-mode';
 import { takeProfitText } from '../lib/take-profits';
 import { EnvironmentBadge } from '../components/shell/EnvironmentBadge';
 import { EvalStateBadge } from '../components/chart/EvalStateBadge';
@@ -26,7 +27,8 @@ import {
   shortStrategyName,
   type PinnedExternalChip,
 } from '../components/chart/OrderQuickSwitcherBar';
-import { computeLiveOrderMetrics, fmtR } from '../components/chart/ChartPositionClusterTag';
+import { fmtR } from '../components/chart/ChartPositionClusterTag';
+import { computeLiveOrderMetrics, matchesChartSource } from '../lib/forex-order-source';
 import {
   WorkspaceChartCanvas,
   type ChartOverlayToggles,
@@ -50,6 +52,7 @@ import {
   computeNextCandleClose,
   fetchBrainOverview,
   fetchBrainTraceDetail,
+  fetchForexAccountMode,
   fetchPortfolioOverview,
   fetchServerTimeOffset,
   fetchUnifiedOrders,
@@ -148,7 +151,34 @@ interface InspectedFocusState {
   resolvedEval: StrategyEvaluation | null;
 }
 
-export function ChartWorkspacePage({
+export function ChartWorkspacePage(props: ChartWorkspacePageProps) {
+  const [source, setSource] = useState<{ mode: 'demo' | 'real' | null; failed: boolean }>({ mode: null, failed: false });
+  const { mode } = source;
+  const forex = findPair(props.symbol).market === 'forex';
+  useEffect(() => {
+    if (!forex) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const next = await fetchForexAccountMode(props.symbol);
+        setSource(current => updateForexMode(current, next, cancelled));
+      } catch {
+        setSource(current => updateForexMode(current, null, cancelled));
+      } finally {
+        if (!cancelled) timer = setTimeout(poll, 5000);
+      }
+    };
+    void poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [forex, props.symbol]);
+  if (forex && mode === null) return <div role="status">{source.failed ? 'Không tải được nguồn Forex, đang thử lại...' : 'Đang xác định nguồn Forex...'}</div>;
+  return <ChartWorkspaceContent key={forex ? mode : 'futures'} {...props}
+    activeForexEnv={forex ? (mode === 'real' ? 'forex_live' : 'forex_demo') : props.activeForexEnv}
+    accountMode={forex ? mode! : undefined} />;
+}
+
+function ChartWorkspaceContent({
   symbol,
   haltedAll,
   apiConnected,
@@ -159,7 +189,8 @@ export function ChartWorkspacePage({
   onSelectPair,
   onNavigateBrainOverview,
   onNavigateOrdersForSymbol,
-}: ChartWorkspacePageProps) {
+  accountMode,
+}: ChartWorkspacePageProps & { accountMode?: 'demo' | 'real' }) {
   const { mode: tzMode, activeTimeZone, activeOffsetLabel } = useTimezone();
   const pair = useMemo(() => findPair(symbol), [symbol]);
   const [timeframe, setTimeframe] = useState<ChartTimeframe>('H4');
@@ -405,7 +436,7 @@ export function ChartWorkspacePage({
     setApiError(null);
     try {
       const [candleRes, portfolioRes, ordersRes, openOrdersRes, brainRes] = await Promise.all([
-        fetchWorkspaceCandles(pair, timeframe, 360),
+        fetchWorkspaceCandles(pair, timeframe, 360, undefined, accountMode),
         fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 60 }).catch(() => null),
         fetchUnifiedOrders({ status: 'open', limit: 200 }).catch(() => null),
@@ -457,7 +488,7 @@ export function ChartWorkspacePage({
         setLoading(false);
       }
     }
-  }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
+  }, [accountCapitals, accountMode, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
 
   const loadOlderCandles = useCallback(
     async (manual = false) => {
@@ -474,7 +505,7 @@ export function ChartWorkspacePage({
       loadingMoreRef.current = true;
       setLoadingMoreCandles(true);
       try {
-        const olderRes = await fetchWorkspaceCandles(pair, timeframe, 360, cursor);
+        const olderRes = await fetchWorkspaceCandles(pair, timeframe, 360, cursor, accountMode);
         if (seq !== requestSeqRef.current) return;
         const prevLen = rawCandlesRef.current.length;
         const mergedRaw = mergeSortedCandles(olderRes.rawCandles, rawCandlesRef.current);
@@ -506,7 +537,7 @@ export function ChartWorkspacePage({
         }
       }
     },
-    [hasMoreCandles, loading, pair, timeframe],
+    [accountMode, hasMoreCandles, loading, pair, timeframe],
   );
 
   useEffect(() => {
@@ -518,7 +549,7 @@ export function ChartWorkspacePage({
     const seq = requestSeqRef.current;
     try {
       const [candleRes, portfolioRes, ordersRes, openOrdersRes, brainRes] = await Promise.all([
-        fetchWorkspaceCandles(pair, timeframe, 360),
+        fetchWorkspaceCandles(pair, timeframe, 360, undefined, accountMode),
         fetchPortfolioOverview(portfolioQueryEnv).catch(() => null),
         fetchUnifiedOrders({ symbol: pair.symbol, limit: 60 }).catch(() => null),
         fetchUnifiedOrders({ status: 'open', limit: 200 }).catch(() => null),
@@ -554,15 +585,15 @@ export function ChartWorkspacePage({
     } catch {
       // keep active live chart intact if silent refresh fails transiently
     }
-  }, [accountCapitals, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
+  }, [accountCapitals, accountMode, pair, portfolioQueryEnv, timeframe, walletEnvKey]);
 
   // Subscribe to real-time quote / forming-candle SSE stream
   useEffect(() => {
     setLiveTick(null);
     setLiveBar(null);
     if (forcedState !== 'normal' || apiError) return;
-    return subscribeLiveChartStream(pair, timeframe, setLiveTick);
-  }, [pair, timeframe, forcedState, apiError]);
+    return subscribeLiveChartStream(pair, timeframe, setLiveTick, accountMode);
+  }, [pair, timeframe, forcedState, apiError, accountMode]);
 
   // Trigger silent candle & evaluation refresh shortly after a new closed bar lands
   useEffect(() => {
@@ -1044,8 +1075,8 @@ export function ChartWorkspacePage({
       : null;
 
   const pairPnlSummary = useMemo(() => {
-    const metrics = pairActiveOrders.map((o) => computeLiveOrderMetrics(o, pair, activeTick));
-    const realOrders = metrics.filter((m) => !m.isShadow);
+    const metrics = pairActiveOrders.map((o) => computeLiveOrderMetrics(o, pair, activeTick, accountMode));
+    const realOrders = metrics.filter((m) => !m.isShadow && matchesChartSource(pair.market, m.env, accountMode));
     const shadowOrders = metrics.filter((m) => m.isShadow);
 
     const realMoneyValues = realOrders
@@ -1073,7 +1104,7 @@ export function ChartWorkspacePage({
       shadowPnlR,
       primaryOrder: realOrders[0]?.order ?? shadowOrders[0]?.order ?? null,
     };
-  }, [activeTick, pair, pairActiveOrders]);
+  }, [accountMode, activeTick, pair, pairActiveOrders]);
 
   const shadowByTraceId = useMemo<Record<string, ShadowTraceSummary>>(() => {
     const map: Record<string, ShadowTraceSummary> = {};
@@ -1289,8 +1320,8 @@ export function ChartWorkspacePage({
               {formatPairPrice(displayPrice, pair.decimals)}
             </span>
             <EnvironmentBadge
-              env={overview.pair.envLabel === 'LIVE' ? 'live' : pair.env}
-              label={overview.pair.envLabel}
+              env={!isFutures ? (accountMode === 'real' ? 'live' : 'demo') : pair.env}
+              label={!isFutures ? (accountMode === 'real' ? 'LIVE' : 'DEMO') : overview.pair.envLabel}
             />
             {resolveBrainPositionBadge(
               activeEvaluation,
@@ -1545,7 +1576,7 @@ export function ChartWorkspacePage({
                   {contextOpenOrders.map((order) => {
                     const isCurrentPair = order.symbol === pair.symbol;
                     const liveMetrics = isCurrentPair
-                      ? computeLiveOrderMetrics(order, pair, activeTick)
+                      ? computeLiveOrderMetrics(order, pair, activeTick, accountMode)
                       : null;
                     const liveR = liveMetrics?.pnlR ?? resolveOrderLiveR(order).value;
                     const liveMoney =
@@ -1926,6 +1957,7 @@ export function ChartWorkspacePage({
         ) : (
           <>
             <WorkspaceChartCanvas
+              accountMode={accountMode}
               pair={pair}
               timeframe={timeframe}
               candles={candles}

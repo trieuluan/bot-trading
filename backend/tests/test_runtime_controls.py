@@ -10,6 +10,28 @@ from backend.app.risk_halt import require_entries_allowed
 from backend.app.runtime_controls import entries_open, require_entry_switch
 
 
+def test_runner_discards_connection_when_mode_changes_during_connect(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.app import exness_feed
+    from bot import runner_worker
+
+    modes = iter(("demo", "real"))
+    api = SimpleNamespace(account_id="demo-id", _mode="demo", client=SimpleNamespace(close=Mock()))
+    monkeypatch.delenv("RUNNER_EXNESS_MODE", raising=False)
+    monkeypatch.setattr(exness_mode, "active_mode", lambda: next(modes))
+    monkeypatch.setattr(exness_mode, "active_credentials", lambda mode: ("key", "private", "demo-id", "url"))
+    monkeypatch.setattr(exness_feed, "connect_exness", lambda mode: api)
+    monkeypatch.setattr(runner_worker, "load_epoch", lambda **kwargs: (None, None))
+    controller = runner_worker.ExnessRuntimeController(["XAUUSD"])
+    monkeypatch.setattr(controller, "_management_targets", lambda desired_account: ["manage"])
+    targets, c6 = controller.sync_targets()
+    assert targets == ["manage"] and not c6()
+    assert controller.api is None
+    api.client.close.assert_called_once()
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("APP_PASSWORD", "pw")
@@ -287,6 +309,8 @@ def test_runner_controller_hot_swaps_and_c6_checks_expected_mode(runner_clean, m
         connected.append((mode, acc))
         return SimpleNamespace(
             account_id=acc,
+            _mode=mode,
+            account=lambda: {"account_id": acc, "is_demo": mode == "demo"},
             client=SimpleNamespace(close=lambda: closed.append(acc)),
         )
 

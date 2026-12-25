@@ -93,6 +93,7 @@ services:
     command: [python, -m, bot.exness_worker]
     environment:
       <<: *exness-environment
+      EXNESS_MIRROR_ENABLED: ${EXNESS_MIRROR_ENABLED:-true}
     volumes:
       - ./research-output:/app/research-output
     depends_on:

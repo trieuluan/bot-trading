@@ -22,7 +22,9 @@ from .db import (
 )
 from .execution_policy import leg_never_opened, take_profit_labels, take_profits
 from .exness_execution import execution_account_rows
-from .exness_mode import live_mode
+from .exness_feed import LIVE_WORKSPACE, WORKSPACE
+from .exness_mode import active_account_id, active_mode, demo_account_id, live_account_id
+from .forex_costs import account_tag
 from .futures_symbols import SYMBOLS as FUTURES_SYMBOLS
 
 router = APIRouter(prefix="/api/orders/unified", tags=["orders"])
@@ -93,7 +95,7 @@ def _runner_close_fields(position, broker_positions):
                              "recheck": {key: check.get(key) for key in ("state", "checked_at", "token", "open_lots", "unresolved")}}}
 
 
-def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
+def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str], workspace_id=WORKSPACE, account=None):
     """Fetch latest bid/ask/fair marks per symbol without N+1 queries.
 
     Returns forex marks with their source as a fourth element.
@@ -145,13 +147,17 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
 
     if fx_lookup_syms:
         for sym in list(fx_lookup_syms):
-            snap = quotes.snapshot(sym)
+            generation = quotes._account_generation
+            mode = "real" if workspace_id == LIVE_WORKSPACE else "demo"
+            snap = quotes.snapshot(sym) if account and quotes.active_account == account and quotes._active_mode == mode else {}
+            if quotes.active_account != account or quotes._active_mode != mode or quotes._account_generation != generation:
+                snap = {}
             q = snap.get("quote") if isinstance(snap, dict) else None
             if isinstance(q, dict):
                 bid = _num(q.get("bid"))
                 ask = _num(q.get("ask"))
-                px_b = bid or ask
-                px_a = ask or bid
+                px_b = bid
+                px_a = ask
                 ts = q.get("time")
                 mark_time = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
                 if px_b is not None and px_a is not None:
@@ -165,7 +171,7 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
                     func.max(WorkspaceCandle.time).label("max_t"),
                 )
                 .where(
-                    WorkspaceCandle.workspace_id == "exness_forex",
+                    WorkspaceCandle.workspace_id == workspace_id,
                     WorkspaceCandle.symbol.in_(tuple(missing_fx)),
                     WorkspaceCandle.timeframe == "15m",
                     WorkspaceCandle.price_type == "bid",
@@ -179,7 +185,7 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
                     (WorkspaceCandle.symbol == latest_times.c.sym)
                     & (WorkspaceCandle.time == latest_times.c.max_t),
                 ).where(
-                    WorkspaceCandle.workspace_id == "exness_forex",
+                    WorkspaceCandle.workspace_id == workspace_id,
                     WorkspaceCandle.timeframe == "15m",
                 )
             ).all()
@@ -189,8 +195,8 @@ def _latest_open_marks(session, futures_syms: set[str], forex_syms: set[str]):
             for sym, pts in by_sym_pt.items():
                 b_c = pts.get("bid")
                 a_c = pts.get("ask")
-                b_px = _num(b_c.close) if b_c else (_num(a_c.close) if a_c else None)
-                a_px = _num(a_c.close) if a_c else b_px
+                b_px = _num(b_c.close) if b_c else None
+                a_px = _num(a_c.close) if a_c else None
                 t_val = int((b_c or a_c).time) if (b_c or a_c) else None
                 if b_px is not None and a_px is not None:
                     marks[("forex", sym)] = (b_px, a_px, t_val, "candle_15m")
@@ -229,6 +235,18 @@ def normalized(source, identity, values, *, extra=None):
 
 
 def orders():
+    selected_mode = active_mode()
+    demo_acc, live_acc = demo_account_id(), live_account_id()
+    active = active_account_id(selected_mode)
+    account_workspaces = {account: workspace for account, workspace in ((demo_acc, WORKSPACE), (live_acc, LIVE_WORKSPACE)) if account}
+    if demo_acc and demo_acc == live_acc:
+        if os.getenv("EXNESS_ENVIRONMENT", "").strip().lower() == "real" and not os.getenv("EXNESS_LIVE_ACCOUNT_ID", "").strip():
+            account_workspaces[demo_acc] = LIVE_WORKSPACE
+        else:
+            account_workspaces.pop(demo_acc, None)
+    previous = os.getenv("EXNESS_PREVIOUS_DEMO_ACCOUNT_ID", "").strip()
+    if previous and previous not in account_workspaces and previous != live_acc:
+        account_workspaces[previous] = WORKSPACE
     with Session() as session:
         futures = session.scalars(select(PaperTrade)).all()
         runner_rows = session.scalars(select(RunnerPosition)).all()
@@ -240,15 +258,13 @@ def orders():
         ).all()
         states = session.scalars(select(ExnessExecutionState)).all()
         deals = session.scalars(select(ExnessDeal)).all()
-        fx_instruments = session.scalars(
-            select(ForexInstrumentState).where(ForexInstrumentState.workspace_id == "exness_forex")
-        ).all()
-        fx_contract_sizes: dict[str, float] = {}
+        fx_instruments = session.scalars(select(ForexInstrumentState).where(ForexInstrumentState.workspace_id.in_((WORKSPACE, LIVE_WORKSPACE)))).all()
+        fx_contract_sizes: dict[tuple[str, str], tuple[float, str | None]] = {}
         for inst in fx_instruments:
             snap = inst.snapshot if isinstance(inst.snapshot, dict) else {}
             cs = _num(snap.get("contract_size") or (snap.get("trading_conditions") or {}).get("contract_size"))
             if cs and cs > 0:
-                fx_contract_sizes[inst.symbol] = cs
+                fx_contract_sizes[(inst.workspace_id, inst.symbol)] = (cs, snap.get("account_tag"))
 
         exness_open_meta: dict[tuple[str, str], dict] = {}
         broker_positions = {}
@@ -293,7 +309,11 @@ def orders():
                 if pos.get("instrument"):
                     fx_syms_needed.add(pos["instrument"])
 
-        live_marks = _latest_open_marks(session, fut_syms_needed, fx_syms_needed)
+        live_marks = _latest_open_marks(session, fut_syms_needed, fx_syms_needed, LIVE_WORKSPACE if selected_mode == "real" else WORKSPACE, active if active in account_workspaces else None)
+        marks_by_account = {
+            account: _latest_open_marks(session, set(), fx_syms_needed, workspace, account)
+            for account, workspace in account_workspaces.items()
+        }
 
         rows = []
         order_key_by_row_id = {}
@@ -444,21 +464,7 @@ def orders():
                 )
             )
 
-        from .exness_mode import active_account_id, demo_account_id, live_account_id
-
-        active = active_account_id()
-        demo_acc = demo_account_id()
-        live_acc = live_account_id()
-        previous = os.getenv("EXNESS_PREVIOUS_DEMO_ACCOUNT_ID", "").strip()
-        accounts = {}
-        if demo_acc:
-            accounts[demo_acc] = "demo"
-        if live_acc:
-            accounts[live_acc] = "live"
-        if active and active not in accounts:
-            accounts[active] = "live" if live_mode() else "demo"
-        if previous and previous not in accounts:
-            accounts[previous] = "demo"
+        accounts = {account: "live" if workspace == LIVE_WORKSPACE else "demo" for account, workspace in account_workspaces.items()}
         symbols = {account: set() for account in accounts}
         for deal in deals:
             if deal.account in symbols and (deal.snapshot or {}).get("instrument"):
@@ -474,14 +480,9 @@ def orders():
             for symbol in symbols[account]:
                 _, _, _, positions = execution_account_rows(account, symbol)
                 for position in sorted(positions, key=lambda row: row.get("status") != "open"):
-                    if environment == "live" and position.get("status") != "closed":
-                        continue
                     pid = str(position["position_id"])
-                    seen_exness_pids.add((account, pid))
                     rp_fx = exness_by_pid.get((account, pid))
                     matched_by_pid = rp_fx is not None
-                    if rp_fx and rp_fx.id in matched_runner_ids and rp_fx.status in ("open", "closing"):
-                        continue
                     if rp_fx is None:
                         pos_side = {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side"))
                         pos_open = position.get("open_time")
@@ -502,6 +503,11 @@ def orders():
                             ),
                             None,
                         )
+                    if environment == "live" and position.get("status") != "closed" and rp_fx and rp_fx.status == "closed":
+                        continue
+                    seen_exness_pids.add((account, pid))
+                    if rp_fx and rp_fx.id in matched_runner_ids and rp_fx.status in ("open", "closing"):
+                        continue
                     if rp_fx is not None:
                         matched_runner_ids.add(rp_fx.id)
                     pos_side_val = {"buy": "long", "sell": "short"}.get(position.get("side"), position.get("side"))
@@ -509,11 +515,13 @@ def orders():
                     pos_stop = _num(position.get("stop")) or (rp_fx.stop if rp_fx else None)
                     pos_target = _num(position.get("target")) or (rp_fx.target if rp_fx else None)
                     lots = _num(position.get("volume"))
-                    contract_sz = fx_contract_sizes.get(symbol) or (100.0 if symbol == "XAUUSD" else 100_000.0)
-                    q2usd = _fx_quote_to_usd(symbol, live_marks, pos_entry)
+                    account_marks = marks_by_account[account]
+                    contract = fx_contract_sizes.get((account_workspaces[account], symbol))
+                    contract_sz = contract[0] if contract and contract[1] == account_tag(account) else None
+                    q2usd = _fx_quote_to_usd(symbol, account_marks)
                     usd_per_price_unit = (
                         round(lots * contract_sz * q2usd, 4)
-                        if lots is not None and lots > 0 and q2usd is not None and q2usd > 0
+                        if lots is not None and lots > 0 and contract_sz is not None and q2usd is not None and q2usd > 0
                         else None
                     )
                     meta_costs = exness_open_meta.get((account, pid), {})
@@ -524,7 +532,7 @@ def orders():
                     initial_stop = _num((rp_fx.execution_plan or {}).get("initial_stop")) if rp_fx else None
                     initial_dist = abs(pos_entry - initial_stop) if pos_entry is not None and initial_stop is not None else None
 
-                    fx_mark_tuple = live_marks.get(("forex", symbol)) if position.get("status") == "open" else None
+                    fx_mark_tuple = account_marks.get(("forex", symbol)) if position.get("status") == "open" else None
                     fx_mark = None
                     if fx_mark_tuple is not None:
                         fx_mark = fx_mark_tuple[1] if pos_side_val == "short" else fx_mark_tuple[0]
@@ -597,7 +605,7 @@ def orders():
                         for part in open_parts:
                             observed = broker_positions.get((account, part["ticket"])) or {}
                             part_entry, part_comm, part_swap = (_num(observed.get(field)) for field in ("open_price", "commission", "swap"))
-                            if None in (part["size"], part_entry, part_comm, part_swap, fx_mark, q2usd):
+                            if None in (part["size"], part_entry, part_comm, part_swap, fx_mark, q2usd, contract_sz):
                                 values = []
                                 break
                             sign = 1.0 if pos_side_val == "long" else -1.0
@@ -617,10 +625,11 @@ def orders():
             if rp.broker_order_id and (rp.account, str(rp.broker_order_id)) in seen_exness_pids:
                 continue
             fx_r_risk = _num(rp.risk)
-            fx_r_tuple = live_marks.get(("forex", rp.symbol)) if rp.status in ("open", "closing") else None
+            account_marks = marks_by_account.get(rp.account, {})
+            fx_r_tuple = account_marks.get(("forex", rp.symbol)) if rp.status in ("open", "closing") else None
             fx_r_mark = (fx_r_tuple[1] if rp.side == "short" else fx_r_tuple[0]) if fx_r_tuple else None
             fx_r_units = _num(rp.size)
-            fx_r_q2usd = _fx_quote_to_usd(rp.symbol, live_marks, _num(rp.entry))
+            fx_r_q2usd = _fx_quote_to_usd(rp.symbol, account_marks)
             fx_r_usd_unit = (
                 round(fx_r_units * fx_r_q2usd, 4)
                 if fx_r_units is not None and fx_r_units > 0 and fx_r_q2usd is not None and fx_r_q2usd > 0
@@ -650,7 +659,7 @@ def orders():
                     "ticket": str(rp.broker_order_id or rp.id[:12]),
                     "symbol": rp.symbol,
                     "market": "forex",
-                    "environment": "live" if live_acc and rp.account == live_acc else "demo",
+                    "environment": accounts.get(rp.account, "unknown"),
                     "side": rp.side,
                     "status": rp.status,
                     "strategy": rp.strategy,
@@ -762,6 +771,7 @@ def list_orders(
 
 @router.get("/{order_id}/candles")
 def order_candles(order_id: str):
+    selected_mode = active_mode()
     order = next((row for row in orders() if row["id"] == order_id), None)
     if not order:
         raise HTTPException(404, "Order not found")
@@ -780,14 +790,17 @@ def order_candles(order_id: str):
             conditions = (model.source == "mexc_futures", model.symbol.in_(sym_variants), model.timeframe == "15m")
             source = "mexc_futures"
         else:
+            if order["environment"] not in ("demo", "live", "shadow"):
+                return {"candles": [], "source": "unavailable", "timeframe": "15m"}
+            workspace_id = LIVE_WORKSPACE if order["environment"] == "live" or (order["environment"] == "shadow" and selected_mode == "real") else WORKSPACE
             model = WorkspaceCandle
             conditions = (
-                model.workspace_id == "exness_forex",
+                model.workspace_id == workspace_id,
                 model.symbol == order["symbol"],
                 model.timeframe == "15m",
                 model.price_type == "bid",
             )
-            source = "exness_forex_bid"
+            source = f"{workspace_id}_bid"
         candles = session.scalars(
             select(model).where(*conditions, model.time >= anchor - 24 * 900, model.time <= end).order_by(model.time)
         ).all()

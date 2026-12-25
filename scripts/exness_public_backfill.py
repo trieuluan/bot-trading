@@ -26,7 +26,7 @@ REMOTE = r'''
 import json, sys, time
 from backend.app.exness import ExnessError, ExnessReadOnly
 symbol, tf, *spans = sys.argv[1:]
-api = ExnessReadOnly.from_env()
+api = ExnessReadOnly.from_env(mode="demo")
 for attempt in range(5):
     try:
         api.use_access_point()

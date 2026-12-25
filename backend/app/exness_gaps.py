@@ -8,21 +8,27 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .db import ForexGapAudit, Session, WorkspaceCandle, WorkspaceFeedState
 from .exness import ExnessError
-from .exness_feed import WORKSPACE, normalize_rows, record_connection_failure
+from .exness_feed import (
+    WORKSPACE,
+    normalize_rows,
+    record_connection_failure,
+    require_matching_workspace,
+)
 from .exness_sessions import _closed_bucket, regular_session_gap
 
 
-def recheck_gap(api, now=None, symbol="XAUUSD"):
+def recheck_gap(api, now=None, symbol="XAUUSD", *, workspace_id=WORKSPACE):
+    require_matching_workspace(api, workspace_id)
     now = int(time.time()) if now is None else now
     with Session() as session:
         stamps = session.scalars(select(WorkspaceCandle.time).where(
-            WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == symbol,
+            WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == symbol,
             WorkspaceCandle.timeframe == "15m", WorkspaceCandle.price_type == "bid",
             WorkspaceCandle.time + 900 <= now,
         ).order_by(WorkspaceCandle.time)).all()
         candidate = next(((after, before) for after, before in zip(stamps, stamps[1:])
                           if before - after > 900 and not regular_session_gap(after, before, symbol=symbol)
-                          and ((audit := session.get(ForexGapAudit, (WORKSPACE, symbol, after, before))) is None
+                          and ((audit := session.get(ForexGapAudit, (workspace_id, symbol, after, before))) is None
                                or audit.retry_at <= now)), None)
     if candidate is None:
         return {"status": "current"}
@@ -36,7 +42,7 @@ def recheck_gap(api, now=None, symbol="XAUUSD"):
         raw = api.candles(symbol, "M15", start, end, now=now)
         if len(raw) > api.candle_limit:
             raise ExnessError("Candle response exceeds cap")
-        entries = normalize_rows(raw, "15m", start, end, symbol)
+        entries = normalize_rows(raw, "15m", start, end, symbol, workspace_id=workspace_id)
         snapshot.update(status="backfilled" if entries else "no_bars_returned", m15_bars=len(entries) // 2)
         if not entries and (end - start) // 60 <= api.candle_limit:
             minute_rows = api.candles(symbol, "M1", start, end, now=now)
@@ -52,37 +58,38 @@ def recheck_gap(api, now=None, symbol="XAUUSD"):
         snapshot["status"] = "api_error"
         retry_at = now + max(60, exc.retry_after)
         if exc.rate_limited:
-            record_connection_failure(exc.retry_after)
+            record_connection_failure(exc.retry_after, workspace_id=workspace_id)
     with Session.begin() as session:
         insert = sqlite_insert if session.bind.dialect.name == "sqlite" else postgres_insert
         for offset in range(0, len(entries), 500):
             statement = insert(WorkspaceCandle).values(entries[offset:offset + 500])
             session.execute(statement.on_conflict_do_nothing())
-        audit = session.get(ForexGapAudit, (WORKSPACE, symbol, after, before))
+        audit = session.get(ForexGapAudit, (workspace_id, symbol, after, before))
         if audit is None:
-            audit = ForexGapAudit(workspace_id=WORKSPACE, symbol=symbol, after=after, before=before)
+            audit = ForexGapAudit(workspace_id=workspace_id, symbol=symbol, after=after, before=before)
             session.add(audit)
         audit.checked_at, audit.retry_at, audit.snapshot = now, retry_at, snapshot
     return snapshot
 
 
-def gap_audits(session, symbol="XAUUSD"):
+def gap_audits(session, symbol="XAUUSD", *, workspace_id=WORKSPACE):
     return [{**row.snapshot, "checked_at": row.checked_at, "retry_at": row.retry_at}
             for row in session.scalars(select(ForexGapAudit).where(
-                ForexGapAudit.workspace_id == WORKSPACE, ForexGapAudit.symbol == symbol,
+                ForexGapAudit.workspace_id == workspace_id, ForexGapAudit.symbol == symbol,
             ).order_by(ForexGapAudit.after.desc()).limit(100))]
 
 
-def recheck_h4_gaps(api, now=None, symbol="XAUUSD", max_checks=3):
+def recheck_h4_gaps(api, now=None, symbol="XAUUSD", max_checks=3, *, workspace_id=WORKSPACE):
     """Recheck non-regular H4 gaps against Exness historical H4/M15 candles."""
+    require_matching_workspace(api, workspace_id)
     now = int(time.time()) if now is None else int(now)
     if getattr(api, "candles", None) is None or max_checks <= 0:
         return []
     with Session() as session:
-        feed = session.get(WorkspaceFeedState, (WORKSPACE, symbol, "4h"))
+        feed = session.get(WorkspaceFeedState, (workspace_id, symbol, "4h"))
         upper = min(now, feed.checked_until) if (feed is not None and feed.checked_until is not None) else now
         stamps = session.scalars(select(WorkspaceCandle.time).where(
-            WorkspaceCandle.workspace_id == WORKSPACE, WorkspaceCandle.symbol == symbol,
+            WorkspaceCandle.workspace_id == workspace_id, WorkspaceCandle.symbol == symbol,
             WorkspaceCandle.timeframe == "4h", WorkspaceCandle.price_type == "bid",
             WorkspaceCandle.time + 14400 <= upper,
         ).order_by(WorkspaceCandle.time)).all()
@@ -90,7 +97,7 @@ def recheck_h4_gaps(api, now=None, symbol="XAUUSD", max_checks=3):
         for after, before in reversed(list(zip(stamps, stamps[1:]))):
             if before - after <= 14400 or regular_session_gap(after, before, step=14400, symbol=symbol):
                 continue
-            audit = session.get(ForexGapAudit, (WORKSPACE, symbol, after, before))
+            audit = session.get(ForexGapAudit, (workspace_id, symbol, after, before))
             if audit is not None:
                 status = (audit.snapshot or {}).get("status")
                 if status == "no_bars_returned" or audit.retry_at > now:
@@ -111,7 +118,7 @@ def recheck_h4_gaps(api, now=None, symbol="XAUUSD", max_checks=3):
             raw_h4 = api.candles(symbol, "H4", start, end, now=now)
             if len(raw_h4) > limit:
                 raise ExnessError("Candle response exceeds cap")
-            h4_entries = normalize_rows(raw_h4, "4h", start, end, symbol)
+            h4_entries = normalize_rows(raw_h4, "4h", start, end, symbol, workspace_id=workspace_id)
             if h4_entries:
                 entries.extend(h4_entries)
                 snapshot.update(status="backfilled", h4_bars=len(h4_entries) // 2)
@@ -129,7 +136,7 @@ def recheck_h4_gaps(api, now=None, symbol="XAUUSD", max_checks=3):
                         raw_m15 = api.candles(symbol, "M15", m15_start, m15_end, now=now)
                         if len(raw_m15) > limit:
                             raise ExnessError("M15 response exceeds cap")
-                        m15_entries = normalize_rows(raw_m15, "15m", m15_start, m15_end, symbol)
+                        m15_entries = normalize_rows(raw_m15, "15m", m15_start, m15_end, symbol, workspace_id=workspace_id)
                         snapshot["m15_bars"] = len(m15_entries) // 2
                         if m15_entries:
                             entries.extend(m15_entries)
@@ -151,9 +158,9 @@ def recheck_h4_gaps(api, now=None, symbol="XAUUSD", max_checks=3):
             for offset in range(0, len(entries), 500):
                 statement = insert(WorkspaceCandle).values(entries[offset:offset + 500])
                 session.execute(statement.on_conflict_do_nothing())
-            audit = session.get(ForexGapAudit, (WORKSPACE, symbol, after, before))
+            audit = session.get(ForexGapAudit, (workspace_id, symbol, after, before))
             if audit is None:
-                audit = ForexGapAudit(workspace_id=WORKSPACE, symbol=symbol, after=after, before=before)
+                audit = ForexGapAudit(workspace_id=workspace_id, symbol=symbol, after=after, before=before)
                 session.add(audit)
             audit.checked_at, audit.retry_at, audit.snapshot = now, retry_at, snapshot
         results.append(snapshot)
@@ -190,13 +197,13 @@ def verified_closed_intervals(symbol="XAUUSD", workspace_id=WORKSPACE):
     return merged
 
 
-def is_verified_h4_gap(after, before, symbol="XAUUSD", verified_intervals=None):
+def is_verified_h4_gap(after, before, symbol="XAUUSD", verified_intervals=None, *, workspace_id=WORKSPACE):
     """True when every missing H4 bucket in (after, before) is scheduled closure or broker-verified empty."""
     if regular_session_gap(after, before, step=14400, symbol=symbol):
         return True
     if after % 14400 or before % 14400 or before - after <= 14400:
         return False
-    intervals = verified_closed_intervals(symbol) if verified_intervals is None else verified_intervals
+    intervals = verified_closed_intervals(symbol, workspace_id=workspace_id) if verified_intervals is None else verified_intervals
     if not intervals:
         return False
     return all(

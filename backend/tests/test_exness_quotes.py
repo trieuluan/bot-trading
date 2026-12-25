@@ -59,6 +59,93 @@ def quote_at(seconds, bid=4000, ask=4001):
     return {"time": NOW + seconds, "bid": bid, "ask": ask, "received_at": NOW + seconds}
 
 
+@pytest.mark.parametrize("old,new", [("demo", "real"), ("real", "demo")])
+def test_quote_cache_cleared_when_connection_account_changes(monkeypatch, old, new):
+    from types import SimpleNamespace
+
+    stream = QuoteStream()
+    stream.active_account = old
+    stream.accept_quote(quote_at(100), "XAUUSD")
+    stream.accept_quote(quote_at(100), "EURUSD")
+    api = SimpleNamespace(account_id=new, client=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(exness_quotes.ExnessReadOnly, "from_env", lambda: api)
+    monkeypatch.setattr(exness_quotes, "stream_config", lambda api: (_ for _ in ()).throw(ValueError()))
+    asyncio.run(stream.run_once())
+    assert stream.active_account == new
+    assert stream.snapshot()["quote"] is None
+    assert stream.snapshot("EURUSD")["quote"] is None
+    assert all(not rows for rows in stream.snapshot()["candles"].values())
+
+
+@pytest.mark.parametrize("old,new", [("demo", "real"), ("real", "demo")])
+def test_chart_stream_hides_old_account_before_reconnect(monkeypatch, old, new):
+    stream = QuoteStream()
+    stream.status = "connected"
+    stream.active_account = old
+    stream.accept_quote(quote_at(100))
+    monkeypatch.setattr(exness_quotes, "quotes", stream)
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: new)
+
+    async def read():
+        response = await exness_quotes.quote_events()
+        event = json.loads((await anext(response.body_iterator)).removeprefix("data: "))
+        await response.body_iterator.aclose()
+        return event
+
+    event = asyncio.run(read())
+    assert event["quote"] is None and not event["candles"]
+
+
+def test_chart_stream_rejects_same_account_id_from_other_mode(monkeypatch):
+    stream = QuoteStream()
+    stream.status = "connected"
+    stream.active_account = "shared"
+    stream._active_mode = "demo"
+    stream.accept_quote(quote_at(100))
+    monkeypatch.setattr(exness_quotes, "quotes", stream)
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: "shared")
+    monkeypatch.setattr(exness_quotes, "active_mode", lambda: "real")
+
+    async def read():
+        response = await exness_quotes.quote_events()
+        event = json.loads((await anext(response.body_iterator)).removeprefix("data: "))
+        await response.body_iterator.aclose()
+        return event
+
+    event = asyncio.run(read())
+    assert event["quote"] is None and not event["candles"]
+
+
+@pytest.mark.parametrize("old,new", [("demo", "real"), ("real", "demo")])
+def test_entry_stream_discards_queued_events_on_switch(monkeypatch, old, new):
+    stream = QuoteStream()
+    stream.status = "connected"
+    stream.active_account = old
+    stream._active_mode = old
+    selected = [old]
+    monkeypatch.setattr(exness_quotes, "quotes", stream)
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: selected[0])
+    monkeypatch.setattr(exness_quotes, "active_mode", lambda: selected[0])
+    monkeypatch.setattr(exness_quotes, "data_enabled", lambda: True)
+    monkeypatch.setattr(exness_quotes, "entry_subscribers", {})
+
+    async def run():
+        response = await exness_quotes.quote_events("XAUUSD", purpose="entry")
+        events = response.body_iterator
+        await anext(events)
+        exness_quotes.publish_entry({"status": "live", "symbol": "XAUUSD", "quote": quote_at(100), "account": old})
+        selected[0] = new
+        stream.notify_mode_changed()
+        selected[0] = old
+        stream.active_account = old
+        event = json.loads((await anext(events)).removeprefix("data: "))
+        await events.aclose()
+        return event
+
+    event = asyncio.run(run())
+    assert event["status"] == "disconnected" and "quote" not in event
+
+
 def test_live_candles_include_extrema_between_sse_updates():
     stream = QuoteStream()
     stream.accept_quote(quote_at(10))
@@ -141,6 +228,23 @@ def test_limits_and_ticks_only_subscription():
         "id": "chart-xauusd",
         "subscribe": {"event": "ticks", "instruments": ["XAUUSD"]},
     }
+
+
+def test_stream_config_verifies_connection_mode_not_changed_selection(monkeypatch):
+    verified = []
+
+    class API:
+        _mode = "real"
+
+        def use_access_point(self):
+            monkeypatch.setattr(exness_quotes, "active_mode", lambda: "demo")
+
+        def limits(self):
+            return limits()
+
+    monkeypatch.setattr(exness_quotes, "verify_live_account", lambda api: verified.append(api._mode))
+    stream_config(API())
+    assert verified == ["real"]
 
 
 def test_invalid_limits_fail_closed():
@@ -389,7 +493,10 @@ def test_sse_uses_shared_state_without_upstream_per_tab(monkeypatch):
 def test_chart_sse_pushes_on_tick_without_waiting_full_second(monkeypatch):
     stream = QuoteStream()
     stream.status = "connected"
+    stream.active_account = "demo"
+    stream._active_mode = "demo"
     monkeypatch.setattr(exness_quotes, "quotes", stream)
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: "demo")
     monkeypatch.setattr(exness_quotes, "chart_subscribers", {})
 
     async def run():
@@ -577,7 +684,7 @@ def test_recovery_validates_rest_before_changing_chart(monkeypatch, broken):
     assert json.dumps(bar) == before
 
 
-def test_fetch_recovery_reuses_normalizer_and_chart_only_opt_in():
+def test_fetch_recovery_reuses_normalizer_and_chart_only_opt_in(monkeypatch):
     from types import SimpleNamespace
 
     calls = []
@@ -589,11 +696,32 @@ def test_fetch_recovery_reuses_normalizer_and_chart_only_opt_in():
                     for row in recovery_rows(start)}}]
 
     stream = QuoteStream()
-    stream.recovery_api = SimpleNamespace(candles=candles)
+    stream.active_account = "demo"
+    stream._active_mode = "demo"
+    stream.recovery_api = SimpleNamespace(account_id="demo", _mode="demo", candles=candles)
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: "demo")
     rows = stream.fetch_recovery("NZDUSD", "15m", NOW)
     assert len(rows) == 2
     assert rows[0]["open"] == 3990
     assert calls == [("NZDUSD", "M15", NOW, NOW + 900, {"include_open": True})]
+
+
+def test_fetch_recovery_rejects_mode_change_during_request(monkeypatch):
+    from types import SimpleNamespace
+
+    selected = ["demo"]
+    stream = QuoteStream()
+    stream.active_account = "demo"
+    stream._active_mode = "demo"
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: selected[0])
+
+    def candles(*args, **kwargs):
+        selected[0] = "real"
+        return [{}]
+
+    stream.recovery_api = SimpleNamespace(account_id="demo", _mode="demo", candles=candles)
+    with pytest.raises(ExnessError, match="account changed"):
+        stream.fetch_recovery("XAUUSD", "15m", NOW)
 
 
 def test_recovery_without_chart_viewers_does_not_start(monkeypatch):
@@ -602,3 +730,102 @@ def test_recovery_without_chart_viewers_does_not_start(monkeypatch):
     stream.accept_quote(quote_at(300), "NZDUSD")
     assert stream.recovery_task is None
     assert stream.recovery_api is None
+
+def test_entry_events_do_not_query_database_per_tick(monkeypatch):
+    stream = QuoteStream()
+    stream.status, stream.active_account, stream._active_mode = "connected", "demo", "demo"
+    monkeypatch.setattr(exness_quotes, "quotes", stream)
+    monkeypatch.setattr(exness_quotes, "entry_subscribers", {})
+    calls = []
+    monkeypatch.setattr(exness_quotes, "active_mode", lambda: calls.append(1) or "demo")
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: "demo")
+    async def run():
+        response = await exness_quotes.quote_events("XAUUSD", purpose="entry")
+        events = response.body_iterator
+        await anext(events)
+        before = len(calls)
+        for _ in range(5):
+            exness_quotes.publish_entry({"status": "live", "symbol": "XAUUSD", "account": "demo"})
+            await anext(events)
+        assert len(calls) == before
+        await events.aclose()
+    asyncio.run(run())
+
+def test_selection_monitor_does_not_block_ticks_and_detects_external_switch(monkeypatch):
+    import threading
+    stream = QuoteStream()
+    stream.status, stream.active_account, stream._active_mode = "connected", "demo", "demo"
+    monkeypatch.setattr(exness_quotes, "quotes", stream)
+    monkeypatch.setattr(exness_quotes, "entry_subscribers", {})
+    monkeypatch.setattr(exness_quotes, "data_enabled", lambda: True)
+    selected = ["demo"]
+    gate = threading.Event()
+    entered = threading.Event()
+    def mode():
+        entered.set()
+        gate.wait(3)
+        return selected[0]
+    monkeypatch.setattr(exness_quotes, "active_mode", mode)
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *args: selected[0])
+    async def run():
+        response_task = asyncio.create_task(exness_quotes.quote_events("XAUUSD", purpose="entry"))
+        assert await asyncio.to_thread(entered.wait, 1)
+        await asyncio.wait_for(asyncio.sleep(0.01), 0.2)
+        gate.set()
+        response = await response_task
+        events = response.body_iterator
+        await anext(events)
+        gate.clear()
+        entered.clear()
+        stream._selection_at = 0
+        monitor = asyncio.create_task(stream.monitor_selection())
+        assert await asyncio.to_thread(entered.wait, 1)
+        selected[0] = "real"
+        for _ in range(3):
+            exness_quotes.publish_entry({"status": "live", "symbol": "XAUUSD", "account": "demo"})
+            tick = json.loads((await asyncio.wait_for(anext(events), 0.2)).removeprefix("data: "))
+            assert tick["status"] == "live"
+            await asyncio.sleep(0.8)
+        await asyncio.sleep(0.7)
+        event = json.loads((await asyncio.wait_for(anext(events), 0.2)).removeprefix("data: "))
+        assert event["status"] == "disconnected"
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+        await events.aclose()
+    asyncio.run(run())
+
+def test_switch_during_connection_setup_discards_old_client(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    entered, release, closed = threading.Event(), threading.Event(), []
+    stream = QuoteStream()
+    monkeypatch.setattr(exness_quotes, "active_mode", lambda: "real")
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *_: "new")
+    monkeypatch.setattr(exness_quotes, "data_enabled", lambda: True)
+    def old_connection():
+        entered.set()
+        release.wait(2)
+        return SimpleNamespace(account_id="old", _mode="demo", client=SimpleNamespace(close=lambda: closed.append(True)))
+    monkeypatch.setattr(exness_quotes.ExnessReadOnly, "from_env", old_connection)
+    async def run():
+        task = asyncio.create_task(stream.run_once())
+        assert await asyncio.to_thread(entered.wait, 1)
+        stream.notify_mode_changed()
+        release.set()
+        await task
+        assert stream.active_account is None
+        assert closed == [True]
+    asyncio.run(run())
+
+def test_subscribers_share_selection_refresh(monkeypatch):
+    stream = QuoteStream()
+    monkeypatch.setattr(exness_quotes, "quotes", stream)
+    calls = []
+    monkeypatch.setattr(exness_quotes, "active_mode", lambda: calls.append(1) or "demo")
+    monkeypatch.setattr(exness_quotes, "active_account_id", lambda *_: "demo")
+    async def run():
+        responses = await asyncio.gather(*(exness_quotes.quote_events("XAUUSD") for _ in range(8)))
+        assert len(calls) == 1
+        for response in responses:
+            await response.body_iterator.aclose()
+    asyncio.run(run())

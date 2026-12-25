@@ -104,6 +104,7 @@ def database(monkeypatch):
         # Migration seeds every switch OFF; tests start futures_paper and forex_demo open, forex_live manage_only (mutually exclusive).
         from backend.app.db import RuntimeControl
         for control in session.query(RuntimeControl).all():
+            control.changed_by, control.changed_at, control.reason = "migration", utcnow(), None
             if control.environment == "forex_live":
                 control.enabled, control.mode = False, "manage_only"
             else:

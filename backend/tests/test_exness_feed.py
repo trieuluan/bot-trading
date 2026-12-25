@@ -11,6 +11,7 @@ from backend.app.db import MarketCandle, PaperWallet, Session, WorkspaceCandle, 
 from backend.app.exness import ExnessError, ExnessReadOnly
 from backend.app.exness_feed import (
     FRAMES,
+    LIVE_WORKSPACE,
     WORKSPACE,
     connect_exness,
     feed_retry_delay,
@@ -48,6 +49,76 @@ class FakeApi:
         from backend.app.exness_feed import HISTORY_FRAMES
         step = next(s for c, s in HISTORY_FRAMES.values() if c == code)
         return [candle(stamp) for stamp in range(start, end, step)]
+
+
+def test_feed_workspaces_keep_candles_and_retry_separate():
+    sync_page(FakeApi(rows=[candle(NOW - 900, 4000)]), "15m", days=1, now=NOW)
+    sync_page(FakeApi(rows=[candle(NOW - 900, 4100)]), "15m", days=1, now=NOW,
+              workspace_id=LIVE_WORKSPACE)
+    record_connection_failure(60, workspace_id=LIVE_WORKSPACE)
+    with Session() as session:
+        demo = session.get(WorkspaceCandle, (WORKSPACE, "XAUUSD", "15m", "bid", NOW - 900))
+        live = session.get(WorkspaceCandle, (LIVE_WORKSPACE, "XAUUSD", "15m", "bid", NOW - 900))
+        assert (demo.open, live.open) == (4000, 4100)
+        assert session.get(WorkspaceFeedState, (WORKSPACE, "XAUUSD", "15m")).retry_at is None
+        assert session.get(WorkspaceFeedState, (LIVE_WORKSPACE, "XAUUSD", "15m")).retry_at is not None
+    assert feed_summary(workspace_id=LIVE_WORKSPACE)[0]["bars_per_side"] == 1
+
+
+@pytest.mark.parametrize("mode,workspace", [("real", WORKSPACE), ("demo", LIVE_WORKSPACE), ("invalid", WORKSPACE)])
+def test_feed_rejects_account_workspace_mismatch_before_io(mode, workspace):
+    from backend.app.exness_feed import sync_active_m1
+
+    api = FakeApi()
+    api._mode = mode
+    with Session() as session:
+        before = [(row.workspace_id, row.symbol, row.timeframe, row.retry_at, row.error)
+                  for row in session.query(WorkspaceFeedState).all()]
+    with pytest.raises(ExnessError, match="workspace mismatch"):
+        sync_page(api, "15m", now=NOW, workspace_id=workspace)
+    with pytest.raises(ExnessError, match="workspace mismatch"):
+        sync_active_m1(api, "XAUUSD", NOW - 60, now=NOW, workspace_id=workspace)
+    if mode == "real":
+        with pytest.raises(ExnessError, match="workspace mismatch"):
+            sync_page(api, "15m", now=NOW)
+        with pytest.raises(ExnessError, match="workspace mismatch"):
+            sync_active_m1(api, "XAUUSD", NOW - 60, now=NOW)
+    assert not api.calls
+    with Session() as session:
+        assert session.query(WorkspaceCandle).count() == 0
+        assert [(row.workspace_id, row.symbol, row.timeframe, row.retry_at, row.error)
+                for row in session.query(WorkspaceFeedState).all()] == before
+
+
+def test_gap_rechecks_reject_live_client_with_demo_workspace():
+    from backend.app.exness_gaps import recheck_gap, recheck_h4_gaps
+
+    api = FakeApi()
+    api._mode = "real"
+    with pytest.raises(ExnessError, match="workspace mismatch"):
+        recheck_gap(api, now=NOW)
+    with pytest.raises(ExnessError, match="workspace mismatch"):
+        recheck_h4_gaps(api, now=NOW)
+    assert not api.calls
+
+
+@pytest.mark.parametrize("mode,workspace", [("demo", WORKSPACE), ("real", LIVE_WORKSPACE)])
+def test_feed_cli_uses_connection_workspace(monkeypatch, mode, workspace):
+    from types import SimpleNamespace
+
+    from backend.app import exness_feed
+
+    closed = []
+    api = SimpleNamespace(_mode=mode, client=SimpleNamespace(close=lambda: closed.append(True)))
+    calls = []
+    monkeypatch.setattr("sys.argv", ["exness_feed"])
+    monkeypatch.setattr(exness_feed, "active_mode", lambda: mode)
+    monkeypatch.setattr(exness_feed, "connect_exness", lambda requested: api if requested == mode else None)
+    monkeypatch.setattr(exness_feed, "sync_page", lambda *args, **kwargs: calls.append(kwargs["workspace_id"]) or {"status": "current"})
+    monkeypatch.setattr(exness_feed, "feed_summary", lambda **kwargs: calls.append(kwargs["workspace_id"]) or [])
+    exness_feed.main()
+    assert calls == [workspace] * (len(FRAMES) + 1)
+    assert closed == [True]
 
 
 def test_h4_first_write_observation_and_overlap(caplog):
@@ -419,9 +490,9 @@ def test_worker_keeps_heartbeat_without_api_calls_during_cooldown(monkeypatch):
     monkeypatch.setattr(exness_worker.threading, "Event", Stop)
     monkeypatch.setattr(exness_worker.signal, "signal", lambda *args: None)
     monkeypatch.setattr(exness_worker, "validate_mode", lambda: None)
-    monkeypatch.setattr(exness_worker, "worker_heartbeat", heartbeats.append)
-    monkeypatch.setattr(exness_worker, "feed_retry_delay", lambda *_: 120)
-    monkeypatch.setattr(exness_worker, "connect_exness", lambda: connections.append(True))
+    monkeypatch.setattr(exness_worker, "worker_heartbeat", lambda enabled, **_: heartbeats.append(enabled))
+    monkeypatch.setattr(exness_worker, "feed_retry_delay", lambda *_, **__: 120)
+    monkeypatch.setattr(exness_worker, "connect_exness", lambda *_: connections.append(True))
     exness_worker.main()
     assert waits == [15, 15]
     assert heartbeats == [True, True, False]
@@ -444,6 +515,26 @@ def test_recheck_gap_persists_empty_response_without_faking_closure(monkeypatch)
         audits = gap_audits(session)
         assert len(audits) == 1
         assert audits[0]["status"] == "no_bars_returned"
+
+
+def test_recheck_m15_gap_keeps_live_data_separate():
+    from backend.app.exness_gaps import gap_audits, recheck_gap
+
+    start = NOW - 3600
+    with Session.begin() as session:
+        for workspace in (WORKSPACE, LIVE_WORKSPACE):
+            for timestamp in (start, start + 1800):
+                session.add(WorkspaceCandle(workspace_id=workspace, symbol="XAUUSD", timeframe="15m",
+                                            price_type="bid", time=timestamp, open=4000, high=4001,
+                                            low=3999, close=4000))
+    api = FakeApi(rows=[candle(start + 900, 4100)])
+    api._mode = "real"
+    assert recheck_gap(api, now=NOW, workspace_id=LIVE_WORKSPACE)["status"] == "backfilled"
+    with Session() as session:
+        assert session.get(WorkspaceCandle, (LIVE_WORKSPACE, "XAUUSD", "15m", "bid", start + 900)).open == 4100
+        assert session.get(WorkspaceCandle, (WORKSPACE, "XAUUSD", "15m", "bid", start + 900)) is None
+        assert len(gap_audits(session, workspace_id=LIVE_WORKSPACE)) == 1
+        assert gap_audits(session, workspace_id=WORKSPACE) == []
 
 def test_m1_backfills_older_history_after_catching_up(monkeypatch):
     monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: datetime.fromtimestamp(NOW, timezone.utc))
@@ -517,6 +608,20 @@ def test_sync_active_m1_fetches_contiguous_page_and_deduplicates(monkeypatch):
     assert sync_active_m1(api, "XAUUSD", NOW - 600, now=NOW) == 0
     assert api.calls == []
 
+
+def test_active_m1_isolated_by_connection(monkeypatch):
+    from backend.app.exness_feed import sync_active_m1
+
+    monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: datetime.fromtimestamp(NOW, timezone.utc))
+    demo = FakeApi(rows=[candle(NOW - 60, 4000)])
+    live = FakeApi(rows=[candle(NOW - 60, 4100)])
+    demo._mode, live._mode = "demo", "real"
+    assert sync_active_m1(demo, "XAUUSD", NOW - 60, now=NOW, workspace_id=WORKSPACE) == 1
+    assert sync_active_m1(live, "XAUUSD", NOW - 60, now=NOW, workspace_id=LIVE_WORKSPACE) == 1
+    with Session() as session:
+        assert session.get(WorkspaceCandle, (WORKSPACE, "XAUUSD", "1m", "bid", NOW - 60)).open == 4000
+        assert session.get(WorkspaceCandle, (LIVE_WORKSPACE, "XAUUSD", "1m", "bid", NOW - 60)).open == 4100
+
 def test_run_account_sync_reports_retry_and_never_raises(monkeypatch):
     from types import SimpleNamespace
 
@@ -557,15 +662,16 @@ def test_worker_syncs_symbols_and_handles_rate_limit(monkeypatch, rate_limited):
             self.stopped = True
             return True
 
-    api = SimpleNamespace(account_id="1", available_instruments={"XAUUSD", "EURUSD"}, client=Mock())
+    api = SimpleNamespace(account_id="1", _mode="demo", available_instruments={"XAUUSD", "EURUSD"}, client=Mock(),
+                          account=lambda: {"account_id": "1", "is_demo": True})
     monkeypatch.setenv("EXNESS_DATA_ENABLED", "true")
     monkeypatch.setattr(exness_worker.threading, "Event", Stop)
     monkeypatch.setattr(exness_worker.signal, "signal", lambda *_: None)
     monkeypatch.setattr(exness_worker, "validate_mode", lambda: None)
     monkeypatch.setattr(exness_worker, "configured_symbols", lambda: ["XAUUSD", "EURUSD"])
-    monkeypatch.setattr(exness_worker, "worker_heartbeat", lambda *_: None)
-    monkeypatch.setattr(exness_worker, "connect_exness", lambda: api)
-    monkeypatch.setattr(exness_worker, "feed_retry_delay", lambda *_: 0)
+    monkeypatch.setattr(exness_worker, "worker_heartbeat", lambda *_, **__: None)
+    monkeypatch.setattr(exness_worker, "connect_exness", lambda *_: api)
+    monkeypatch.setattr(exness_worker, "feed_retry_delay", lambda *_, **__: 0)
     monkeypatch.setattr(exness_worker, "record_connection_failure", lambda *args, **kwargs: None)
 
     def fake_specs(_api, symbol):
@@ -575,7 +681,7 @@ def test_worker_syncs_symbols_and_handles_rate_limit(monkeypatch, rate_limited):
 
     monkeypatch.setattr(exness_worker, "sync_specs", fake_specs)
     monkeypatch.setattr(exness_worker, "sync_page", lambda _api, frame, *, symbol, **kw: calls.append(("page", symbol, frame)))
-    monkeypatch.setattr(exness_worker, "run_account_sync", lambda _api: calls.append(("account_sync", _api.account_id)) or 0)
+    monkeypatch.setattr(exness_worker, "run_account_sync", lambda _api, _state=None: calls.append(("account_sync", _api.account_id)) or 0)
     monkeypatch.setattr(exness_worker.time, "monotonic", lambda: 1000.0)
     exness_worker.main()
     if rate_limited:
@@ -584,4 +690,146 @@ def test_worker_syncs_symbols_and_handles_rate_limit(monkeypatch, rate_limited):
         assert ("specs", "XAUUSD") in calls
         assert ("specs", "EURUSD") in calls
         assert ("account_sync", "1") in calls
+    api.client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("live_rate_limit", [False, True])
+def test_worker_switches_sources_without_cross_contamination(monkeypatch, live_rate_limit):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from bot import exness_worker
+
+    state = {"mode": "demo", "waits": 0}
+    connections = []
+    specs_modes = []
+
+    class Stop:
+        def is_set(self):
+            return state["waits"] >= 3
+
+        def wait(self, _seconds):
+            state["waits"] += 1
+            state["mode"] = "real" if state["waits"] == 1 else "demo"
+
+    class ModeApi(FakeApi):
+        def __init__(self, mode):
+            super().__init__()
+            self._mode = mode
+            self.account_id = "1" if mode == "demo" else "2"
+            self.available_instruments = {"XAUUSD"}
+            self.client = SimpleNamespace(close=Mock())
+
+        def candles(self, symbol, code, start, end, now=None):
+            self.calls.append((symbol, code, start, end))
+            if self._mode == "real" and live_rate_limit:
+                state["mode"] = "demo"
+                raise ExnessError("limited", 120, rate_limited=True)
+            step = {"M15": 900, "H1": 3600, "H4": 14400}[code]
+            return [candle(end - step, 4000 if self._mode == "demo" else 4100)]
+
+        def account(self):
+            return {"account_id": self.account_id, "is_demo": self._mode == "demo"}
+
+    def connect(mode):
+        api = ModeApi(mode)
+        connections.append(api)
+        return api
+
+    monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: datetime.fromtimestamp(NOW, timezone.utc))
+    monkeypatch.setattr(exness_worker.threading, "Event", Stop)
+    monkeypatch.setattr(exness_worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(exness_worker, "validate_mode", lambda: None)
+    monkeypatch.setattr(exness_worker, "data_enabled", lambda: True)
+    monkeypatch.setattr(exness_worker, "active_mode", lambda: state["mode"])
+    monkeypatch.setattr(exness_worker, "active_account_id", lambda mode: "1" if mode == "demo" else "2")
+    monkeypatch.setattr(exness_worker, "configured_symbols", lambda: ["XAUUSD"])
+    monkeypatch.setattr(exness_worker, "connect_exness", connect)
+    monkeypatch.setattr(exness_worker, "sync_specs", lambda api, **_kwargs: specs_modes.append(api._mode))
+    monkeypatch.setattr(exness_worker, "run_account_sync", lambda _api, _state=None: 0)
+    monkeypatch.setattr(exness_worker.time, "monotonic", lambda: 1000.0)
+    with Session.begin() as session:
+        session.merge(WorkspaceFeedState(workspace_id=LIVE_WORKSPACE, symbol="XAUUSD", timeframe="15m"))
+    exness_worker.main()
+
+    assert [api._mode for api in connections] == ["demo", "real", "demo"]
+    assert all(api.client.close.call_count == 1 for api in connections)
+    assert specs_modes == ["demo", "real", "demo"]
+    with Session() as session:
+        demo = session.get(WorkspaceCandle, (WORKSPACE, "XAUUSD", "15m", "bid", NOW - 900))
+        live = session.get(WorkspaceCandle, (LIVE_WORKSPACE, "XAUUSD", "15m", "bid", NOW - 900))
+        assert demo.open == 4000
+        assert (live is None) if live_rate_limit else (live.open == 4100)
+        if not live_rate_limit:
+            for frame, (_, step) in FRAMES.items():
+                timestamp = NOW // step * step - step
+                demo_row = session.get(WorkspaceCandle, (WORKSPACE, "XAUUSD", frame, "bid", timestamp))
+                live_row = session.get(WorkspaceCandle, (LIVE_WORKSPACE, "XAUUSD", frame, "bid", timestamp))
+                assert (demo_row.open, live_row.open) == (4000, 4100)
+        assert session.get(WorkspaceFeedState, (WORKSPACE, "XAUUSD", "15m")).retry_at is None
+        assert (session.get(WorkspaceFeedState, (LIVE_WORKSPACE, "XAUUSD", "15m")).retry_at is not None) == live_rate_limit
+
+
+def test_worker_connection_failure_keeps_attempted_source_on_mode_change(monkeypatch):
+    from bot import exness_worker
+
+    state = {"mode": "real", "stopped": False}
+
+    class Stop:
+        def is_set(self):
+            return state["stopped"]
+
+        def wait(self, _seconds):
+            state["stopped"] = True
+
+    def failed_connect(mode):
+        assert mode == "real"
+        state["mode"] = "demo"
+        raise ExnessError("limited", 120, rate_limited=True)
+
+    monkeypatch.setattr("backend.app.exness_feed.utcnow", lambda: datetime.fromtimestamp(NOW, timezone.utc))
+    monkeypatch.setattr(exness_worker.threading, "Event", Stop)
+    monkeypatch.setattr(exness_worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(exness_worker, "validate_mode", lambda: None)
+    monkeypatch.setattr(exness_worker, "data_enabled", lambda: True)
+    monkeypatch.setattr(exness_worker, "active_mode", lambda: state["mode"])
+    monkeypatch.setattr(exness_worker, "active_account_id", lambda _mode: "2")
+    monkeypatch.setattr(exness_worker, "configured_symbols", lambda: ["XAUUSD"])
+    monkeypatch.setattr(exness_worker, "connect_exness", failed_connect)
+    with Session.begin() as session:
+        session.merge(WorkspaceFeedState(workspace_id=LIVE_WORKSPACE, symbol="XAUUSD", timeframe="15m"))
+    exness_worker.main()
+    with Session() as session:
+        assert session.get(WorkspaceFeedState, (LIVE_WORKSPACE, "XAUUSD", "15m")).retry_at is not None
+        assert session.get(WorkspaceFeedState, (WORKSPACE, "XAUUSD", "15m")).retry_at is None
+
+
+@pytest.mark.parametrize("account", [{"account_id": "2", "is_demo": True},
+                                    {"account_id": "3", "is_demo": False}])
+def test_worker_rejects_broker_identity_mismatch_before_candles(monkeypatch, account):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from bot import exness_worker
+
+    class Stop:
+        stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, _seconds):
+            self.stopped = True
+
+    api = SimpleNamespace(_mode="real", account_id="2", account=lambda: account, client=Mock(), candles=Mock())
+    monkeypatch.setattr(exness_worker.threading, "Event", Stop)
+    monkeypatch.setattr(exness_worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(exness_worker, "validate_mode", lambda: None)
+    monkeypatch.setattr(exness_worker, "data_enabled", lambda: True)
+    monkeypatch.setattr(exness_worker, "active_mode", lambda: "real")
+    monkeypatch.setattr(exness_worker, "active_account_id", lambda _mode: "2")
+    monkeypatch.setattr(exness_worker, "configured_symbols", lambda: ["XAUUSD"])
+    monkeypatch.setattr(exness_worker, "connect_exness", lambda _mode: api)
+    exness_worker.main()
+    api.candles.assert_not_called()
     api.client.close.assert_called_once()

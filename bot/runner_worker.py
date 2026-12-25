@@ -4,6 +4,7 @@ Per tick: heartbeat -> 00:00 UTC equity snapshot -> quote-driven stops -> new cl
 -> Brain sensors & Tier-1 would_block -> counterfactual shadow trace resolution.
 """
 
+import hashlib
 import inspect
 import json
 import logging
@@ -65,6 +66,7 @@ class Target:
     done: dict = field(default_factory=dict)
     waits: dict = field(default_factory=dict)  # tf -> (close, attempts, next_try): no-data retry state
     manage_only: bool = False
+    entry_check: Callable = None
     min_bars: int = None  # strategy warmup; default from MIN_BARS by strategy name
 
     def __post_init__(self):
@@ -93,7 +95,7 @@ def aggregate(candles, step, frame):
     return out
 
 
-def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol, verified_gaps=None):
+def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol, verified_gaps=None, *, workspace_id="exness_forex"):
     """Clean & re-time closed Exness H4/D1 candles across scheduled weekend/daily & broker-verified closures.
 
     Returns None when the market is closed for that bucket so the worker skips evaluation without
@@ -108,7 +110,7 @@ def prepare_forex_candles(h4_rows, timeframe, candle_close, symbol, verified_gap
     def _intervals():
         nonlocal loaded_intervals
         if loaded_intervals is None:
-            loaded_intervals = verified_closed_intervals(symbol)
+            loaded_intervals = verified_closed_intervals(symbol, workspace_id=workspace_id)
         return loaded_intervals
 
     def _can_bridge_h4(after, before):
@@ -338,6 +340,8 @@ def _entry_context(target, check_c6, now, clock=None):
                                      last_candle_close=rows[-1].time + timeframe if rows else None,
                                      quote_at=min(int(quote["time"]), int(now_check)) if quote else None,
                                      stop_capable=bool(getattr(target.broker, "stop_capable", False)))
+        if target.entry_check and not target.entry_check(int(now_check)):
+            issues.append("instrument_spec_unavailable")
 
         def clock_issue(kind, timestamp):
             age = now_check - timestamp
@@ -396,7 +400,7 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
         try:
             runner.recover(t.account, t.broker, now, entry_context=recovery_context)
         except Exception:
-            log.exception("reconcile failed %s", t.account)
+            log.exception("reconcile failed account_tag=%s", hashlib.sha256(t.account.encode()).hexdigest()[:12])
     results = []
     shadow_done: set[tuple[str, str, int, int]] = set()
     for t in targets:
@@ -486,6 +490,8 @@ def tick(targets, *, worker="runner", c6_passed=lambda: False, now=None, pre=Non
                 got = t.equity()
                 q2a = t.quote_to_account() if callable(t.quote_to_account) else t.quote_to_account
                 local_issues = list(issues) + ([] if got else ["equity_unavailable"])
+                if t.entry_check and not t.entry_check(now):
+                    local_issues.append("instrument_spec_unavailable")
                 if not q2a or q2a <= 0:
                     local_issues.append("conversion_unavailable")
                     q2a_val = 1.0
@@ -912,7 +918,7 @@ def futures_targets(
     return out
 
 
-def _exness_q2a_factory(symbol):
+def _exness_q2a_factory(symbol, workspace_id="exness_forex"):
     from backend.app.forex_conversion import conversion_to_usd
 
     quote_ccy = "USD" if symbol.endswith("USD") else symbol[3:]
@@ -921,7 +927,7 @@ def _exness_q2a_factory(symbol):
         if quote_ccy == "USD":
             return 1.0
         try:
-            conv = conversion_to_usd(quote_ccy)
+            conv = conversion_to_usd(quote_ccy, workspace_id=workspace_id)
         except Exception:
             return None
         if not conv.get("verified") or not conv.get("rate"):
@@ -931,11 +937,28 @@ def _exness_q2a_factory(symbol):
     return q2a
 
 
-def _exness_features_factory(symbol, h4_readers, q2a_fn):
+def _exness_live_spec_check(account, symbol, workspace_id):
+    from backend.app.db import Session
+    from backend.app.forex_costs import account_tag, spec_summary
+
+    def check(now):
+        try:
+            with Session() as session:
+                result = spec_summary(session, now, symbol, workspace_id=workspace_id)
+            profile = result.get("profile") or {}
+            return (result.get("status") == "partial" and profile.get("instrument") == symbol
+                    and profile.get("account_tag") == account_tag(account))
+        except Exception:
+            return False
+
+    return check
+
+
+def _exness_features_factory(symbol, h4_readers, q2a_fn, workspace_id="exness_forex"):
     def build(tf, close, eval_rows, quote, _beta, *, side=None):
         fx_map = {}
         for sym, r_fn in h4_readers.items():
-            prep = prepare_forex_candles(r_fn(14400, close), 14400, close, sym)
+            prep = prepare_forex_candles(r_fn(14400, close), 14400, close, sym, workspace_id=workspace_id)
             if prep:
                 fx_map[sym] = prep
         h4_rows = eval_rows if tf == 14400 else fx_map.get(symbol, [])
@@ -965,14 +988,21 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
     from backend.app import risk_caps
     from backend.app.db import WorkspaceCandle
     from backend.app.exness_execution import execution_client, history, live_quote
+    from backend.app.exness_feed import workspace_for_mode
     from backend.app.forex_symbols import checked_symbol
     from backend.app.runner_broker import ExnessDemoBroker
 
     caps = caps or risk_caps.DEFAULTS
     account = api.account_id if api is not None else "exness_shadow"
+    connection_mode = getattr(api, "_mode", None) if api is not None else "demo"
+    workspace_id = workspace_for_mode(connection_mode)
+    if api is not None and mode != {"demo": "demo", "real": "live"}[connection_mode]:
+        raise ValueError("Exness target and connection mode mismatch")
     if api is not None:
         client = execution_client(api)
-        broker = ExnessDemoBroker(client, live_quote, history)
+        if getattr(client, "is_live", connection_mode == "real") != (connection_mode == "real"):
+            raise ValueError("Exness execution client and connection mode mismatch")
+        broker = ExnessDemoBroker(client, lambda symbol: live_quote(symbol, account=account), history)
 
         def equity():
             return float(client.snapshot()["account_state"]["equity"]), int(time.time()), "exness_snapshot"
@@ -990,18 +1020,18 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
         def equity():
             return 10000.0, int(time.time()), "exness_shadow"
 
-    h4_readers = {checked_symbol(sym): _stored("exness_forex", checked_symbol(sym), "4h", "bid") for sym in symbols}
+    h4_readers = {checked_symbol(sym): _stored(workspace_id, checked_symbol(sym), "4h", "bid") for sym in symbols}
     out = []
     for sym in symbols:
         sym = checked_symbol(sym)
         read = h4_readers[sym]
-        q2a_fn = _exness_q2a_factory(sym)
-        feat_fn = _exness_features_factory(sym, h4_readers, q2a_fn)
+        q2a_fn = _exness_q2a_factory(sym, workspace_id)
+        feat_fn = _exness_features_factory(sym, h4_readers, q2a_fn, workspace_id)
 
         def quote(symbol=sym):
             if api is not None:
                 try:
-                    return live_quote(symbol)
+                    return live_quote(symbol, account=account)
                 except Exception:
                     pass
             from sqlalchemy import select as sel
@@ -1012,7 +1042,7 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
                 bid = s.scalar(
                     sel(WorkspaceCandle)
                     .where(
-                        WorkspaceCandle.workspace_id == "exness_forex",
+                        WorkspaceCandle.workspace_id == workspace_id,
                         WorkspaceCandle.symbol == symbol,
                         WorkspaceCandle.timeframe == "15m",
                         WorkspaceCandle.price_type == "bid",
@@ -1024,7 +1054,7 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
                     s.scalar(
                         sel(WorkspaceCandle)
                         .where(
-                            WorkspaceCandle.workspace_id == "exness_forex",
+                            WorkspaceCandle.workspace_id == workspace_id,
                             WorkspaceCandle.symbol == symbol,
                             WorkspaceCandle.timeframe == "15m",
                             WorkspaceCandle.price_type == "ask",
@@ -1040,14 +1070,14 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
             return None
 
         def candles_for(tf, close, read=read, sym=sym):
-            return prepare_forex_candles(read(tf, close), tf, close, sym)
+            return prepare_forex_candles(read(tf, close), tf, close, sym, workspace_id=workspace_id)
 
         def sub_for(entry_tf, as_of, sym=sym):
             tf_name = "1h" if entry_tf == 3600 else "15m"
-            return _stored("exness_forex", sym, tf_name, "bid")(entry_tf, as_of, bars=16)
+            return _stored(workspace_id, sym, tf_name, "bid")(entry_tf, as_of, bars=16)
 
         def d1_for(as_of, read=read, sym=sym):
-            return prepare_forex_candles(read(14400, as_of, bars=720), 86400, as_of, sym)
+            return prepare_forex_candles(read(14400, as_of, bars=720), 86400, as_of, sym, workspace_id=workspace_id)
 
         def raw_for(tf, close, read=read):
             rows = read(tf, close)
@@ -1083,6 +1113,7 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
                     execution_policy=DEFAULT_POLICIES.get(name),
                     sub_candles=sub_for,
                     d1_candles=d1_for,
+                    entry_check=_exness_live_spec_check(account, sym, workspace_id) if mode == "live" else None,
                 )
             )
     out.sort(key=lambda t: (t.symbol, t.strategy))
@@ -1092,21 +1123,28 @@ def fwd_exness_targets(api, symbols, start_at=0, caps=None, epoch_id=None, entry
 def exness_targets(api, symbols, size, strategy="donchian_ts_momentum"):
     """Single-strategy Exness compatibility builder."""
     from backend.app.exness_execution import execution_client, history, live_quote
+    from backend.app.exness_feed import workspace_for_mode
     from backend.app.runner_broker import ExnessDemoBroker
 
+    workspace_id = workspace_for_mode(getattr(api, "_mode", None))
+    account = api.account()
+    if account.get("is_demo") is not (api._mode == "demo") or str(account.get("account_id")) != str(api.account_id):
+        raise ValueError("Exness account and connection mode mismatch")
     client = execution_client(api)
-    broker = ExnessDemoBroker(client, live_quote, history)
+    if getattr(client, "is_live", api._mode == "real") != (api._mode == "real"):
+        raise ValueError("Exness execution client and connection mode mismatch")
+    broker = ExnessDemoBroker(client, lambda symbol: live_quote(symbol, account=api.account_id), history)
 
     def equity():
         return float(client.snapshot()["account_state"]["equity"]), int(time.time()), "exness_snapshot"
 
     out = []
     for symbol in symbols:
-        read = _stored("exness_forex", symbol, "4h", "bid")
-        q2a_fn = _exness_q2a_factory(symbol)
+        read = _stored(workspace_id, symbol, "4h", "bid")
+        q2a_fn = _exness_q2a_factory(symbol, workspace_id)
 
         def candles(tf, close, read=read, symbol=symbol):
-            return prepare_forex_candles(read(tf, close), tf, close, symbol)
+            return prepare_forex_candles(read(tf, close), tf, close, symbol, workspace_id=workspace_id)
 
         out.append(
             Target(
@@ -1114,14 +1152,15 @@ def exness_targets(api, symbols, size, strategy="donchian_ts_momentum"):
                 api.account_id,
                 symbol,
                 strategy,
-                "demo",
+                "live" if api._mode == "real" else "demo",
                 broker,
                 candles,
-                lambda symbol=symbol: live_quote(symbol),
+                lambda symbol=symbol: live_quote(symbol, account=api.account_id),
                 equity,
                 size,
                 cluster="currency",
                 quote_to_account=q2a_fn,
+                entry_check=_exness_live_spec_check(api.account_id, symbol, workspace_id) if api._mode == "real" else None,
             )
         )
     return out
@@ -1185,7 +1224,17 @@ class ExnessRuntimeController:
                 else:
                     try:
                         self.api = connect_exness(desired_mode)
+                        if (getattr(self.api, "_mode", None) != desired_mode
+                                or self.api.account_id != desired_account or active_mode() != desired_mode):
+                            raise ValueError("Exness connection changed during target setup")
+                        account = self.api.account()
+                        if (account.get("is_demo") is not (desired_mode == "demo")
+                                or str(account.get("account_id")) != str(desired_account)
+                                or active_mode() != desired_mode):
+                            raise ValueError("Exness account changed during target setup")
                     except Exception:
+                        if self.api is not None:
+                            self.api.client.close()
                         log.exception("Failed connecting Exness (%s); disabling Exness targets for this tick", desired_mode)
                         self.api = None
                         self.targets = []
@@ -1199,22 +1248,32 @@ class ExnessRuntimeController:
 
             if epoch_changed and not mode_changed:
                 self.entry_from = (int(time.time()) // runner.TIMEFRAMES[0] + 1) * runner.TIMEFRAMES[0]
-            self.targets = fwd_exness_targets(
-                self.api,
-                self.symbols,
-                caps=active_caps,
-                epoch_id=active_epoch_id,
-                entry_from=self.entry_from,
-                mode=runner_mode,
-            )
+            try:
+                targets = fwd_exness_targets(
+                    self.api,
+                    self.symbols,
+                    caps=active_caps,
+                    epoch_id=active_epoch_id,
+                    entry_from=self.entry_from,
+                    mode=runner_mode,
+                )
+                if self.api is not None and active_mode() != desired_mode:
+                    raise ValueError("Exness mode changed during target setup")
+            except Exception:
+                log.exception("Failed setting up Exness targets for %s", desired_mode)
+                self._close_entry_client()
+                self.targets = []
+                self.current_mode = self.current_account = self.current_epoch_id = None
+                return self._management_targets(desired_account=None), (lambda: False)
+            self.targets = targets
             startup(self.targets)
             self.current_mode = desired_mode
             self.current_account = desired_account
             self.current_epoch_id = active_epoch_id
             log.info(
-                "Runner synced Exness target mode=%s account=%s caps_env=%s epoch=%s",
+                "Runner synced Exness target mode=%s account_tag=%s caps_env=%s epoch=%s",
                 runner_mode,
-                desired_account or "shadow",
+                hashlib.sha256((desired_account or "shadow").encode()).hexdigest()[:12],
                 caps_env,
                 active_epoch_id,
             )
